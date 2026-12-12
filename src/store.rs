@@ -510,6 +510,15 @@ impl FlowState {
         true
     }
 
+    /// Toggle animated pulse particle on an edge by id. Returns `true` if found.
+    pub fn set_edge_particle(&mut self, id: &EdgeId, particle: bool) -> bool {
+        let Some(edge) = self.get_edge_mut(id) else {
+            return false;
+        };
+        edge.particle = particle;
+        true
+    }
+
     /// Set the stroke color (or reset to theme default with `None`) on an edge by id.
     pub fn set_edge_color(&mut self, id: &EdgeId, color: Option<u32>) -> bool {
         let Some(edge) = self.get_edge_mut(id) else {
