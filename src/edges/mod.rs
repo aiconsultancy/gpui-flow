@@ -16,13 +16,69 @@ const ARROW_SIZE: f32 = 6.0;
 const DASH_LEN: f32 = 7.0;
 const GAP_LEN: f32 = 5.0;
 
+/// Compute the intersection point of a ray from `from_node`'s center toward
+/// `to_node`'s center with `from_node`'s bounding box perimeter, plus the
+/// corresponding `HandlePosition` side.
+fn floating_perimeter_point(
+    from_node: &FlowNode,
+    to_node: &FlowNode,
+    viewport: &Viewport,
+) -> ((f32, f32), HandlePosition) {
+    let (fx, fy) = viewport.flow_to_screen(from_node.position);
+    let fw = from_node.measured_width.map(|p| p.as_f32()).unwrap_or(114.0);
+    let fh = from_node.measured_height.map(|p| p.as_f32()).unwrap_or(54.0);
+    let fcx = fx + fw * 0.5;
+    let fcy = fy + fh * 0.5;
+
+    let (tx, ty) = viewport.flow_to_screen(to_node.position);
+    let tw = to_node.measured_width.map(|p| p.as_f32()).unwrap_or(114.0);
+    let th = to_node.measured_height.map(|p| p.as_f32()).unwrap_or(54.0);
+    let tcx = tx + tw * 0.5;
+    let tcy = ty + th * 0.5;
+
+    let dx = tcx - fcx;
+    let dy = tcy - fcy;
+    let hw = (fw * 0.5).max(1.0);
+    let hh = (fh * 0.5).max(1.0);
+
+    if dx.abs() < 0.001 && dy.abs() < 0.001 {
+        return ((fcx + hw, fcy), HandlePosition::Right);
+    }
+
+    let scale_x = if dx.abs() > 0.001 { hw / dx.abs() } else { f32::INFINITY };
+    let scale_y = if dy.abs() > 0.001 { hh / dy.abs() } else { f32::INFINITY };
+    let t = scale_x.min(scale_y);
+    let ix = fcx + dx * t;
+    let iy = fcy + dy * t;
+
+    let side = if scale_x < scale_y {
+        if dx >= 0.0 {
+            HandlePosition::Right
+        } else {
+            HandlePosition::Left
+        }
+    } else if dy >= 0.0 {
+        HandlePosition::Bottom
+    } else {
+        HandlePosition::Top
+    };
+
+    ((ix, iy), side)
+}
+
 /// Compute canvas-local source and target handle centers and positions for an edge.
+/// For `edge.floating`, dynamically computes perimeter intersections and closest sides.
 pub fn edge_endpoints(
     state: &FlowState,
     edge: &FlowEdge,
 ) -> Option<((f32, f32), HandlePosition, (f32, f32), HandlePosition)> {
     let source_node = state.get_node(&edge.source)?;
     let target_node = state.get_node(&edge.target)?;
+    if edge.floating {
+        let (src, src_pos) = floating_perimeter_point(source_node, target_node, &state.viewport);
+        let (dst, dst_pos) = floating_perimeter_point(target_node, source_node, &state.viewport);
+        return Some((src, src_pos, dst, dst_pos));
+    }
     let source_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
     let target_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
     let src = handle_center_from_node(source_node, source_pos, &state.viewport);
@@ -60,22 +116,11 @@ pub fn paint_edges(
             continue;
         }
 
-        // Find source and target nodes (single lookup each)
-        let Some(source_node) = state.get_node(&edge.source) else {
+        let Some(((sx, sy), source_handle_pos, (tx, ty), target_handle_pos)) =
+            edge_endpoints(state, edge)
+        else {
             continue;
         };
-        let Some(target_node) = state.get_node(&edge.target) else {
-            continue;
-        };
-
-        // Compute handle positions and window coordinates
-        let source_handle_pos =
-            find_handle_position(source_node, &edge.source_handle, HandleType::Source);
-        let target_handle_pos =
-            find_handle_position(target_node, &edge.target_handle, HandleType::Target);
-
-        let (sx, sy) = handle_center_from_node(source_node, source_handle_pos, &state.viewport);
-        let (tx, ty) = handle_center_from_node(target_node, target_handle_pos, &state.viewport);
         let (sx, sy) = (sx + ox, sy + oy);
         let (tx, ty) = (tx + ox, ty + oy);
 
@@ -516,12 +561,7 @@ fn paint_marker(
 
 /// Compute the label position (midpoint) for an edge.
 pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option<(f32, f32)> {
-    let source_node = state.get_node(&edge.source)?;
-    let target_node = state.get_node(&edge.target)?;
-    let source_handle_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
-    let target_handle_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
-    let (sx, sy) = state.find_handle_center(&edge.source, &edge.source_handle, source_handle_pos)?;
-    let (tx, ty) = state.find_handle_center(&edge.target, &edge.target_handle, target_handle_pos)?;
+    let ((sx, sy), source_handle_pos, (tx, ty), target_handle_pos) = edge_endpoints(state, edge)?;
 
     match edge.edge_type {
         EdgeType::Bezier { curvature } => {
@@ -550,25 +590,10 @@ pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Op
             continue;
         }
 
-        let source_node = match state.get_node(&edge.source) {
-            Some(n) => n,
-            None => continue,
-        };
-        let target_node = match state.get_node(&edge.target) {
-            Some(n) => n,
-            None => continue,
-        };
-
-        let source_handle_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
-        let target_handle_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
-
-        let (sx, sy) = match state.find_handle_center(&edge.source, &edge.source_handle, source_handle_pos) {
-            Some(pos) => pos,
-            None => continue,
-        };
-        let (tx, ty) = match state.find_handle_center(&edge.target, &edge.target_handle, target_handle_pos) {
-            Some(pos) => pos,
-            None => continue,
+        let Some(((sx, sy), source_handle_pos, (tx, ty), target_handle_pos)) =
+            edge_endpoints(state, edge)
+        else {
+            continue;
         };
 
         let dist = match edge.edge_type {
