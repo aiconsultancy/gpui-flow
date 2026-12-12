@@ -45,6 +45,8 @@ pub struct FlowState {
     clipboard_nodes: Vec<FlowNode>,
     clipboard_edges: Vec<FlowEdge>,
     paste_count: u32,
+    // Collapsed tree roots (Expand & Collapse subtrees)
+    collapsed_nodes: Vec<NodeId>,
     // Config
     pub min_zoom: f32,
     pub max_zoom: f32,
@@ -80,6 +82,7 @@ impl FlowState {
             clipboard_nodes: Vec::new(),
             clipboard_edges: Vec::new(),
             paste_count: 0,
+            collapsed_nodes: Vec::new(),
             min_zoom: 0.8,
             max_zoom: 2.5,
             snap_to_grid: false,
@@ -748,5 +751,73 @@ impl FlowState {
                 vertical: guide_x,
             },
         )
+    }
+
+    /// Returns true if `node_id` currently has its downstream subtree collapsed.
+    pub fn is_node_collapsed(&self, node_id: &NodeId) -> bool {
+        self.collapsed_nodes.contains(node_id)
+    }
+
+    /// Count all unique downstream descendants reachable from `root_id` via outgoing edges.
+    pub fn descendant_count(&self, root_id: &NodeId) -> usize {
+        self.collect_descendants(root_id).len()
+    }
+
+    fn collect_descendants(&self, root_id: &NodeId) -> Vec<NodeId> {
+        let mut visited: Vec<NodeId> = Vec::new();
+        let mut stack: Vec<NodeId> = vec![root_id.clone()];
+        while let Some(curr) = stack.pop() {
+            for edge in &self.edges {
+                if edge.source == curr
+                    && edge.target != *root_id
+                    && !visited.contains(&edge.target)
+                {
+                    visited.push(edge.target.clone());
+                    stack.push(edge.target.clone());
+                }
+            }
+        }
+        visited
+    }
+
+    /// Toggle collapse/expand for all downstream descendants of `root_id`.
+    /// Returns the new collapsed state (`true` = collapsed, `false` = expanded).
+    pub fn toggle_subtree_collapse(&mut self, root_id: &NodeId) -> bool {
+        if let Some(pos) = self.collapsed_nodes.iter().position(|id| id == root_id) {
+            self.collapsed_nodes.remove(pos);
+        } else {
+            self.collapsed_nodes.push(root_id.clone());
+        }
+        self.recompute_collapsed_visibility();
+        self.is_node_collapsed(root_id)
+    }
+
+    /// Expand all collapsed subtrees.
+    pub fn expand_all_subtrees(&mut self) {
+        self.collapsed_nodes.clear();
+        self.recompute_collapsed_visibility();
+    }
+
+    fn recompute_collapsed_visibility(&mut self) {
+        let mut hidden_nodes: Vec<NodeId> = Vec::new();
+        for root in &self.collapsed_nodes {
+            for desc in self.collect_descendants(root) {
+                if !hidden_nodes.contains(&desc) {
+                    hidden_nodes.push(desc);
+                }
+            }
+        }
+        for node in &mut self.nodes {
+            node.hidden = hidden_nodes.contains(&node.id);
+            if node.hidden {
+                node.selected = false;
+            }
+        }
+        for edge in &mut self.edges {
+            edge.hidden = hidden_nodes.contains(&edge.source) || hidden_nodes.contains(&edge.target);
+            if edge.hidden {
+                edge.selected = false;
+            }
+        }
     }
 }
