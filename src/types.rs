@@ -208,6 +208,9 @@ pub struct FlowEdge {
     pub animated: bool,
     /// Whether the edge renders as a static dashed line.
     pub dashed: bool,
+    /// When true, attaches dynamically to the closest perimeter point of the source
+    /// and target nodes (React Flow Floating Edges).
+    pub floating: bool,
     /// Optional label displayed at the edge midpoint.
     pub label: Option<SharedString>,
     /// Custom edge color as 0xRRGGBB. If None, uses the default.
@@ -239,6 +242,7 @@ impl FlowEdge {
             hidden: false,
             animated: false,
             dashed: false,
+            floating: false,
             label: None,
             color: None,
             stroke_width: None,
@@ -284,6 +288,11 @@ impl FlowEdge {
 
     pub fn dashed(mut self, dashed: bool) -> Self {
         self.dashed = dashed;
+        self
+    }
+
+    pub fn floating(mut self, floating: bool) -> Self {
+        self.floating = floating;
         self
     }
 
