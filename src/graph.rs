@@ -854,7 +854,7 @@ impl Render for FlowGraph {
         let cull_margin = 200.0;
 
         // Read state, extract what we need, then release the borrow
-        let (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors) = {
+        let (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors, helper_lines) = {
             let state = self.state.read(cx);
             let viewport = state.viewport;
             let is_panning = state.pan_drag.is_some();
@@ -987,7 +987,8 @@ impl Render for FlowGraph {
                 }
             }
 
-            (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors)
+            let helper_lines = state.helper_lines;
+            (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors, helper_lines)
         }; // state borrow ends here
 
         // Split background group nodes (z_index < 0) from foreground nodes so edges paint above groups
@@ -1156,6 +1157,31 @@ impl Render for FlowGraph {
             )
             // Foreground node layer
             .children(fg_node_elements)
+            // Smart alignment helper lines during drag
+            .when_some(helper_lines.horizontal, |this, hy| {
+                let (_, sy) = viewport.flow_to_screen(FlowPoint::new(0.0, hy));
+                this.child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .right(px(0.0))
+                        .top(px(sy))
+                        .h(px(1.5))
+                        .bg(gpui::rgb(0x06b6d4)),
+                )
+            })
+            .when_some(helper_lines.vertical, |this, vx| {
+                let (sx, _) = viewport.flow_to_screen(FlowPoint::new(vx, 0.0));
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .bottom(px(0.0))
+                        .left(px(sx))
+                        .w(px(1.5))
+                        .bg(gpui::rgb(0x06b6d4)),
+                )
+            })
             // Edge labels
             .children(edge_label_elements)
             // Reconnectable endpoint handles on selected edges
@@ -1310,9 +1336,32 @@ impl Render for FlowGraph {
                             let origins = drag.node_origins.clone();
                             let snap = state.snap_to_grid;
                             let snap_grid = state.snap_grid;
+                            let use_helpers = state.snap_helper_lines && !snap;
+                            let dragged_ids: Vec<NodeId> =
+                                origins.iter().map(|(id, _)| id.clone()).collect();
+
+                            let mut helper_offset = (0.0f32, 0.0f32);
+                            let mut active_helpers = HelperLines::default();
+                            if use_helpers {
+                                if let Some((primary_id, primary_origin)) = origins.first() {
+                                    let px_pos = primary_origin.x + dx;
+                                    let py_pos = primary_origin.y + dy;
+                                    let (sx, sy, guides) = state.compute_helper_snap(
+                                        &dragged_ids,
+                                        primary_id,
+                                        px_pos,
+                                        py_pos,
+                                        8.0,
+                                    );
+                                    helper_offset = (sx - px_pos, sy - py_pos);
+                                    active_helpers = guides;
+                                }
+                            }
+                            state.helper_lines = active_helpers;
+
                             for (node_id, origin) in &origins {
-                                let mut new_x = origin.x + dx;
-                                let mut new_y = origin.y + dy;
+                                let mut new_x = origin.x + dx + helper_offset.0;
+                                let mut new_y = origin.y + dy + helper_offset.1;
 
                                 if snap {
                                     let (gx, gy) = snap_grid;
@@ -1406,6 +1455,7 @@ impl Render for FlowGraph {
                         }
                         if state.drag_state.is_some() {
                             state.drag_state = None;
+                            state.helper_lines = HelperLines::default();
                             for n in &mut state.nodes {
                                 n.dragging = false;
                             }

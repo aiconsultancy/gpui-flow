@@ -463,3 +463,12 @@ pub enum EdgeChange {
         id: EdgeId,
     },
 }
+
+/// Active smart alignment helper lines shown while dragging a node.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HelperLines {
+    /// Horizontal guide Y coordinate in flow space.
+    pub horizontal: Option<f32>,
+    /// Vertical guide X coordinate in flow space.
+    pub vertical: Option<f32>,
+}
