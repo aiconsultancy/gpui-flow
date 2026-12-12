@@ -14,9 +14,10 @@ use self::straight::get_straight_path;
 
 const ARROW_SIZE: f32 = 6.0;
 
-/// Paint all edges for the flow graph.
-pub fn paint_edges(state: &FlowState, window: &mut Window) {
-    // Viewport culling bounds
+/// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
+pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
+    let (ox, oy) = origin;
+    // Viewport culling bounds (in window coordinates)
     let win_size = window.viewport_size();
     let win_w = win_size.width.as_f32();
     let win_h = win_size.height.as_f32();
@@ -39,12 +40,14 @@ pub fn paint_edges(state: &FlowState, window: &mut Window) {
             None => continue,
         };
 
-        // Compute handle positions and screen coordinates inline
+        // Compute handle positions and window coordinates
         let source_handle_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
         let target_handle_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
 
         let (sx, sy) = handle_center_from_node(source_node, source_handle_pos, &state.viewport);
         let (tx, ty) = handle_center_from_node(target_node, target_handle_pos, &state.viewport);
+        let (sx, sy) = (sx + ox, sy + oy);
+        let (tx, ty) = (tx + ox, ty + oy);
 
         // Cull edges where both endpoints are off-screen
         let both_off_x = (sx < -margin && tx < -margin) || (sx > win_w + margin && tx > win_w + margin);
