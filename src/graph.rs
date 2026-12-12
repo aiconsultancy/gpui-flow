@@ -220,11 +220,85 @@ impl FlowGraph {
         .size_full()
         .absolute();
 
+        let explicit_w = node.width;
+        let explicit_h = node.height;
+        let is_resizable = node.resizable;
+        let measured_w_f = node.measured_width.map(|p| p.as_f32()).unwrap_or(160.0);
+        let measured_h_f = node.measured_height.map(|p| p.as_f32()).unwrap_or(60.0);
+
+        let mut resizer_elements: Vec<AnyElement> = Vec::new();
+        if is_resizable && selected {
+            // Subtle corner dots on top-left, top-right, bottom-left
+            for &(left_side, top_side) in &[(true, true), (false, true), (true, false)] {
+                let mut dot = div()
+                    .absolute()
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded(px(2.0))
+                    .bg(gpui::rgb(0x3b82f6))
+                    .border_1()
+                    .border_color(gpui::rgb(0xffffff));
+                dot = if left_side { dot.left(px(-4.0)) } else { dot.right(px(-4.0)) };
+                dot = if top_side { dot.top(px(-4.0)) } else { dot.bottom(px(-4.0)) };
+                resizer_elements.push(dot.into_any_element());
+            }
+
+            // Interactive bottom-right resize grip
+            let state_resize = state.clone();
+            let nid_resize = node_id.clone();
+            let origin_resize = self.canvas_origin.clone();
+            let cur_w = explicit_w.unwrap_or(measured_w_f);
+            let cur_h = explicit_h.unwrap_or(measured_h_f);
+            resizer_elements.push(
+                div()
+                    .id(SharedString::from(format!("resize-br-{}", node_id)))
+                    .absolute()
+                    .right(px(-5.0))
+                    .bottom(px(-5.0))
+                    .w(px(12.0))
+                    .h(px(12.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::ResizeUpLeftDownRight)
+                    .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                        let (ox, oy) = origin_resize.get();
+                        let mx = event.position.x.as_f32() - ox;
+                        let my = event.position.y.as_f32() - oy;
+                        state_resize.update(cx, |state, _| {
+                            if !state.interactive {
+                                return;
+                            }
+                            state.push_undo();
+                            state.drag_state = None;
+                            state.pan_drag = None;
+                            state.resize_state = Some(ResizeState {
+                                node_id: nid_resize.clone(),
+                                origin_mouse: (mx, my),
+                                origin_size: (cur_w, cur_h),
+                            });
+                        });
+                    })
+                    .child(
+                        div()
+                            .w(px(9.0))
+                            .h(px(9.0))
+                            .rounded(px(2.0))
+                            .bg(gpui::rgb(0x3b82f6))
+                            .border_1()
+                            .border_color(gpui::rgb(0xffffff)),
+                    )
+                    .into_any_element(),
+            );
+        }
+
         div()
             .id(element_id)
             .absolute()
             .left(px(screen_x))
             .top(px(screen_y))
+            .when_some(explicit_w, |el: Stateful<Div>, w| el.w(px(w)))
+            .when_some(explicit_h, |el: Stateful<Div>, h| el.h(px(h)))
             // Node box styling on the wrapper so handles align to visual edges
             .when(show_chrome, |el: Stateful<Div>| {
                 el.bg(gpui::rgb(node_bg))
@@ -253,8 +327,11 @@ impl FlowGraph {
                     let mouse_pos = Point::new(event.position.x - px(ox), event.position.y - px(oy));
 
                     state.update(cx, |state, _| {
-                        // Don't start node drag if we're connecting or locked
-                        if state.connecting.is_some() || !state.interactive {
+                        // Don't start node drag if we're connecting, resizing, or locked
+                        if state.connecting.is_some()
+                            || state.resize_state.is_some()
+                            || !state.interactive
+                        {
                             return;
                         }
 
@@ -323,6 +400,7 @@ impl FlowGraph {
             .child(content)
             .child(measure_canvas)
             .children(handle_elements)
+            .children(resizer_elements)
             .into_any_element()
     }
 
@@ -1020,8 +1098,11 @@ impl Render for FlowGraph {
                     let (ox, oy) = origin.get();
                     let mouse_pos = Point::new(event.position.x - px(ox), event.position.y - px(oy));
                     state_for_mouse_down.update(cx, |state, _| {
-                        // If a node drag or connection was already started, skip
-                        if state.drag_state.is_some() || state.connecting.is_some() {
+                        // If a node drag, resize, or connection was already started, skip
+                        if state.drag_state.is_some()
+                            || state.resize_state.is_some()
+                            || state.connecting.is_some()
+                        {
                             return;
                         }
 
@@ -1129,6 +1210,26 @@ impl Render for FlowGraph {
                             state.connecting = Some(draft);
                             changed = true;
                         }
+                        // Node resizing (Node Resizer)
+                        else if let Some(ref resize) = state.resize_state {
+                            let dx = (mx - resize.origin_mouse.0) / state.viewport.zoom;
+                            let dy = (my - resize.origin_mouse.1) / state.viewport.zoom;
+                            let mut new_w = (resize.origin_size.0 + dx).max(100.0);
+                            let mut new_h = (resize.origin_size.1 + dy).max(44.0);
+                            if state.snap_to_grid {
+                                let (gx, gy) = state.snap_grid;
+                                new_w = (new_w / gx).round().max(1.0) * gx;
+                                new_h = (new_h / gy).round().max(1.0) * gy;
+                            }
+                            let nid = resize.node_id.clone();
+                            if let Some(node) = state.get_node_mut(&nid) {
+                                node.width = Some(new_w);
+                                node.height = Some(new_h);
+                                node.measured_width = Some(px(new_w));
+                                node.measured_height = Some(px(new_h));
+                            }
+                            changed = true;
+                        }
                         // Node dragging
                         else if let Some(ref drag) = state.drag_state {
                             let dx = (mx - drag.origin_mouse.0) / state.viewport.zoom;
@@ -1225,6 +1326,10 @@ impl Render for FlowGraph {
                                 }
                             }
                             // else: connection cancelled (no snap target)
+                            changed = true;
+                        }
+                        if state.resize_state.is_some() {
+                            state.resize_state = None;
                             changed = true;
                         }
                         if state.drag_state.is_some() {
