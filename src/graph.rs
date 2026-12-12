@@ -898,29 +898,67 @@ impl Render for FlowGraph {
                 if edge.hidden {
                     continue;
                 }
-                if let Some(ref label) = edge.label {
+                let show_delete_btn = edge.selected && edge.deletable && !is_connecting;
+                if edge.label.is_some() || show_delete_btn {
                     if let Some((lx, ly)) = edges::compute_edge_label_position(state, edge) {
                         let label_color = if edge.selected {
                             0x3b82f6
                         } else {
                             edge.color.unwrap_or(0xb1b1b7)
                         };
-                        edge_label_elements.push(
-                            div()
-                                .absolute()
-                                .left(px(lx))
-                                .top(px(ly))
-                                .px_2()
-                                .py_0p5()
-                                .bg(gpui::rgb(bg))
-                                .border_1()
-                                .border_color(gpui::rgb(if edge.selected { 0x3b82f6 } else { self.node_border_color }))
-                                .rounded_sm()
-                                .text_xs()
-                                .text_color(gpui::rgb(label_color))
-                                .child(label.to_string())
-                                .into_any_element(),
-                        );
+                        let mut pill = div()
+                            .absolute()
+                            .left(px(lx))
+                            .top(px(ly))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_0p5()
+                            .bg(gpui::rgb(bg))
+                            .border_1()
+                            .border_color(gpui::rgb(if edge.selected {
+                                0x3b82f6
+                            } else {
+                                self.node_border_color
+                            }))
+                            .rounded_sm()
+                            .text_xs()
+                            .text_color(gpui::rgb(label_color));
+
+                        if let Some(ref label) = edge.label {
+                            pill = pill.child(label.to_string());
+                        }
+
+                        if show_delete_btn {
+                            let state_del = self.state.clone();
+                            let edge_id_del = edge.id.clone();
+                            pill = pill.child(
+                                div()
+                                    .id(SharedString::from(format!("edge-del-{}", edge.id)))
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .rounded_full()
+                                    .bg(gpui::rgb(0xf43f5e))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .text_xs()
+                                    .text_color(gpui::rgb(0xffffff))
+                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                        state_del.update(cx, |s, _| {
+                                            s.push_undo();
+                                            s.edges.retain(|e| e.id != edge_id_del);
+                                        });
+                                        cx.notify(entity_id);
+                                    })
+                                    .child("\u{00d7}"),
+                            );
+                        }
+
+                        edge_label_elements.push(pill.into_any_element());
                     }
                 }
                 if edge.selected && !is_connecting {
