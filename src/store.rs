@@ -37,6 +37,7 @@ pub struct FlowState {
     pub pan_drag: Option<PanDragState>,
     pub connecting: Option<ConnectionDraft>,
     pub selection_box: Option<SelectionBox>,
+    pub helper_lines: HelperLines,
     // Undo/redo
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
@@ -49,6 +50,7 @@ pub struct FlowState {
     pub max_zoom: f32,
     pub snap_to_grid: bool,
     pub snap_grid: (f32, f32),
+    pub snap_helper_lines: bool,
     pub connection_radius: f32,
     /// When false (locked via Controls), node dragging and new connections are disabled.
     pub interactive: bool,
@@ -72,6 +74,7 @@ impl FlowState {
             pan_drag: None,
             connecting: None,
             selection_box: None,
+            helper_lines: HelperLines::default(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clipboard_nodes: Vec::new(),
@@ -81,6 +84,7 @@ impl FlowState {
             max_zoom: 2.5,
             snap_to_grid: false,
             snap_grid: (20.0, 20.0),
+            snap_helper_lines: true,
             connection_radius: 20.0,
             interactive: true,
         }
@@ -644,5 +648,105 @@ impl FlowState {
         }
 
         pasted_count
+    }
+
+    /// Compute smart alignment snap offsets and helper lines for a dragged node
+    /// against all other visible foreground nodes within `threshold` flow pixels.
+    pub fn compute_helper_snap(
+        &self,
+        dragged_ids: &[NodeId],
+        primary_id: &NodeId,
+        proposed_x: f32,
+        proposed_y: f32,
+        threshold: f32,
+    ) -> (f32, f32, HelperLines) {
+        let Some(primary) = self.get_node(primary_id) else {
+            return (proposed_x, proposed_y, HelperLines::default());
+        };
+        let pw = primary
+            .width
+            .or_else(|| primary.measured_width.map(|p| p.as_f32()))
+            .unwrap_or(150.0);
+        let ph = primary
+            .height
+            .or_else(|| primary.measured_height.map(|p| p.as_f32()))
+            .unwrap_or(54.0);
+
+        let mut best_dx = threshold + 1.0;
+        let mut snap_x = proposed_x;
+        let mut guide_x: Option<f32> = None;
+
+        let mut best_dy = threshold + 1.0;
+        let mut snap_y = proposed_y;
+        let mut guide_y: Option<f32> = None;
+
+        for other in &self.nodes {
+            if other.hidden || other.z_index < 0 || dragged_ids.contains(&other.id) {
+                continue;
+            }
+            let ow = other
+                .width
+                .or_else(|| other.measured_width.map(|p| p.as_f32()))
+                .unwrap_or(150.0);
+            let oh = other
+                .height
+                .or_else(|| other.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(54.0);
+
+            // Vertical alignment candidates: left-left, center-center, right-right
+            let x_pairs = [
+                (proposed_x, other.position.x, other.position.x),
+                (
+                    proposed_x + pw * 0.5,
+                    other.position.x + ow * 0.5,
+                    other.position.x + ow * 0.5 - pw * 0.5,
+                ),
+                (
+                    proposed_x + pw,
+                    other.position.x + ow,
+                    other.position.x + ow - pw,
+                ),
+            ];
+            for (p_edge, o_edge, target_x) in x_pairs {
+                let dist = (p_edge - o_edge).abs();
+                if dist <= threshold && dist < best_dx {
+                    best_dx = dist;
+                    snap_x = target_x;
+                    guide_x = Some(o_edge);
+                }
+            }
+
+            // Horizontal alignment candidates: top-top, center-center, bottom-bottom
+            let y_pairs = [
+                (proposed_y, other.position.y, other.position.y),
+                (
+                    proposed_y + ph * 0.5,
+                    other.position.y + oh * 0.5,
+                    other.position.y + oh * 0.5 - ph * 0.5,
+                ),
+                (
+                    proposed_y + ph,
+                    other.position.y + oh,
+                    other.position.y + oh - ph,
+                ),
+            ];
+            for (p_edge, o_edge, target_y) in y_pairs {
+                let dist = (p_edge - o_edge).abs();
+                if dist <= threshold && dist < best_dy {
+                    best_dy = dist;
+                    snap_y = target_y;
+                    guide_y = Some(o_edge);
+                }
+            }
+        }
+
+        (
+            snap_x,
+            snap_y,
+            HelperLines {
+                horizontal: guide_y,
+                vertical: guide_x,
+            },
+        )
     }
 }
