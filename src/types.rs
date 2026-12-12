@@ -219,6 +219,8 @@ pub struct FlowEdge {
     pub deletable: bool,
     pub hidden: bool,
     pub animated: bool,
+    /// Whether to render a glowing animated pulse particle traveling along the edge path.
+    pub particle: bool,
     /// Whether the edge renders as a static dashed line.
     pub dashed: bool,
     /// When true, attaches dynamically to the closest perimeter point of the source
@@ -254,6 +256,7 @@ impl FlowEdge {
             deletable: true,
             hidden: false,
             animated: false,
+            particle: false,
             dashed: false,
             floating: false,
             label: None,
@@ -296,6 +299,11 @@ impl FlowEdge {
 
     pub fn animated(mut self, animated: bool) -> Self {
         self.animated = animated;
+        self
+    }
+
+    pub fn particle(mut self, particle: bool) -> Self {
+        self.particle = particle;
         self
     }
 

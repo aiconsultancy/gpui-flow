@@ -197,6 +197,17 @@ pub fn paint_edges(
                     }
                 }
 
+                if edge.particle {
+                    let polyline = sample_cubic_bezier(
+                        bezier.source,
+                        bezier.source_control,
+                        bezier.target_control,
+                        bezier.target,
+                        36,
+                    );
+                    paint_edge_particle(&polyline, anim_phase, color_rgb, window);
+                }
+
                 paint_marker(
                     window,
                     edge.marker_start,
@@ -240,6 +251,11 @@ pub fn paint_edges(
                     if let Ok(path) = builder.build() {
                         window.paint_path(path, color.clone());
                     }
+                }
+
+                if edge.particle {
+                    let polyline = [straight.source, straight.target];
+                    paint_edge_particle(&polyline, anim_phase, color_rgb, window);
                 }
 
                 paint_marker(
@@ -294,6 +310,10 @@ pub fn paint_edges(
                     paint_dashed_polyline(&rounded, stroke, phase, &color, window);
                 } else {
                     paint_solid_polyline(&rounded, stroke, &color, window);
+                }
+
+                if edge.particle {
+                    paint_edge_particle(&rounded, anim_phase, color_rgb, window);
                 }
 
                 let first = rounded[0];
@@ -352,6 +372,70 @@ pub fn paint_edges(
             );
         }
     }
+}
+
+fn paint_edge_particle(
+    polyline: &[(f32, f32)],
+    anim_phase: f32,
+    color_rgb: u32,
+    window: &mut Window,
+) {
+    if polyline.len() < 2 {
+        return;
+    }
+    let mut total_len = 0.0f32;
+    for seg in polyline.windows(2) {
+        total_len += (seg[1].0 - seg[0].0).hypot(seg[1].1 - seg[0].1);
+    }
+    if total_len <= 1.0 {
+        return;
+    }
+
+    // Smoothly travel from 0.0 -> 1.0 along the edge polyline
+    let t = ((anim_phase / 120.0) % 1.0 + 1.0) % 1.0;
+    let target_dist = t * total_len;
+    let mut acc = 0.0f32;
+    let mut pos = polyline[0];
+    for seg in polyline.windows(2) {
+        let seg_len = (seg[1].0 - seg[0].0).hypot(seg[1].1 - seg[0].1);
+        if acc + seg_len >= target_dist && seg_len > 0.001 {
+            let local_t = (target_dist - acc) / seg_len;
+            pos = (
+                seg[0].0 + (seg[1].0 - seg[0].0) * local_t,
+                seg[0].1 + (seg[1].1 - seg[0].1) * local_t,
+            );
+            break;
+        }
+        acc += seg_len;
+    }
+
+    // Outer translucent glow halo
+    let halo_r = 7.5;
+    window.paint_quad(gpui::PaintQuad {
+        bounds: gpui::Bounds::new(
+            Point::new(px(pos.0 - halo_r), px(pos.1 - halo_r)),
+            gpui::Size::new(px(halo_r * 2.0), px(halo_r * 2.0)),
+        ),
+        corner_radii: gpui::Corners::all(px(halo_r)),
+        background: gpui::rgba((color_rgb << 8) | 0x4c).into(),
+        border_widths: gpui::Edges::default(),
+        border_color: gpui::transparent_black(),
+        border_style: gpui::BorderStyle::default(),
+    });
+
+    // Bright inner particle core
+    let core_r = 3.8;
+    window.paint_quad(gpui::PaintQuad {
+        bounds: gpui::Bounds::new(
+            Point::new(px(pos.0 - core_r), px(pos.1 - core_r)),
+            gpui::Size::new(px(core_r * 2.0), px(core_r * 2.0)),
+        ),
+        corner_radii: gpui::Corners::all(px(core_r)),
+        background: gpui::rgb(0xffffff).into(),
+        border_widths: gpui::Edges::all(px(1.5)),
+        border_color: gpui::rgb(color_rgb).into(),
+        border_style: gpui::BorderStyle::default(),
+    });
 }
 
 fn sample_cubic_bezier(

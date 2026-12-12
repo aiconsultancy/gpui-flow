@@ -1145,7 +1145,7 @@ impl Render for FlowGraph {
                 .read(cx)
                 .edges
                 .iter()
-                .any(|edge| !edge.hidden && edge.animated);
+                .any(|edge| !edge.hidden && (edge.animated || edge.particle));
         let anim_phase = if has_animated_edges {
             window.request_animation_frame();
             self.anim_start.elapsed().as_secs_f32() * 32.0
