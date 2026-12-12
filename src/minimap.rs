@@ -86,6 +86,7 @@ impl Render for Minimap {
                     let my = event.position.y.as_f32() - oy;
                     pan_to_minimap_point(&state, mx, my, container, cx);
                     cx.notify(entity_id);
+                    cx.stop_propagation();
                 }
             })
             .on_mouse_move({
@@ -101,6 +102,29 @@ impl Render for Minimap {
                     }
                 }
             })
+            .on_scroll({
+                let state = state_for_mouse.clone();
+                let entity_id = entity_id;
+                move |event, _window, cx| {
+                    let delta = event.delta.pixel_delta(px(20.0));
+                    let zoom_delta = -delta.y.as_f32() * 0.01;
+                    state.update(cx, |state, cx| {
+                        let old_zoom = state.viewport.zoom;
+                        let new_zoom =
+                            (old_zoom + zoom_delta).clamp(state.min_zoom, state.max_zoom);
+                        let cx_pos = container.0 / 2.0;
+                        let cy_pos = container.1 / 2.0;
+                        state.viewport.x =
+                            cx_pos - (cx_pos - state.viewport.x) * (new_zoom / old_zoom);
+                        state.viewport.y =
+                            cy_pos - (cy_pos - state.viewport.y) * (new_zoom / old_zoom);
+                        state.viewport.zoom = new_zoom;
+                        cx.notify();
+                    });
+                    cx.notify(entity_id);
+                    cx.stop_propagation();
+                }
+            })
     }
 }
 
@@ -112,7 +136,7 @@ fn pan_to_minimap_point(
     container: (f32, f32),
     cx: &mut App,
 ) {
-    state.update(cx, |state, _| {
+    state.update(cx, |state, cx| {
         let (graph_bounds, _) = compute_graph_bounds(state);
         if graph_bounds.2 <= 0.0 || graph_bounds.3 <= 0.0 {
             return;
@@ -127,16 +151,12 @@ fn pan_to_minimap_point(
         let offset_x = (inner_w - graph_bounds.2 * scale) / 2.0 + MINIMAP_PADDING;
         let offset_y = (inner_h - graph_bounds.3 * scale) / 2.0 + MINIMAP_PADDING;
 
-        // Convert minimap click to flow coordinates
-        // mx is relative to minimap bounds origin, but we receive absolute screen pos
-        // We need to account for the minimap div position, but since canvas bounds
-        // aren't available here, we approximate by using relative coordinates
         let flow_x = (mx - offset_x) / scale + graph_bounds.0;
         let flow_y = (my - offset_y) / scale + graph_bounds.1;
 
-        // Center viewport on this flow point
         state.viewport.x = container.0 / 2.0 - flow_x * state.viewport.zoom;
         state.viewport.y = container.1 / 2.0 - flow_y * state.viewport.zoom;
+        cx.notify();
     });
 }
 
