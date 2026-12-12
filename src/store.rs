@@ -40,6 +40,10 @@ pub struct FlowState {
     // Undo/redo
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
+    // Clipboard for copy/paste (Cmd+C / Cmd+V)
+    clipboard_nodes: Vec<FlowNode>,
+    clipboard_edges: Vec<FlowEdge>,
+    paste_count: u32,
     // Config
     pub min_zoom: f32,
     pub max_zoom: f32,
@@ -70,6 +74,9 @@ impl FlowState {
             selection_box: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            clipboard_nodes: Vec::new(),
+            clipboard_edges: Vec::new(),
+            paste_count: 0,
             min_zoom: 0.8,
             max_zoom: 2.5,
             snap_to_grid: false,
@@ -504,5 +511,138 @@ impl FlowState {
         };
         edge.label = label;
         true
+    }
+
+    /// Nudge all selected draggable nodes (and their transitive Subflow
+    /// descendants) by `(dx, dy)` in flow coordinates, recording an undo step.
+    pub fn nudge_selected_nodes(&mut self, dx: f32, dy: f32) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let mut moving_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|n| n.selected && n.draggable)
+            .map(|n| n.id.clone())
+            .collect();
+        if moving_ids.is_empty() {
+            return false;
+        }
+
+        // Expand transitively to include descendants of any selected group node.
+        let mut cursor = 0;
+        while cursor < moving_ids.len() {
+            let parent = moving_ids[cursor].clone();
+            cursor += 1;
+            for node in &self.nodes {
+                if node.parent_id.as_ref() == Some(&parent) && !moving_ids.contains(&node.id) {
+                    moving_ids.push(node.id.clone());
+                }
+            }
+        }
+
+        self.push_undo();
+        for node in &mut self.nodes {
+            if moving_ids.contains(&node.id) {
+                node.position.x += dx;
+                node.position.y += dy;
+            }
+        }
+        true
+    }
+
+    /// Snapshot all currently selected nodes (and internal edges connecting
+    /// them) into the internal clipboard. Returns the number of copied nodes.
+    pub fn copy_selected(&mut self) -> usize {
+        let copied_nodes: Vec<FlowNode> = self
+            .nodes
+            .iter()
+            .filter(|n| n.selected)
+            .cloned()
+            .collect();
+        if copied_nodes.is_empty() {
+            return 0;
+        }
+        let copied_ids: Vec<NodeId> = copied_nodes.iter().map(|n| n.id.clone()).collect();
+        let copied_edges: Vec<FlowEdge> = self
+            .edges
+            .iter()
+            .filter(|e| copied_ids.contains(&e.source) && copied_ids.contains(&e.target))
+            .cloned()
+            .collect();
+        let count = copied_nodes.len();
+        self.clipboard_nodes = copied_nodes;
+        self.clipboard_edges = copied_edges;
+        self.paste_count = 0;
+        count
+    }
+
+    /// Paste the clipboard nodes and their internal edges offset from the
+    /// originals, selecting the newly pasted nodes. Returns the pasted count.
+    pub fn paste_clipboard(&mut self) -> usize {
+        if !self.interactive || self.clipboard_nodes.is_empty() {
+            return 0;
+        }
+        self.paste_count = self.paste_count.saturating_add(1);
+        let offset = 36.0 * (self.paste_count as f32);
+
+        self.push_undo();
+        for node in &mut self.nodes {
+            node.selected = false;
+        }
+        for edge in &mut self.edges {
+            edge.selected = false;
+        }
+
+        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut new_nodes: Vec<FlowNode> = Vec::with_capacity(self.clipboard_nodes.len());
+
+        for src in &self.clipboard_nodes {
+            let mut suffix = self.paste_count;
+            let mut candidate: NodeId = format!("{}-copy-{suffix}", src.id).into();
+            while self.node_lookup.contains_key(&candidate)
+                || id_map.values().any(|existing| *existing == candidate)
+            {
+                suffix = suffix.saturating_add(1);
+                candidate = format!("{}-copy-{suffix}", src.id).into();
+            }
+            id_map.insert(src.id.clone(), candidate.clone());
+
+            let mut cloned = src.clone();
+            cloned.id = candidate;
+            cloned.position.x += offset;
+            cloned.position.y += offset;
+            cloned.selected = true;
+            new_nodes.push(cloned);
+        }
+
+        // Remap parent_id for pasted subflow children whose parent was also pasted.
+        for node in &mut new_nodes {
+            if let Some(ref pid) = node.parent_id {
+                if let Some(mapped) = id_map.get(pid) {
+                    node.parent_id = Some(mapped.clone());
+                }
+            }
+        }
+
+        let pasted_count = new_nodes.len();
+        self.nodes.extend(new_nodes);
+        self.rebuild_lookup();
+
+        for (idx, src_edge) in self.clipboard_edges.iter().enumerate() {
+            let (Some(new_src), Some(new_dst)) =
+                (id_map.get(&src_edge.source), id_map.get(&src_edge.target))
+            else {
+                continue;
+            };
+            let mut cloned_edge = src_edge.clone();
+            cloned_edge.id = format!("{}-copy-{}-{idx}", src_edge.id, self.paste_count).into();
+            cloned_edge.source = new_src.clone();
+            cloned_edge.target = new_dst.clone();
+            cloned_edge.selected = true;
+            self.edges.push(cloned_edge);
+        }
+
+        pasted_count
     }
 }
