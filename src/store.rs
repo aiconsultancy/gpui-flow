@@ -45,6 +45,8 @@ pub struct FlowState {
     pub snap_to_grid: bool,
     pub snap_grid: (f32, f32),
     pub connection_radius: f32,
+    /// When false (locked via Controls), node dragging and new connections are disabled.
+    pub interactive: bool,
 }
 
 impl FlowState {
@@ -71,6 +73,7 @@ impl FlowState {
             snap_to_grid: false,
             snap_grid: (20.0, 20.0),
             connection_radius: 20.0,
+            interactive: true,
         }
     }
 

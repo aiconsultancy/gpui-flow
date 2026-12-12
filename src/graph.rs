@@ -253,8 +253,8 @@ impl FlowGraph {
                     let mouse_pos = Point::new(event.position.x - px(ox), event.position.y - px(oy));
 
                     state.update(cx, |state, _| {
-                        // Don't start node drag if we're connecting
-                        if state.connecting.is_some() {
+                        // Don't start node drag if we're connecting or locked
+                        if state.connecting.is_some() || !state.interactive {
                             return;
                         }
 
@@ -372,6 +372,9 @@ impl FlowGraph {
                             let (ox, oy) = origin.get();
                             let mouse_pos = Point::new(event.position.x - px(ox), event.position.y - px(oy));
                             state.update(cx, |state, _| {
+                                if !state.interactive {
+                                    return;
+                                }
                                 // Find handle center for the from_point
                                 let from_point = state
                                     .find_handle_center(&node_id, &handle_id, handle_position)
