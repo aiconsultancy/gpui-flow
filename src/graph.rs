@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use gpui::*;
 use gpui::prelude::FluentBuilder;
@@ -39,6 +40,8 @@ pub struct FlowGraph {
     measured: bool,
     /// Last painted canvas origin in window coordinates (updated during canvas paint).
     canvas_origin: Rc<Cell<(f32, f32)>>,
+    /// Reference timestamp for animated edge marching-ants phase.
+    anim_start: Instant,
 }
 
 impl FlowGraph {
@@ -58,6 +61,7 @@ impl FlowGraph {
             node_border_color: 0xe2e2e2,
             measured: false,
             canvas_origin: Rc::new(Cell::new((0.0, 0.0))),
+            anim_start: Instant::now(),
         }
     }
 
@@ -726,6 +730,19 @@ impl Render for FlowGraph {
         let state_for_key = self.state.clone();
         let state_for_pinch = self.state.clone();
 
+        let has_animated_edges = self
+            .state
+            .read(cx)
+            .edges
+            .iter()
+            .any(|edge| !edge.hidden && edge.animated);
+        let anim_phase = if has_animated_edges {
+            window.request_animation_frame();
+            self.anim_start.elapsed().as_secs_f32() * 32.0
+        } else {
+            0.0
+        };
+
         div()
             .id("flow-graph")
             .track_focus(&self.focus_handle)
@@ -751,7 +768,7 @@ impl Render for FlowGraph {
                             origin_cell.set(origin);
                             Self::paint_grid(&bounds, &viewport_for_canvas, grid_color, bg_pattern, window);
                             let state = state_for_canvas.read(cx);
-                            edges::paint_edges(state, origin, window);
+                            edges::paint_edges(state, origin, anim_phase, window);
 
                             // Paint draft connection line
                             if let Some(ref draft) = connecting_draft {
