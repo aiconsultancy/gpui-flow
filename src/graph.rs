@@ -1460,6 +1460,58 @@ impl Render for FlowGraph {
                         return;
                     }
 
+                    // Copy selected nodes & internal edges: Cmd+C
+                    if key == "c" && event.keystroke.modifiers.platform && graph_focused {
+                        state_for_key.update(cx, |state, _| {
+                            state.copy_selected();
+                        });
+                        return;
+                    }
+
+                    // Paste clipboard nodes & edges: Cmd+V
+                    if key == "v" && event.keystroke.modifiers.platform && graph_focused {
+                        let pasted = state_for_key.update(cx, |state, _| state.paste_clipboard());
+                        if pasted > 0 {
+                            cx.notify(entity_id);
+                        }
+                        return;
+                    }
+
+                    // Duplicate selected nodes: Cmd+D
+                    if key == "d" && event.keystroke.modifiers.platform && graph_focused {
+                        let pasted = state_for_key.update(cx, |state, _| {
+                            if state.copy_selected() > 0 {
+                                state.paste_clipboard()
+                            } else {
+                                0
+                            }
+                        });
+                        if pasted > 0 {
+                            cx.notify(entity_id);
+                        }
+                        return;
+                    }
+
+                    // Arrow-key nudging (8px, or 24px with Shift)
+                    if graph_focused && !event.keystroke.modifiers.platform {
+                        let step = if event.keystroke.modifiers.shift { 24.0 } else { 8.0 };
+                        let nudge = match key {
+                            "up" => Some((0.0, -step)),
+                            "down" => Some((0.0, step)),
+                            "left" => Some((-step, 0.0)),
+                            "right" => Some((step, 0.0)),
+                            _ => None,
+                        };
+                        if let Some((dx, dy)) = nudge {
+                            let moved = state_for_key
+                                .update(cx, |state, _| state.nudge_selected_nodes(dx, dy));
+                            if moved {
+                                cx.notify(entity_id);
+                            }
+                            return;
+                        }
+                    }
+
                     if (key == "backspace" || key == "delete") && graph_focused {
                         state_for_key.update(cx, |state, _| {
                             state.push_undo();
