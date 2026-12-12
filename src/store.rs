@@ -143,6 +143,27 @@ impl FlowState {
         self.node_lookup.get(id).map(|&i| &mut self.nodes[i])
     }
 
+    /// Return the ID of the first currently selected node, if any.
+    pub fn selected_node_id(&self) -> Option<NodeId> {
+        self.nodes
+            .iter()
+            .find(|node| node.selected)
+            .map(|node| node.id.clone())
+    }
+
+    /// Update a node's label in place. Returns true if the node existed and changed.
+    pub fn set_node_label(&mut self, id: &NodeId, label: impl Into<SharedString>) -> bool {
+        let next = label.into();
+        let Some(node) = self.get_node_mut(id) else {
+            return false;
+        };
+        if node.label == next {
+            return false;
+        }
+        node.label = next;
+        true
+    }
+
     /// Set all nodes, rebuilding the index.
     pub fn set_nodes(&mut self, nodes: Vec<FlowNode>) {
         self.nodes = nodes;
