@@ -385,6 +385,7 @@ impl FlowGraph {
                                     from_point,
                                     to_point: (mouse_pos.x.as_f32(), mouse_pos.y.as_f32()),
                                     snap_target: None,
+                                    reconnecting_edge: None,
                                 });
                                 // Prevent node drag
                                 state.drag_state = None;
@@ -648,7 +649,7 @@ impl Render for FlowGraph {
         let cull_margin = 200.0;
 
         // Read state, extract what we need, then release the borrow
-        let (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements) = {
+        let (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors) = {
             let state = self.state.read(cx);
             let viewport = state.viewport;
             let is_panning = state.pan_drag.is_some();
@@ -684,13 +685,21 @@ impl Render for FlowGraph {
                 .map(|&i| state.nodes[i].clone())
                 .collect();
 
-            // Edge labels
+            // Edge labels & reconnectable endpoint handles for selected edges
             let bg = self.bg_color;
             let mut edge_label_elements: Vec<AnyElement> = Vec::new();
+            let mut reconnect_anchors: Vec<(EdgeId, NodeId, Option<SharedString>, HandleType, HandlePosition, (f32, f32), (f32, f32))> = Vec::new();
             for edge in &state.edges {
+                if edge.hidden {
+                    continue;
+                }
                 if let Some(ref label) = edge.label {
                     if let Some((lx, ly)) = edges::compute_edge_label_position(state, edge) {
-                        let label_color = edge.color.unwrap_or(0xb1b1b7);
+                        let label_color = if edge.selected {
+                            0x3b82f6
+                        } else {
+                            edge.color.unwrap_or(0xb1b1b7)
+                        };
                         edge_label_elements.push(
                             div()
                                 .absolute()
@@ -699,6 +708,8 @@ impl Render for FlowGraph {
                                 .px_2()
                                 .py_0p5()
                                 .bg(gpui::rgb(bg))
+                                .border_1()
+                                .border_color(gpui::rgb(if edge.selected { 0x3b82f6 } else { self.node_border_color }))
                                 .rounded_sm()
                                 .text_xs()
                                 .text_color(gpui::rgb(label_color))
@@ -707,15 +718,97 @@ impl Render for FlowGraph {
                         );
                     }
                 }
+                if edge.selected && !is_connecting {
+                    if let Some((src_pt, src_pos, dst_pt, dst_pos)) = edges::edge_endpoints(state, edge) {
+                        // Anchor at target end (dragging it reconnects target, anchored at source)
+                        reconnect_anchors.push((
+                            edge.id.clone(),
+                            edge.source.clone(),
+                            edge.source_handle.clone(),
+                            HandleType::Source,
+                            src_pos,
+                            src_pt,
+                            dst_pt,
+                        ));
+                        // Anchor at source end (dragging it reconnects source, anchored at target)
+                        reconnect_anchors.push((
+                            edge.id.clone(),
+                            edge.target.clone(),
+                            edge.target_handle.clone(),
+                            HandleType::Target,
+                            dst_pos,
+                            dst_pt,
+                            src_pt,
+                        ));
+                    }
+                }
             }
 
-            (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements)
+            (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors)
         }; // state borrow ends here
 
-        // Render only visible nodes
-        let mut node_elements: Vec<AnyElement> = Vec::with_capacity(visible_nodes.len());
+        // Split background group nodes (z_index < 0) from foreground nodes so edges paint above groups
+        let mut bg_node_elements: Vec<AnyElement> = Vec::new();
+        let mut fg_node_elements: Vec<AnyElement> = Vec::with_capacity(visible_nodes.len());
         for node in &visible_nodes {
-            node_elements.push(self.render_node(node, &viewport, is_connecting, snap_node_id.as_ref(), entity_id, window, cx));
+            let el = self.render_node(node, &viewport, is_connecting, snap_node_id.as_ref(), entity_id, window, cx);
+            if node.z_index < 0 {
+                bg_node_elements.push(el);
+            } else {
+                fg_node_elements.push(el);
+            }
+        }
+
+        // Draggable reconnect endpoint rings for selected edges
+        let mut reconnect_elements: Vec<AnyElement> = Vec::with_capacity(reconnect_anchors.len());
+        for (idx, (edge_id, fixed_node, fixed_handle, fixed_type, fixed_pos, fixed_pt, drag_pt)) in
+            reconnect_anchors.into_iter().enumerate()
+        {
+            let state_ref = self.state.clone();
+            let origin_ref = self.canvas_origin.clone();
+            reconnect_elements.push(
+                div()
+                    .id(("edge-reconnect", idx))
+                    .absolute()
+                    .left(px(drag_pt.0 - 8.0))
+                    .top(px(drag_pt.1 - 8.0))
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(CursorStyle::Crosshair)
+                    .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                        let (ox, oy) = origin_ref.get();
+                        let mx = event.position.x.as_f32() - ox;
+                        let my = event.position.y.as_f32() - oy;
+                        state_ref.update(cx, |state, _| {
+                            state.connecting = Some(ConnectionDraft {
+                                from_node: fixed_node.clone(),
+                                from_handle: fixed_handle.clone(),
+                                from_type: fixed_type,
+                                from_position: fixed_pos,
+                                from_point: fixed_pt,
+                                to_point: (mx, my),
+                                snap_target: None,
+                                reconnecting_edge: Some(edge_id.clone()),
+                            });
+                            state.drag_state = None;
+                            state.pan_drag = None;
+                        });
+                        cx.notify(entity_id);
+                    })
+                    .child(
+                        div()
+                            .w(px(10.0))
+                            .h(px(10.0))
+                            .rounded_full()
+                            .bg(gpui::rgb(0x3b82f6))
+                            .border_2()
+                            .border_color(gpui::rgb(0xffffff)),
+                    )
+                    .into_any_element(),
+            );
         }
 
         let state_for_canvas = self.state.clone();
@@ -757,38 +850,53 @@ impl Render for FlowGraph {
             } else {
                 CursorStyle::Arrow
             })
-            // Background grid + edge painting layer
+            // Background grid layer
             .child(
                 canvas(
                     |_bounds, _window, _cx| {},
                     {
                         let origin_cell = self.canvas_origin.clone();
-                        move |bounds, _: (), window, cx| {
+                        move |bounds, _: (), window, _cx| {
                             let origin = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
                             origin_cell.set(origin);
                             Self::paint_grid(&bounds, &viewport_for_canvas, grid_color, bg_pattern, window);
-                            let state = state_for_canvas.read(cx);
-                            edges::paint_edges(state, origin, anim_phase, window);
-
-                            // Paint draft connection line
-                            if let Some(ref draft) = connecting_draft {
-                                Self::paint_connection_draft(draft, origin, window);
-                            }
-
-                            // Paint selection box
-                            if let Some(ref sel) = selection_box {
-                                Self::paint_selection_box(sel, origin, window);
-                            }
                         }
                     },
                 )
                 .absolute()
                 .size_full(),
             )
-            // Node layer
-            .children(node_elements)
+            // Background group nodes (z_index < 0) render behind edges
+            .children(bg_node_elements)
+            // Edge painting, connection draft & selection box layer
+            .child(
+                canvas(
+                    |_bounds, _window, _cx| {},
+                    move |bounds, _: (), window, cx| {
+                        let origin = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
+                        let state = state_for_canvas.read(cx);
+                        edges::paint_edges(state, origin, anim_phase, window);
+
+                        // Paint draft connection line
+                        if let Some(ref draft) = connecting_draft {
+                            Self::paint_connection_draft(draft, origin, window);
+                        }
+
+                        // Paint selection box
+                        if let Some(ref sel) = selection_box {
+                            Self::paint_selection_box(sel, origin, window);
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            // Foreground node layer
+            .children(fg_node_elements)
             // Edge labels
             .children(edge_label_elements)
+            // Reconnectable endpoint handles on selected edges
+            .children(reconnect_elements)
             // Mouse down on empty space → start panning, deselect, or edge selection
             .on_mouse_down(MouseButton::Left, {
                 let entity_id = entity_id;
@@ -802,10 +910,10 @@ impl Render for FlowGraph {
                             return;
                         }
 
-                        // Try edge hit testing
+                        // Try edge hit testing (generous 9px click tolerance)
                         let mx = mouse_pos.x.as_f32();
                         let my = mouse_pos.y.as_f32();
-                        if let Some(edge_id) = edges::hit_test_edges(state, mx, my, 5.0) {
+                        if let Some(edge_id) = edges::hit_test_edges(state, mx, my, 9.0) {
                             if !event.modifiers.platform {
                                 for n in &mut state.nodes {
                                     n.selected = false;
@@ -981,7 +1089,19 @@ impl Render for FlowGraph {
                                     target_handle,
                                 };
 
-                                if state.is_valid_connection(&connection) {
+                                if let Some(existing_id) = draft.reconnecting_edge {
+                                    if connection.source != connection.target {
+                                        state.push_undo();
+                                        if let Some(edge) =
+                                            state.edges.iter_mut().find(|e| e.id == existing_id)
+                                        {
+                                            edge.source = connection.source;
+                                            edge.target = connection.target;
+                                            edge.source_handle = connection.source_handle;
+                                            edge.target_handle = connection.target_handle;
+                                        }
+                                    }
+                                } else if state.is_valid_connection(&connection) {
                                     state.push_undo();
                                     let edge_id: SharedString =
                                         format!("e{}-{}", connection.source, connection.target)

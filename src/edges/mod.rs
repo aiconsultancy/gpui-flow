@@ -16,6 +16,20 @@ const ARROW_SIZE: f32 = 6.0;
 const DASH_LEN: f32 = 7.0;
 const GAP_LEN: f32 = 5.0;
 
+/// Compute canvas-local source and target handle centers and positions for an edge.
+pub fn edge_endpoints(
+    state: &FlowState,
+    edge: &FlowEdge,
+) -> Option<((f32, f32), HandlePosition, (f32, f32), HandlePosition)> {
+    let source_node = state.get_node(&edge.source)?;
+    let target_node = state.get_node(&edge.target)?;
+    let source_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
+    let target_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
+    let src = handle_center_from_node(source_node, source_pos, &state.viewport);
+    let dst = handle_center_from_node(target_node, target_pos, &state.viewport);
+    Some((src, source_pos, dst, target_pos))
+}
+
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
 /// `anim_phase` is the marching-ants dash offset in pixels for `edge.animated` edges.
 pub fn paint_edges(
@@ -33,8 +47,16 @@ pub fn paint_edges(
     let default_edge_color: u32 = 0xb1b1b7;
     let selected_edge_color: u32 = 0x3b82f6;
 
+    let reconnecting_id = state
+        .connecting
+        .as_ref()
+        .and_then(|draft| draft.reconnecting_edge.as_ref());
+
     for edge in &state.edges {
         if edge.hidden {
+            continue;
+        }
+        if reconnecting_id.is_some_and(|id| *id == edge.id) {
             continue;
         }
 
@@ -428,8 +450,16 @@ pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option
 
 /// Hit test all edges — return the ID of the first edge within `threshold` pixels of (mx, my).
 pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Option<EdgeId> {
+    let reconnecting_id = state
+        .connecting
+        .as_ref()
+        .and_then(|draft| draft.reconnecting_edge.as_ref());
+
     for edge in &state.edges {
         if edge.hidden {
+            continue;
+        }
+        if reconnecting_id.is_some_and(|id| *id == edge.id) {
             continue;
         }
 
