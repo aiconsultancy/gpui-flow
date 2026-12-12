@@ -39,6 +39,10 @@ pub struct FlowState {
     pub selection_box: Option<SelectionBox>,
     pub helper_lines: HelperLines,
     pub context_menu: Option<ContextMenuState>,
+    /// Optional radius (in flow pixels) for Proximity Auto-Connect while dragging.
+    pub proximity_connect_radius: Option<f32>,
+    /// Active `(source, target)` preview edge computed while dragging near a neighbor.
+    pub proximity_preview: Option<(NodeId, NodeId)>,
     // Undo/redo
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
@@ -79,6 +83,8 @@ impl FlowState {
             selection_box: None,
             helper_lines: HelperLines::default(),
             context_menu: None,
+            proximity_connect_radius: None,
+            proximity_preview: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clipboard_nodes: Vec::new(),
@@ -820,6 +826,68 @@ impl FlowState {
             if edge.hidden {
                 edge.selected = false;
             }
+        }
+    }
+
+    /// Find the closest unconnected visible foreground node within `radius` flow
+    /// pixels of `dragged_id` for Proximity Auto-Connect.
+    pub fn find_proximity_candidate(
+        &self,
+        dragged_id: &NodeId,
+        radius: f32,
+    ) -> Option<(NodeId, NodeId)> {
+        let dragged = self.get_node(dragged_id)?;
+        let dw = dragged
+            .width
+            .or_else(|| dragged.measured_width.map(|p| p.as_f32()))
+            .unwrap_or(150.0);
+        let dh = dragged
+            .height
+            .or_else(|| dragged.measured_height.map(|p| p.as_f32()))
+            .unwrap_or(54.0);
+        let dcx = dragged.position.x + dw * 0.5;
+        let dcy = dragged.position.y + dh * 0.5;
+
+        let mut best: Option<(f32, &FlowNode, f32)> = None;
+        for other in &self.nodes {
+            if other.hidden || other.z_index < 0 || other.id == *dragged_id {
+                continue;
+            }
+            let already_connected = self.edges.iter().any(|e| {
+                (e.source == *dragged_id && e.target == other.id)
+                    || (e.source == other.id && e.target == *dragged_id)
+            });
+            if already_connected {
+                continue;
+            }
+            let ow = other
+                .width
+                .or_else(|| other.measured_width.map(|p| p.as_f32()))
+                .unwrap_or(150.0);
+            let oh = other
+                .height
+                .or_else(|| other.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(54.0);
+            let ocx = other.position.x + ow * 0.5;
+            let ocy = other.position.y + oh * 0.5;
+
+            // Edge-to-edge gap distance between AABBs
+            let gap_x = (dcx - ocx).abs() - (dw + ow) * 0.5;
+            let gap_y = (dcy - ocy).abs() - (dh + oh) * 0.5;
+            let dist = gap_x.max(0.0).hypot(gap_y.max(0.0));
+            if dist <= radius {
+                let is_better = best.is_none_or(|(b_dist, _, _)| dist < b_dist);
+                if is_better {
+                    best = Some((dist, other, ocx));
+                }
+            }
+        }
+
+        let (_, other, ocx) = best?;
+        if ocx <= dcx {
+            Some((other.id.clone(), dragged_id.clone()))
+        } else {
+            Some((dragged_id.clone(), other.id.clone()))
         }
     }
 }

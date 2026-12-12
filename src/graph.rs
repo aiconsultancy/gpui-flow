@@ -1446,6 +1446,13 @@ impl Render for FlowGraph {
                                     node.position = FlowPoint::new(new_x, new_y);
                                 }
                             }
+                            if let Some(radius) = state.proximity_connect_radius {
+                                state.proximity_preview = origins
+                                    .first()
+                                    .and_then(|(id, _)| state.find_proximity_candidate(id, radius));
+                            } else {
+                                state.proximity_preview = None;
+                            }
                             changed = true;
                         }
                         // Canvas panning
@@ -1529,6 +1536,16 @@ impl Render for FlowGraph {
                         if state.drag_state.is_some() {
                             state.drag_state = None;
                             state.helper_lines = HelperLines::default();
+                            if let Some((src, dst)) = state.proximity_preview.take() {
+                                let edge_id = format!("e-prox-{src}-{dst}");
+                                state.push_undo();
+                                state.edges.push(
+                                    FlowEdge::new(edge_id, src, dst)
+                                        .color(0x10b981)
+                                        .stroke_width(2.2)
+                                        .animated(true),
+                                );
+                            }
                             for n in &mut state.nodes {
                                 n.dragging = false;
                             }
