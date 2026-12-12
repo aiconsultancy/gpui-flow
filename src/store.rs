@@ -33,6 +33,7 @@ pub struct FlowState {
     pub handle_bounds: HashMap<HandleKey, ResolvedHandle>,
     // Interaction state
     pub drag_state: Option<DragState>,
+    pub resize_state: Option<ResizeState>,
     pub pan_drag: Option<PanDragState>,
     pub connecting: Option<ConnectionDraft>,
     pub selection_box: Option<SelectionBox>,
@@ -63,6 +64,7 @@ impl FlowState {
             viewport: Viewport::default(),
             handle_bounds: HashMap::new(),
             drag_state: None,
+            resize_state: None,
             pan_drag: None,
             connecting: None,
             selection_box: None,

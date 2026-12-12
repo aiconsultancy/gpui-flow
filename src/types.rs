@@ -117,11 +117,16 @@ pub struct FlowNode {
     pub selectable: bool,
     pub connectable: bool,
     pub deletable: bool,
+    pub resizable: bool,
     pub hidden: bool,
     pub z_index: i32,
     /// Optional parent node ID (e.g. a Subflow group container). Dragging the
     /// parent moves all of its descendants together.
     pub parent_id: Option<NodeId>,
+    /// Explicit width override (e.g. from Node Resizer).
+    pub width: Option<f32>,
+    /// Explicit height override (e.g. from Node Resizer).
+    pub height: Option<f32>,
     pub measured_width: Option<Pixels>,
     pub measured_height: Option<Pixels>,
 }
@@ -140,9 +145,12 @@ impl FlowNode {
             selectable: true,
             connectable: true,
             deletable: true,
+            resizable: false,
             hidden: false,
             z_index: 0,
             parent_id: None,
+            width: None,
+            height: None,
             measured_width: None,
             measured_height: None,
         }
@@ -178,6 +186,11 @@ impl FlowNode {
 
     pub fn parent(mut self, parent_id: impl Into<SharedString>) -> Self {
         self.parent_id = Some(parent_id.into());
+        self
+    }
+
+    pub fn resizable(mut self, resizable: bool) -> Self {
+        self.resizable = resizable;
         self
     }
 }
@@ -350,6 +363,16 @@ pub struct DragState {
     pub origin_mouse: (f32, f32),
     /// Original flow-space positions of all dragged nodes.
     pub node_origins: Vec<(NodeId, FlowPoint)>,
+}
+
+/// State tracked during a node resize operation (Node Resizer).
+#[derive(Debug, Clone)]
+pub struct ResizeState {
+    pub node_id: NodeId,
+    /// Canvas-local mouse position where resizing started.
+    pub origin_mouse: (f32, f32),
+    /// Original (width, height) in flow coordinates.
+    pub origin_size: (f32, f32),
 }
 
 /// State tracked during a canvas pan drag.
