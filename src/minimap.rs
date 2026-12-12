@@ -1,3 +1,6 @@
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::*;
 
 use crate::store::FlowState;
@@ -14,6 +17,9 @@ pub struct Minimap {
     state: Entity<FlowState>,
     /// Container bounds captured during rendering (for viewport calculations).
     container_bounds: Option<(f32, f32)>,
+    bg_color: u32,
+    border_color: u32,
+    origin: Rc<Cell<(f32, f32)>>,
 }
 
 impl Minimap {
@@ -21,6 +27,9 @@ impl Minimap {
         Self {
             state,
             container_bounds: None,
+            bg_color: 0x1a1a1a,
+            border_color: 0x3f3f46,
+            origin: Rc::new(Cell::new((0.0, 0.0))),
         }
     }
 
@@ -28,6 +37,12 @@ impl Minimap {
     pub fn container_bounds(mut self, width: f32, height: f32) -> Self {
         self.container_bounds = Some((width, height));
         self
+    }
+
+    /// Update theme colors at runtime to match the host application's theme.
+    pub fn set_theme_colors(&mut self, bg: u32, border: u32) {
+        self.bg_color = bg;
+        self.border_color = border;
     }
 }
 
@@ -37,20 +52,25 @@ impl Render for Minimap {
         let state_for_mouse = self.state.clone();
         let entity_id = cx.entity_id();
         let container = self.container_bounds.unwrap_or((900.0, 600.0));
+        let origin_for_canvas = self.origin.clone();
+        let origin_for_down = self.origin.clone();
+        let origin_for_move = self.origin.clone();
 
         div()
             .id("flow-minimap")
             .w(px(MINIMAP_WIDTH))
             .h(px(MINIMAP_HEIGHT))
-            .bg(gpui::rgba(0x1a1a1acc))
+            .bg(gpui::rgb(self.bg_color))
             .rounded_md()
             .border_1()
-            .border_color(gpui::rgba(0xffffff33))
+            .border_color(gpui::rgb(self.border_color))
+            .shadow_sm()
             .overflow_hidden()
             .child(
                 canvas(
                     |_bounds, _window, _cx| {},
                     move |bounds, _: (), window, cx| {
+                        origin_for_canvas.set((bounds.origin.x.as_f32(), bounds.origin.y.as_f32()));
                         let state = state_for_canvas.read(cx);
                         paint_minimap(&bounds, state, container, window);
                     },
@@ -61,8 +81,9 @@ impl Render for Minimap {
                 let state = state_for_mouse.clone();
                 let entity_id = entity_id;
                 move |event, _window, cx| {
-                    let mx = event.position.x.as_f32();
-                    let my = event.position.y.as_f32();
+                    let (ox, oy) = origin_for_down.get();
+                    let mx = event.position.x.as_f32() - ox;
+                    let my = event.position.y.as_f32() - oy;
                     pan_to_minimap_point(&state, mx, my, container, cx);
                     cx.notify(entity_id);
                 }
@@ -72,8 +93,9 @@ impl Render for Minimap {
                 let entity_id = entity_id;
                 move |event, _window, cx| {
                     if event.pressed_button == Some(MouseButton::Left) {
-                        let mx = event.position.x.as_f32();
-                        let my = event.position.y.as_f32();
+                        let (ox, oy) = origin_for_move.get();
+                        let mx = event.position.x.as_f32() - ox;
+                        let my = event.position.y.as_f32() - oy;
                         pan_to_minimap_point(&state, mx, my, container, cx);
                         cx.notify(entity_id);
                     }

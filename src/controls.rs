@@ -2,12 +2,17 @@ use gpui::*;
 
 use crate::store::FlowState;
 
-/// A controls panel with zoom +/-, fit-view, and lock buttons.
+/// A controls panel with zoom +/-, fit-view, and interactivity lock buttons.
 ///
 /// Position this absolutely in a corner of your flow graph container.
 pub struct Controls {
     state: Entity<FlowState>,
     container_size: (f32, f32),
+    bg_color: u32,
+    border_color: u32,
+    text_color: u32,
+    hover_color: u32,
+    active_color: u32,
 }
 
 impl Controls {
@@ -15,6 +20,11 @@ impl Controls {
         Self {
             state,
             container_size: (900.0, 600.0),
+            bg_color: 0x18181b,
+            border_color: 0x27272a,
+            text_color: 0xa1a1aa,
+            hover_color: 0x27272a,
+            active_color: 0x3b82f6,
         }
     }
 
@@ -23,6 +33,22 @@ impl Controls {
         self.container_size = (width, height);
         self
     }
+
+    /// Update theme colors at runtime to match the host application's theme.
+    pub fn set_theme_colors(
+        &mut self,
+        bg: u32,
+        border: u32,
+        text: u32,
+        hover: u32,
+        active: u32,
+    ) {
+        self.bg_color = bg;
+        self.border_color = border;
+        self.text_color = text;
+        self.hover_color = hover;
+        self.active_color = active;
+    }
 }
 
 impl Render for Controls {
@@ -30,19 +56,28 @@ impl Render for Controls {
         let state_zoom_in = self.state.clone();
         let state_zoom_out = self.state.clone();
         let state_fit = self.state.clone();
+        let state_lock = self.state.clone();
+        let is_locked = !self.state.read(cx).interactive;
         let (cw, ch) = self.container_size;
         let entity_id = cx.entity_id();
+
+        let bg = self.bg_color;
+        let border = self.border_color;
+        let text = self.text_color;
+        let hover = self.hover_color;
+        let active = self.active_color;
 
         div()
             .flex()
             .flex_col()
             .gap_1()
             .p_1()
-            .bg(gpui::rgba(0x18181b_ee))
+            .bg(gpui::rgb(bg))
             .rounded_md()
             .border_1()
-            .border_color(gpui::rgb(0x27272a))
-            .child(control_button("+", {
+            .border_color(gpui::rgb(border))
+            .shadow_sm()
+            .child(control_button("+", text, hover, false, active, {
                 move |_, _, cx| {
                     state_zoom_in.update(cx, |state, _| {
                         state.zoom_in(cw, ch);
@@ -50,8 +85,7 @@ impl Render for Controls {
                     cx.notify(entity_id);
                 }
             }))
-            .child(control_button("\u{2212}", {
-                // Unicode minus sign
+            .child(control_button("\u{2212}", text, hover, false, active, {
                 move |_, _, cx| {
                     state_zoom_out.update(cx, |state, _| {
                         state.zoom_out(cw, ch);
@@ -59,14 +93,8 @@ impl Render for Controls {
                     cx.notify(entity_id);
                 }
             }))
-            .child(
-                div()
-                    .h(px(1.0))
-                    .bg(gpui::rgb(0x27272a))
-                    .mx_1(),
-            )
-            .child(control_button("\u{2922}", {
-                // Fit view icon (↢)
+            .child(div().h(px(1.0)).bg(gpui::rgb(border)).mx_1())
+            .child(control_button("\u{2922}", text, hover, false, active, {
                 move |_, _, cx| {
                     state_fit.update(cx, |state, _| {
                         state.fit_view(40.0, cw, ch);
@@ -74,14 +102,34 @@ impl Render for Controls {
                     cx.notify(entity_id);
                 }
             }))
+            .child(div().h(px(1.0)).bg(gpui::rgb(border)).mx_1())
+            .child(control_button(
+                if is_locked { "L" } else { "U" },
+                text,
+                hover,
+                is_locked,
+                active,
+                {
+                    move |_, _, cx| {
+                        state_lock.update(cx, |state, _| {
+                            state.interactive = !state.interactive;
+                        });
+                        cx.notify(entity_id);
+                    }
+                },
+            ))
     }
 }
 
 fn control_button(
     label: &'static str,
+    text_color: u32,
+    hover_color: u32,
+    latched: bool,
+    active_color: u32,
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
-    div()
+    let mut btn = div()
         .id(SharedString::from(label))
         .w(px(28.0))
         .h(px(28.0))
@@ -91,7 +139,16 @@ fn control_button(
         .rounded_sm()
         .cursor(CursorStyle::PointingHand)
         .text_sm()
-        .text_color(gpui::rgb(0xa1a1aa))
+        .hover(move |style| style.bg(gpui::rgb(hover_color)))
         .on_mouse_down(MouseButton::Left, on_click)
-        .child(label)
+        .child(label);
+
+    if latched {
+        btn = btn
+            .bg(gpui::rgb(active_color))
+            .text_color(gpui::rgb(0xffffff));
+    } else {
+        btn = btn.text_color(gpui::rgb(text_color));
+    }
+    btn
 }
