@@ -899,4 +899,37 @@ impl FlowState {
             Some((dragged_id.clone(), other.id.clone()))
         }
     }
+
+    /// Select a node by id and center the viewport onto it at `target_zoom`.
+    pub fn focus_node(
+        &mut self,
+        node_id: &NodeId,
+        container_width: f32,
+        container_height: f32,
+        target_zoom: f32,
+    ) -> bool {
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        let w = node
+            .width
+            .or_else(|| node.measured_width.map(|p| p.as_f32()))
+            .unwrap_or(150.0);
+        let h = node
+            .height
+            .or_else(|| node.measured_height.map(|p| p.as_f32()))
+            .unwrap_or(54.0);
+        let cx_flow = node.position.x + w * 0.5;
+        let cy_flow = node.position.y + h * 0.5;
+
+        for n in &mut self.nodes {
+            n.selected = n.id == *node_id;
+        }
+        for e in &mut self.edges {
+            e.selected = false;
+        }
+        self.viewport.zoom = target_zoom.clamp(self.min_zoom, self.max_zoom);
+        self.set_center(cx_flow, cy_flow, container_width, container_height);
+        true
+    }
 }
