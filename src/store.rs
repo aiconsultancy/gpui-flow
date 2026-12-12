@@ -473,4 +473,36 @@ impl FlowState {
         }
         self.edges.push(edge);
     }
+
+    /// Look up a mutable reference to an edge by id.
+    pub fn get_edge_mut(&mut self, id: &EdgeId) -> Option<&mut FlowEdge> {
+        self.edges.iter_mut().find(|edge| edge.id == *id)
+    }
+
+    /// Toggle marching-ant animation on an edge by id. Returns `true` if found.
+    pub fn set_edge_animated(&mut self, id: &EdgeId, animated: bool) -> bool {
+        let Some(edge) = self.get_edge_mut(id) else {
+            return false;
+        };
+        edge.animated = animated;
+        true
+    }
+
+    /// Set the stroke color (or reset to theme default with `None`) on an edge by id.
+    pub fn set_edge_color(&mut self, id: &EdgeId, color: Option<u32>) -> bool {
+        let Some(edge) = self.get_edge_mut(id) else {
+            return false;
+        };
+        edge.color = color;
+        true
+    }
+
+    /// Update the midpoint label of an edge by id.
+    pub fn set_edge_label(&mut self, id: &EdgeId, label: Option<SharedString>) -> bool {
+        let Some(edge) = self.get_edge_mut(id) else {
+            return false;
+        };
+        edge.label = label;
+        true
+    }
 }
