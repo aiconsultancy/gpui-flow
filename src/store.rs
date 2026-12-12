@@ -38,6 +38,7 @@ pub struct FlowState {
     pub connecting: Option<ConnectionDraft>,
     pub selection_box: Option<SelectionBox>,
     pub helper_lines: HelperLines,
+    pub context_menu: Option<ContextMenuState>,
     // Undo/redo
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
@@ -77,6 +78,7 @@ impl FlowState {
             connecting: None,
             selection_box: None,
             helper_lines: HelperLines::default(),
+            context_menu: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clipboard_nodes: Vec::new(),

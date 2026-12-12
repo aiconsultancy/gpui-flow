@@ -12,6 +12,8 @@ use crate::types::*;
 
 type NodeRendererFn = Box<dyn Fn(&FlowNode, &mut Window, &mut App) -> AnyElement>;
 type NodeToolbarFn = Box<dyn Fn(&FlowNode, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
+type ContextMenuFn =
+    Box<dyn Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 
 /// The top-level flow graph component.
 ///
@@ -23,6 +25,8 @@ pub struct FlowGraph {
     default_renderer: Option<NodeRendererFn>,
     /// Optional floating toolbar rendered above a single selected node (React Flow NodeToolbar).
     node_toolbar_renderer: Option<NodeToolbarFn>,
+    /// Optional right-click context menu renderer for nodes and canvas background.
+    context_menu_renderer: Option<ContextMenuFn>,
     /// Called when a new connection is completed.
     on_connect: Option<Box<dyn Fn(&Connection, &mut FlowState)>>,
     /// Custom validation for connections. Return false to reject.
@@ -55,6 +59,7 @@ impl FlowGraph {
             node_renderers: HashMap::new(),
             default_renderer: None,
             node_toolbar_renderer: None,
+            context_menu_renderer: None,
             on_connect: None,
             is_valid_connection: None,
             show_node_chrome: true,
@@ -95,6 +100,16 @@ impl FlowGraph {
         renderer: impl Fn(&FlowNode, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         self.node_toolbar_renderer = Some(Box::new(renderer));
+        self
+    }
+
+    /// Register a right-click context menu renderer for nodes and the canvas.
+    pub fn context_menu(
+        mut self,
+        renderer: impl Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement
+            + 'static,
+    ) -> Self {
+        self.context_menu_renderer = Some(Box::new(renderer));
         self
     }
 
@@ -172,7 +187,7 @@ impl FlowGraph {
         viewport: &Viewport,
         is_connecting: bool,
         snap_node_id: Option<&NodeId>,
-        _entity_id: EntityId,
+        entity_id: EntityId,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -329,6 +344,30 @@ impl FlowGraph {
             })
             .when(selected, |el: Stateful<Div>| {
                 el.border_2().border_color(gpui::rgb(0x3b82f6))
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let node_id = node_id.clone();
+                let state = state.clone();
+                let origin = self.canvas_origin.clone();
+                move |event, _window, cx| {
+                    let (ox, oy) = origin.get();
+                    let mx = event.position.x.as_f32() - ox;
+                    let my = event.position.y.as_f32() - oy;
+                    state.update(cx, |state, _| {
+                        for n in &mut state.nodes {
+                            n.selected = n.id == node_id;
+                        }
+                        for e in &mut state.edges {
+                            e.selected = false;
+                        }
+                        state.context_menu = Some(ContextMenuState {
+                            screen_pos: (mx, my),
+                            node_id: Some(node_id.clone()),
+                        });
+                    });
+                    cx.notify(entity_id);
+                    cx.stop_propagation();
+                }
             })
             .on_mouse_down(MouseButton::Left, {
                 let node_id = node_id.clone();
@@ -854,7 +893,7 @@ impl Render for FlowGraph {
         let cull_margin = 200.0;
 
         // Read state, extract what we need, then release the borrow
-        let (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors, helper_lines) = {
+        let (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors, helper_lines, context_menu_state) = {
             let state = self.state.read(cx);
             let viewport = state.viewport;
             let is_panning = state.pan_drag.is_some();
@@ -988,7 +1027,8 @@ impl Render for FlowGraph {
             }
 
             let helper_lines = state.helper_lines;
-            (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors, helper_lines)
+            let context_menu_state = state.context_menu.clone();
+            (viewport, is_panning, is_connecting, snap_node_id, connecting_draft, selection_box, visible_nodes, edge_label_elements, reconnect_anchors, helper_lines, context_menu_state)
         }; // state borrow ends here
 
         // Split background group nodes (z_index < 0) from foreground nodes so edges paint above groups
@@ -1074,6 +1114,19 @@ impl Render for FlowGraph {
             );
         }
 
+        let context_menu_element: Option<AnyElement> = context_menu_state.as_ref().and_then(|menu| {
+            self.context_menu_renderer.as_ref().map(|render_fn| {
+                let content = render_fn(menu, &self.state, window, cx);
+                div()
+                    .absolute()
+                    .left(px(menu.screen_pos.0))
+                    .top(px(menu.screen_pos.1))
+                    .child(content)
+                    .into_any_element()
+            })
+        });
+
+        let state_for_right_click = self.state.clone();
         let state_for_canvas = self.state.clone();
         let viewport_for_canvas = viewport;
         let bg_color = self.bg_color;
@@ -1188,6 +1241,25 @@ impl Render for FlowGraph {
             .children(reconnect_elements)
             // Floating NodeToolbar above single selected node
             .children(toolbar_elements)
+            // Right-click context menu overlay
+            .when_some(context_menu_element, |this, menu_el| this.child(menu_el))
+            // Right-click on canvas background → open canvas context menu
+            .on_mouse_down(MouseButton::Right, {
+                let entity_id = entity_id;
+                let origin = self.canvas_origin.clone();
+                move |event, _window, cx| {
+                    let (ox, oy) = origin.get();
+                    let mx = event.position.x.as_f32() - ox;
+                    let my = event.position.y.as_f32() - oy;
+                    state_for_right_click.update(cx, |state, _| {
+                        state.context_menu = Some(ContextMenuState {
+                            screen_pos: (mx, my),
+                            node_id: None,
+                        });
+                    });
+                    cx.notify(entity_id);
+                }
+            })
             // Mouse down on empty space → start panning, deselect, or edge selection
             .on_mouse_down(MouseButton::Left, {
                 let entity_id = entity_id;
@@ -1196,6 +1268,7 @@ impl Render for FlowGraph {
                     let (ox, oy) = origin.get();
                     let mouse_pos = Point::new(event.position.x - px(ox), event.position.y - px(oy));
                     state_for_mouse_down.update(cx, |state, _| {
+                        state.context_menu = None;
                         // If a node drag, resize, or connection was already started, skip
                         if state.drag_state.is_some()
                             || state.resize_state.is_some()
@@ -1483,6 +1556,17 @@ impl Render for FlowGraph {
                     // flow graph itself is focused — not when a child element
                     // (like an Input inside a node) has focus.
                     let graph_focused = focus.is_focused(window);
+
+                    // Escape dismisses open context menu
+                    if key == "escape" {
+                        let had_menu = state_for_key.update(cx, |state, _| {
+                            state.context_menu.take().is_some()
+                        });
+                        if had_menu {
+                            cx.notify(entity_id);
+                        }
+                        return;
+                    }
 
                     // Undo: Cmd+Z (always allowed)
                     if key == "z" && event.keystroke.modifiers.platform && !event.keystroke.modifiers.shift {

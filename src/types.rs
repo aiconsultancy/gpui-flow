@@ -472,3 +472,11 @@ pub struct HelperLines {
     /// Vertical guide X coordinate in flow space.
     pub vertical: Option<f32>,
 }
+
+/// Active right-click context menu state anchored at canvas-local screen coordinates.
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub screen_pos: (f32, f32),
+    /// Target node ID when right-clicking a node, or `None` for the canvas background.
+    pub node_id: Option<NodeId>,
+}
