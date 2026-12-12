@@ -13,17 +13,25 @@ use self::smooth_step::get_smooth_step_path;
 use self::straight::get_straight_path;
 
 const ARROW_SIZE: f32 = 6.0;
+const DASH_LEN: f32 = 7.0;
+const GAP_LEN: f32 = 5.0;
 
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
-pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
+/// `anim_phase` is the marching-ants dash offset in pixels for `edge.animated` edges.
+pub fn paint_edges(
+    state: &FlowState,
+    origin: (f32, f32),
+    anim_phase: f32,
+    window: &mut Window,
+) {
     let (ox, oy) = origin;
     // Viewport culling bounds (in window coordinates)
     let win_size = window.viewport_size();
     let win_w = win_size.width.as_f32();
     let win_h = win_size.height.as_f32();
     let margin = 100.0;
-    let edge_color: Background = gpui::rgb(0xb1b1b7).into();
-    let selected_color: Background = gpui::rgb(0x555555).into();
+    let default_edge_color: u32 = 0xb1b1b7;
+    let selected_edge_color: u32 = 0x3b82f6;
 
     for edge in &state.edges {
         if edge.hidden {
@@ -31,18 +39,18 @@ pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
         }
 
         // Find source and target nodes (single lookup each)
-        let source_node = match state.get_node(&edge.source) {
-            Some(n) => n,
-            None => continue,
+        let Some(source_node) = state.get_node(&edge.source) else {
+            continue;
         };
-        let target_node = match state.get_node(&edge.target) {
-            Some(n) => n,
-            None => continue,
+        let Some(target_node) = state.get_node(&edge.target) else {
+            continue;
         };
 
         // Compute handle positions and window coordinates
-        let source_handle_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
-        let target_handle_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
+        let source_handle_pos =
+            find_handle_position(source_node, &edge.source_handle, HandleType::Source);
+        let target_handle_pos =
+            find_handle_position(target_node, &edge.target_handle, HandleType::Target);
 
         let (sx, sy) = handle_center_from_node(source_node, source_handle_pos, &state.viewport);
         let (tx, ty) = handle_center_from_node(target_node, target_handle_pos, &state.viewport);
@@ -50,20 +58,30 @@ pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
         let (tx, ty) = (tx + ox, ty + oy);
 
         // Cull edges where both endpoints are off-screen
-        let both_off_x = (sx < -margin && tx < -margin) || (sx > win_w + margin && tx > win_w + margin);
-        let both_off_y = (sy < -margin && ty < -margin) || (sy > win_h + margin && ty > win_h + margin);
+        let both_off_x =
+            (sx < -margin && tx < -margin) || (sx > win_w + margin && tx > win_w + margin);
+        let both_off_y =
+            (sy < -margin && ty < -margin) || (sy > win_h + margin && ty > win_h + margin);
         if both_off_x || both_off_y {
             continue;
         }
 
-        let color: Background = if edge.selected {
-            selected_color.clone()
-        } else if let Some(c) = edge.color {
-            gpui::rgb(c).into()
+        let color_rgb = if edge.selected {
+            selected_edge_color
         } else {
-            edge_color.clone()
+            edge.color.unwrap_or(default_edge_color)
         };
-        let stroke = edge.stroke_width.unwrap_or(2.0);
+        let color: Background = gpui::rgb(color_rgb).into();
+        let stroke = edge.stroke_width.unwrap_or(2.0) + if edge.selected { 1.0 } else { 0.0 };
+        let is_dashed = edge.animated || edge.dashed;
+        let phase = if edge.animated { anim_phase } else { 0.0 };
+
+        // Optional selection halo behind selected edges
+        let halo_color: Option<Background> = if edge.selected {
+            Some(gpui::rgba((color_rgb << 8) | 0x38).into())
+        } else {
+            None
+        };
 
         match edge.edge_type {
             EdgeType::Bezier { curvature } => {
@@ -77,19 +95,41 @@ pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
                     curvature,
                 );
 
-                let mut builder = PathBuilder::stroke(px(stroke));
-                builder.move_to(Point::new(px(bezier.source.0), px(bezier.source.1)));
-                builder.cubic_bezier_to(
-                    Point::new(px(bezier.target.0), px(bezier.target.1)),
-                    Point::new(px(bezier.source_control.0), px(bezier.source_control.1)),
-                    Point::new(px(bezier.target_control.0), px(bezier.target_control.1)),
-                );
-
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color.clone());
+                if let Some(halo) = halo_color {
+                    let mut halo_builder = PathBuilder::stroke(px(stroke + 6.0));
+                    halo_builder.move_to(Point::new(px(bezier.source.0), px(bezier.source.1)));
+                    halo_builder.cubic_bezier_to(
+                        Point::new(px(bezier.target.0), px(bezier.target.1)),
+                        Point::new(px(bezier.source_control.0), px(bezier.source_control.1)),
+                        Point::new(px(bezier.target_control.0), px(bezier.target_control.1)),
+                    );
+                    if let Ok(path) = halo_builder.build() {
+                        window.paint_path(path, halo);
+                    }
                 }
 
-                // Draw arrowhead at target
+                if is_dashed {
+                    let polyline = sample_cubic_bezier(
+                        bezier.source,
+                        bezier.source_control,
+                        bezier.target_control,
+                        bezier.target,
+                        36,
+                    );
+                    paint_dashed_polyline(&polyline, stroke, phase, &color, window);
+                } else {
+                    let mut builder = PathBuilder::stroke(px(stroke));
+                    builder.move_to(Point::new(px(bezier.source.0), px(bezier.source.1)));
+                    builder.cubic_bezier_to(
+                        Point::new(px(bezier.target.0), px(bezier.target.1)),
+                        Point::new(px(bezier.source_control.0), px(bezier.source_control.1)),
+                        Point::new(px(bezier.target_control.0), px(bezier.target_control.1)),
+                    );
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, color.clone());
+                    }
+                }
+
                 paint_arrowhead(
                     window,
                     bezier.target.0,
@@ -102,12 +142,25 @@ pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
             EdgeType::Straight => {
                 let straight = get_straight_path(sx, sy, tx, ty);
 
-                let mut builder = PathBuilder::stroke(px(stroke));
-                builder.move_to(Point::new(px(straight.source.0), px(straight.source.1)));
-                builder.line_to(Point::new(px(straight.target.0), px(straight.target.1)));
+                if let Some(halo) = halo_color {
+                    let mut halo_builder = PathBuilder::stroke(px(stroke + 6.0));
+                    halo_builder.move_to(Point::new(px(straight.source.0), px(straight.source.1)));
+                    halo_builder.line_to(Point::new(px(straight.target.0), px(straight.target.1)));
+                    if let Ok(path) = halo_builder.build() {
+                        window.paint_path(path, halo);
+                    }
+                }
 
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color.clone());
+                if is_dashed {
+                    let polyline = [straight.source, straight.target];
+                    paint_dashed_polyline(&polyline, stroke, phase, &color, window);
+                } else {
+                    let mut builder = PathBuilder::stroke(px(stroke));
+                    builder.move_to(Point::new(px(straight.source.0), px(straight.source.1)));
+                    builder.line_to(Point::new(px(straight.target.0), px(straight.target.1)));
+                    if let Ok(path) = builder.build() {
+                        window.paint_path(path, color.clone());
+                    }
                 }
 
                 paint_arrowhead(
@@ -119,10 +172,17 @@ pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
                     color,
                 );
             }
-            EdgeType::SmoothStep { border_radius: _, offset } => {
+            EdgeType::SmoothStep {
+                border_radius,
+                offset,
+            } => {
                 let step = get_smooth_step_path(
-                    sx, sy, source_handle_pos,
-                    tx, ty, target_handle_pos,
+                    sx,
+                    sy,
+                    source_handle_pos,
+                    tx,
+                    ty,
+                    target_handle_pos,
                     offset,
                 );
 
@@ -130,28 +190,172 @@ pub fn paint_edges(state: &FlowState, origin: (f32, f32), window: &mut Window) {
                     continue;
                 }
 
-                let n = step.points.len();
-                let last = step.points[n - 1];
-                let prev = step.points[n - 2];
+                let rounded = round_polyline(&step.points, border_radius);
+                let n = rounded.len();
+                let last = rounded[n - 1];
+                let prev = rounded[n - 2];
 
-                let mut builder = PathBuilder::stroke(px(stroke));
-                builder.move_to(Point::new(px(step.points[0].0), px(step.points[0].1)));
-                for i in 1..n {
-                    builder.line_to(Point::new(px(step.points[i].0), px(step.points[i].1)));
+                if let Some(halo) = halo_color {
+                    paint_solid_polyline(&rounded, stroke + 6.0, &halo, window);
                 }
 
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color.clone());
+                if is_dashed {
+                    paint_dashed_polyline(&rounded, stroke, phase, &color, window);
+                } else {
+                    paint_solid_polyline(&rounded, stroke, &color, window);
                 }
 
-                paint_arrowhead(
-                    window,
-                    last.0, last.1,
-                    prev.0, prev.1,
-                    color,
-                );
+                paint_arrowhead(window, last.0, last.1, prev.0, prev.1, color);
             }
         }
+    }
+}
+
+fn sample_cubic_bezier(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    steps: usize,
+) -> Vec<(f32, f32)> {
+    let mut pts = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let mt = 1.0 - t;
+        let x = mt * mt * mt * p0.0
+            + 3.0 * mt * mt * t * p1.0
+            + 3.0 * mt * t * t * p2.0
+            + t * t * t * p3.0;
+        let y = mt * mt * mt * p0.1
+            + 3.0 * mt * mt * t * p1.1
+            + 3.0 * mt * t * t * p2.1
+            + t * t * t * p3.1;
+        pts.push((x, y));
+    }
+    pts
+}
+
+/// Round sharp corners in a step polyline using quadratic arcs of radius `border_radius`.
+fn round_polyline(points: &[(f32, f32)], border_radius: f32) -> Vec<(f32, f32)> {
+    if points.len() < 3 || border_radius <= 0.5 {
+        return points.to_vec();
+    }
+    let mut out = Vec::with_capacity(points.len() * 4);
+    out.push(points[0]);
+    for i in 1..points.len() - 1 {
+        let prev = points[i - 1];
+        let curr = points[i];
+        let next = points[i + 1];
+
+        let v1 = (prev.0 - curr.0, prev.1 - curr.1);
+        let v2 = (next.0 - curr.0, next.1 - curr.1);
+        let l1 = (v1.0 * v1.0 + v1.1 * v1.1).sqrt();
+        let l2 = (v2.0 * v2.0 + v2.1 * v2.1).sqrt();
+        if l1 < 1.0 || l2 < 1.0 {
+            out.push(curr);
+            continue;
+        }
+
+        let r = border_radius.min(l1 * 0.45).min(l2 * 0.45);
+        let start = (curr.0 + v1.0 / l1 * r, curr.1 + v1.1 / l1 * r);
+        let end = (curr.0 + v2.0 / l2 * r, curr.1 + v2.1 / l2 * r);
+
+        out.push(start);
+        for step in 1..=3 {
+            let t = step as f32 / 4.0;
+            let mt = 1.0 - t;
+            let qx = mt * mt * start.0 + 2.0 * mt * t * curr.0 + t * t * end.0;
+            let qy = mt * mt * start.1 + 2.0 * mt * t * curr.1 + t * t * end.1;
+            out.push((qx, qy));
+        }
+        out.push(end);
+    }
+    out.push(points[points.len() - 1]);
+    out
+}
+
+fn paint_solid_polyline(
+    points: &[(f32, f32)],
+    stroke: f32,
+    color: &Background,
+    window: &mut Window,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let mut builder = PathBuilder::stroke(px(stroke));
+    builder.move_to(Point::new(px(points[0].0), px(points[0].1)));
+    for &(x, y) in &points[1..] {
+        builder.line_to(Point::new(px(x), px(y)));
+    }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color.clone());
+    }
+}
+
+/// Paint a dashed polyline with optional marching-ants `phase` flowing from start toward end.
+fn paint_dashed_polyline(
+    points: &[(f32, f32)],
+    stroke: f32,
+    phase: f32,
+    color: &Background,
+    window: &mut Window,
+) {
+    if points.len() < 2 {
+        return;
+    }
+    let period = DASH_LEN + GAP_LEN;
+    let mut cycle_pos = (period - (phase % period)) % period;
+    let mut in_dash = cycle_pos < DASH_LEN;
+    let mut remaining = if in_dash {
+        DASH_LEN - cycle_pos
+    } else {
+        period - cycle_pos
+    };
+    let _ = &mut cycle_pos;
+
+    let mut current_run: Vec<(f32, f32)> = Vec::new();
+    if in_dash {
+        current_run.push(points[0]);
+    }
+
+    for seg in points.windows(2) {
+        let mut p0 = seg[0];
+        let p1 = seg[1];
+        let dx = p1.0 - p0.0;
+        let dy = p1.1 - p0.1;
+        let mut seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len < 0.001 {
+            continue;
+        }
+        let ux = dx / seg_len;
+        let uy = dy / seg_len;
+
+        while seg_len >= remaining {
+            let next_pt = (p0.0 + ux * remaining, p0.1 + uy * remaining);
+            if in_dash {
+                current_run.push(next_pt);
+                paint_solid_polyline(&current_run, stroke, color, window);
+                current_run.clear();
+            } else {
+                current_run.push(next_pt);
+            }
+            p0 = next_pt;
+            seg_len -= remaining;
+            in_dash = !in_dash;
+            remaining = if in_dash { DASH_LEN } else { GAP_LEN };
+        }
+
+        if seg_len > 0.001 {
+            if in_dash {
+                current_run.push(p1);
+            }
+            remaining -= seg_len;
+        }
+    }
+
+    if in_dash && current_run.len() >= 2 {
+        paint_solid_polyline(&current_run, stroke, color, window);
     }
 }
 

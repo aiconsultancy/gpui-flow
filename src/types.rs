@@ -187,6 +187,8 @@ pub struct FlowEdge {
     pub deletable: bool,
     pub hidden: bool,
     pub animated: bool,
+    /// Whether the edge renders as a static dashed line.
+    pub dashed: bool,
     /// Optional label displayed at the edge midpoint.
     pub label: Option<SharedString>,
     /// Custom edge color as 0xRRGGBB. If None, uses the default.
@@ -213,6 +215,7 @@ impl FlowEdge {
             deletable: true,
             hidden: false,
             animated: false,
+            dashed: false,
             label: None,
             color: None,
             stroke_width: None,
@@ -246,6 +249,16 @@ impl FlowEdge {
 
     pub fn edge_type(mut self, edge_type: EdgeType) -> Self {
         self.edge_type = edge_type;
+        self
+    }
+
+    pub fn animated(mut self, animated: bool) -> Self {
+        self.animated = animated;
+        self
+    }
+
+    pub fn dashed(mut self, dashed: bool) -> Self {
+        self.dashed = dashed;
         self
     }
 }
