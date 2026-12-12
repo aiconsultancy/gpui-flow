@@ -173,6 +173,16 @@ impl FlowNode {
     }
 }
 
+/// Endpoint marker style for an edge (matching React Flow's MarkerType plus Diamond).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MarkerType {
+    None,
+    #[default]
+    ArrowClosed,
+    ArrowOpen,
+    Diamond,
+}
+
 /// An edge connecting two nodes.
 #[derive(Debug, Clone)]
 pub struct FlowEdge {
@@ -195,6 +205,10 @@ pub struct FlowEdge {
     pub color: Option<u32>,
     /// Custom stroke width. If None, uses default (2.0).
     pub stroke_width: Option<f32>,
+    /// Optional marker rendered at the source endpoint (default: None).
+    pub marker_start: MarkerType,
+    /// Marker rendered at the target endpoint (default: ArrowClosed).
+    pub marker_end: MarkerType,
 }
 
 impl FlowEdge {
@@ -219,6 +233,8 @@ impl FlowEdge {
             label: None,
             color: None,
             stroke_width: None,
+            marker_start: MarkerType::None,
+            marker_end: MarkerType::ArrowClosed,
         }
     }
 
@@ -259,6 +275,16 @@ impl FlowEdge {
 
     pub fn dashed(mut self, dashed: bool) -> Self {
         self.dashed = dashed;
+        self
+    }
+
+    pub fn marker_start(mut self, marker: MarkerType) -> Self {
+        self.marker_start = marker;
+        self
+    }
+
+    pub fn marker_end(mut self, marker: MarkerType) -> Self {
+        self.marker_end = marker;
         self
     }
 }
