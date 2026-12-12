@@ -11,6 +11,7 @@ use crate::store::FlowState;
 use crate::types::*;
 
 type NodeRendererFn = Box<dyn Fn(&FlowNode, &mut Window, &mut App) -> AnyElement>;
+type NodeToolbarFn = Box<dyn Fn(&FlowNode, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 
 /// The top-level flow graph component.
 ///
@@ -20,6 +21,8 @@ pub struct FlowGraph {
     focus_handle: FocusHandle,
     node_renderers: HashMap<SharedString, NodeRendererFn>,
     default_renderer: Option<NodeRendererFn>,
+    /// Optional floating toolbar rendered above a single selected node (React Flow NodeToolbar).
+    node_toolbar_renderer: Option<NodeToolbarFn>,
     /// Called when a new connection is completed.
     on_connect: Option<Box<dyn Fn(&Connection, &mut FlowState)>>,
     /// Custom validation for connections. Return false to reject.
@@ -51,6 +54,7 @@ impl FlowGraph {
             focus_handle: cx.focus_handle(),
             node_renderers: HashMap::new(),
             default_renderer: None,
+            node_toolbar_renderer: None,
             on_connect: None,
             is_valid_connection: None,
             show_node_chrome: true,
@@ -82,6 +86,15 @@ impl FlowGraph {
         renderer: impl Fn(&FlowNode, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         self.default_renderer = Some(Box::new(renderer));
+        self
+    }
+
+    /// Register a floating toolbar rendered above a single selected foreground node.
+    pub fn node_toolbar(
+        mut self,
+        renderer: impl Fn(&FlowNode, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.node_toolbar_renderer = Some(Box::new(renderer));
         self
     }
 
@@ -942,12 +955,31 @@ impl Render for FlowGraph {
         // Split background group nodes (z_index < 0) from foreground nodes so edges paint above groups
         let mut bg_node_elements: Vec<AnyElement> = Vec::new();
         let mut fg_node_elements: Vec<AnyElement> = Vec::with_capacity(visible_nodes.len());
+        let selected_fg_count = visible_nodes
+            .iter()
+            .filter(|n| n.selected && n.z_index >= 0)
+            .count();
+        let mut toolbar_elements: Vec<AnyElement> = Vec::new();
         for node in &visible_nodes {
             let el = self.render_node(node, &viewport, is_connecting, snap_node_id.as_ref(), entity_id, window, cx);
             if node.z_index < 0 {
                 bg_node_elements.push(el);
             } else {
                 fg_node_elements.push(el);
+                if selected_fg_count == 1 && node.selected && !is_connecting {
+                    if let Some(ref toolbar_fn) = self.node_toolbar_renderer {
+                        let (sx, sy) = viewport.flow_to_screen(node.position);
+                        let toolbar_content = toolbar_fn(node, &self.state, window, cx);
+                        toolbar_elements.push(
+                            div()
+                                .absolute()
+                                .left(px(sx))
+                                .top(px(sy - 36.0))
+                                .child(toolbar_content)
+                                .into_any_element(),
+                        );
+                    }
+                }
             }
         }
 
@@ -1090,6 +1122,8 @@ impl Render for FlowGraph {
             .children(edge_label_elements)
             // Reconnectable endpoint handles on selected edges
             .children(reconnect_elements)
+            // Floating NodeToolbar above single selected node
+            .children(toolbar_elements)
             // Mouse down on empty space → start panning, deselect, or edge selection
             .on_mouse_down(MouseButton::Left, {
                 let entity_id = entity_id;
