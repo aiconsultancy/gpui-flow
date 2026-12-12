@@ -264,26 +264,46 @@ impl FlowGraph {
                                 n.selected = false;
                             }
                         }
-                        // Z-index elevation
+                        // Z-index elevation (preserve negative z_index for background group containers)
                         let max_z = state.nodes.iter().map(|n| n.z_index).max().unwrap_or(0);
                         if let Some(n) = state.get_node_mut(&node_id) {
                             n.selected = !n.selected || !multi;
-                            if n.selected {
+                            if n.selected && n.z_index >= 0 {
                                 n.z_index = max_z + 1;
                             }
                         }
 
-                        // Start drag — collect all selected nodes
-                        let mut node_origins = Vec::new();
+                        // Start drag — collect all selected nodes and their transitive Subflow descendants
+                        let mut drag_ids: Vec<NodeId> = Vec::new();
                         if let Some(n) = state.get_node(&node_id) {
                             if n.selected && n.draggable {
-                                for n in &state.nodes {
-                                    if n.selected && n.draggable {
-                                        node_origins.push((n.id.clone(), n.position));
+                                for node in &state.nodes {
+                                    if node.selected && node.draggable {
+                                        drag_ids.push(node.id.clone());
                                     }
                                 }
                             }
                         }
+                        // Transitively include any children whose parent_id is being dragged
+                        let mut idx = 0;
+                        while idx < drag_ids.len() {
+                            let current = drag_ids[idx].clone();
+                            for child in &state.nodes {
+                                if child.parent_id.as_ref() == Some(&current)
+                                    && !drag_ids.contains(&child.id)
+                                {
+                                    drag_ids.push(child.id.clone());
+                                }
+                            }
+                            idx += 1;
+                        }
+
+                        let node_origins: Vec<(NodeId, FlowPoint)> = drag_ids
+                            .iter()
+                            .filter_map(|id| {
+                                state.get_node(id).map(|node| (node.id.clone(), node.position))
+                            })
+                            .collect();
 
                         if !node_origins.is_empty() {
                             state.push_undo();
@@ -292,7 +312,7 @@ impl FlowGraph {
                                 node_origins,
                             });
                             for n in &mut state.nodes {
-                                if n.selected && n.draggable {
+                                if drag_ids.contains(&n.id) {
                                     n.dragging = true;
                                 }
                             }

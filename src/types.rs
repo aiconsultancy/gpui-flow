@@ -119,6 +119,9 @@ pub struct FlowNode {
     pub deletable: bool,
     pub hidden: bool,
     pub z_index: i32,
+    /// Optional parent node ID (e.g. a Subflow group container). Dragging the
+    /// parent moves all of its descendants together.
+    pub parent_id: Option<NodeId>,
     pub measured_width: Option<Pixels>,
     pub measured_height: Option<Pixels>,
 }
@@ -139,6 +142,7 @@ impl FlowNode {
             deletable: true,
             hidden: false,
             z_index: 0,
+            parent_id: None,
             measured_width: None,
             measured_height: None,
         }
@@ -169,6 +173,11 @@ impl FlowNode {
 
     pub fn z_index(mut self, z: i32) -> Self {
         self.z_index = z;
+        self
+    }
+
+    pub fn parent(mut self, parent_id: impl Into<SharedString>) -> Self {
+        self.parent_id = Some(parent_id.into());
         self
     }
 }
