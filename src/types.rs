@@ -339,6 +339,8 @@ pub struct ConnectionDraft {
     pub to_point: (f32, f32),
     /// If the cursor is near a valid target handle, snap to it.
     pub snap_target: Option<SnapTarget>,
+    /// When reconnecting an existing edge, holds its ID so releasing updates it in place.
+    pub reconnecting_edge: Option<EdgeId>,
 }
 
 /// A handle that the connection draft is snapping to.
