@@ -152,12 +152,24 @@ pub fn paint_edges(
                     }
                 }
 
-                paint_arrowhead(
+                paint_marker(
                     window,
+                    edge.marker_start,
+                    bezier.source.0,
+                    bezier.source.1,
+                    bezier.source_control.0,
+                    bezier.source_control.1,
+                    stroke,
+                    color.clone(),
+                );
+                paint_marker(
+                    window,
+                    edge.marker_end,
                     bezier.target.0,
                     bezier.target.1,
                     bezier.target_control.0,
                     bezier.target_control.1,
+                    stroke,
                     color,
                 );
             }
@@ -185,12 +197,24 @@ pub fn paint_edges(
                     }
                 }
 
-                paint_arrowhead(
+                paint_marker(
                     window,
+                    edge.marker_start,
+                    straight.source.0,
+                    straight.source.1,
+                    straight.target.0,
+                    straight.target.1,
+                    stroke,
+                    color.clone(),
+                );
+                paint_marker(
+                    window,
+                    edge.marker_end,
                     straight.target.0,
                     straight.target.1,
                     straight.source.0,
                     straight.source.1,
+                    stroke,
                     color,
                 );
             }
@@ -227,7 +251,28 @@ pub fn paint_edges(
                     paint_solid_polyline(&rounded, stroke, &color, window);
                 }
 
-                paint_arrowhead(window, last.0, last.1, prev.0, prev.1, color);
+                let first = rounded[0];
+                let second = rounded[1];
+                paint_marker(
+                    window,
+                    edge.marker_start,
+                    first.0,
+                    first.1,
+                    second.0,
+                    second.1,
+                    stroke,
+                    color.clone(),
+                );
+                paint_marker(
+                    window,
+                    edge.marker_end,
+                    last.0,
+                    last.1,
+                    prev.0,
+                    prev.1,
+                    stroke,
+                    color,
+                );
             }
         }
     }
@@ -381,15 +426,22 @@ fn paint_dashed_polyline(
     }
 }
 
-/// Paint a filled triangle arrowhead pointing from (from_x, from_y) toward (tip_x, tip_y).
-fn paint_arrowhead(
+/// Paint an edge endpoint marker pointing from `(from_x, from_y)` toward `(tip_x, tip_y)`.
+#[allow(clippy::too_many_arguments)]
+fn paint_marker(
     window: &mut Window,
+    marker: MarkerType,
     tip_x: f32,
     tip_y: f32,
     from_x: f32,
     from_y: f32,
+    stroke: f32,
     color: Background,
 ) {
+    match marker {
+        MarkerType::None => return,
+        MarkerType::ArrowClosed | MarkerType::ArrowOpen | MarkerType::Diamond => {}
+    }
     let dx = tip_x - from_x;
     let dy = tip_y - from_y;
     let len = (dx * dx + dy * dy).sqrt();
@@ -397,33 +449,68 @@ fn paint_arrowhead(
         return;
     }
 
-    // Unit vector along the arrow direction
     let ux = dx / len;
     let uy = dy / len;
+    let perp_x = -uy;
+    let perp_y = ux;
+    let size = ARROW_SIZE + stroke * 1.1;
+    let half_w = size * 0.55;
 
-    // Perpendicular
-    let px = -uy;
-    let py = ux;
+    match marker {
+        MarkerType::None => {}
+        MarkerType::ArrowClosed => {
+            let base_x = tip_x - ux * size;
+            let base_y = tip_y - uy * size;
+            let p1 = (base_x + perp_x * half_w, base_y + perp_y * half_w);
+            let p2 = (base_x - perp_x * half_w, base_y - perp_y * half_w);
 
-    let half_width = ARROW_SIZE * 0.5;
+            let mut builder = PathBuilder::fill();
+            builder.move_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
+            builder.line_to(Point::new(gpui::px(p1.0), gpui::px(p1.1)));
+            builder.line_to(Point::new(gpui::px(p2.0), gpui::px(p2.1)));
+            builder.line_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        }
+        MarkerType::ArrowOpen => {
+            let base_x = tip_x - ux * size;
+            let base_y = tip_y - uy * size;
+            let p1 = (base_x + perp_x * half_w, base_y + perp_y * half_w);
+            let p2 = (base_x - perp_x * half_w, base_y - perp_y * half_w);
 
-    // Base points of the triangle
-    let base_x = tip_x - ux * ARROW_SIZE;
-    let base_y = tip_y - uy * ARROW_SIZE;
+            let mut builder = PathBuilder::stroke(gpui::px(stroke.max(1.75)));
+            builder.move_to(Point::new(gpui::px(p1.0), gpui::px(p1.1)));
+            builder.line_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
+            builder.line_to(Point::new(gpui::px(p2.0), gpui::px(p2.1)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        }
+        MarkerType::Diamond => {
+            let mid_x = tip_x - ux * (size * 0.6);
+            let mid_y = tip_y - uy * (size * 0.6);
+            let back_x = tip_x - ux * (size * 1.2);
+            let back_y = tip_y - uy * (size * 1.2);
+            let left = (
+                mid_x + perp_x * (half_w * 0.85),
+                mid_y + perp_y * (half_w * 0.85),
+            );
+            let right = (
+                mid_x - perp_x * (half_w * 0.85),
+                mid_y - perp_y * (half_w * 0.85),
+            );
 
-    let p1_x = base_x + px * half_width;
-    let p1_y = base_y + py * half_width;
-    let p2_x = base_x - px * half_width;
-    let p2_y = base_y - py * half_width;
-
-    let mut builder = PathBuilder::fill();
-    builder.move_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
-    builder.line_to(Point::new(gpui::px(p1_x), gpui::px(p1_y)));
-    builder.line_to(Point::new(gpui::px(p2_x), gpui::px(p2_y)));
-    builder.line_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
-
-    if let Ok(path) = builder.build() {
-        window.paint_path(path, color);
+            let mut builder = PathBuilder::fill();
+            builder.move_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
+            builder.line_to(Point::new(gpui::px(left.0), gpui::px(left.1)));
+            builder.line_to(Point::new(gpui::px(back_x), gpui::px(back_y)));
+            builder.line_to(Point::new(gpui::px(right.0), gpui::px(right.1)));
+            builder.line_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        }
     }
 }
 
