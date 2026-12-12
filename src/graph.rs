@@ -625,18 +625,23 @@ impl FlowGraph {
         window.paint_quad(fill(right, border_color));
     }
 
-    /// Paint a draft connection line from handle to mouse cursor, offset by canvas origin.
-    fn paint_connection_draft(draft: &ConnectionDraft, origin: (f32, f32), window: &mut Window) {
+    /// Paint a live animated marching-ant connection line from handle to cursor,
+    /// switching to emerald when snapped to a valid target handle.
+    fn paint_connection_draft(
+        draft: &ConnectionDraft,
+        origin: (f32, f32),
+        anim_phase: f32,
+        window: &mut Window,
+    ) {
         let (ox, oy) = origin;
-        let color: Background = gpui::rgba(0x3b82f680).into();
+        let is_snapped = draft.snap_target.is_some();
+        let line_rgb: u32 = if is_snapped { 0x10b981 } else { 0x3b82f6 };
+        let halo: Background = gpui::rgba((line_rgb << 8) | 0x36).into();
+        let color: Background = gpui::rgb(line_rgb).into();
         let (sx, sy) = (draft.from_point.0 + ox, draft.from_point.1 + oy);
         let (tx, ty) = (draft.to_point.0 + ox, draft.to_point.1 + oy);
 
-        let mut builder = PathBuilder::stroke(px(2.0));
-        builder.move_to(Point::new(px(sx), px(sy)));
-
-        // Simple bezier toward cursor
-        let dx = (tx - sx).abs() * 0.5;
+        let dx = (tx - sx).abs() * 0.5 + 32.0;
         let (cx1, cy1, cx2, cy2) = match draft.from_position {
             HandlePosition::Right => (sx + dx, sy, tx - dx, ty),
             HandlePosition::Left => (sx - dx, sy, tx + dx, ty),
@@ -644,14 +649,100 @@ impl FlowGraph {
             HandlePosition::Top => (sx, sy - dx, tx, ty + dx),
         };
 
-        builder.cubic_bezier_to(
+        // Soft halo behind live draft curve
+        let mut halo_builder = PathBuilder::stroke(px(6.0));
+        halo_builder.move_to(Point::new(px(sx), px(sy)));
+        halo_builder.cubic_bezier_to(
             Point::new(px(tx), px(ty)),
             Point::new(px(cx1), px(cy1)),
             Point::new(px(cx2), px(cy2)),
         );
+        if let Ok(path) = halo_builder.build() {
+            window.paint_path(path, halo);
+        }
 
-        if let Ok(path) = builder.build() {
-            window.paint_path(path, color);
+        // Animated marching-ant dashed curve
+        let steps = 28usize;
+        let mut pts = Vec::with_capacity(steps + 1);
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let mt = 1.0 - t;
+            let x = mt * mt * mt * sx
+                + 3.0 * mt * mt * t * cx1
+                + 3.0 * mt * t * t * cx2
+                + t * t * t * tx;
+            let y = mt * mt * mt * sy
+                + 3.0 * mt * mt * t * cy1
+                + 3.0 * mt * t * t * cy2
+                + t * t * t * ty;
+            pts.push((x, y));
+        }
+
+        let dash_len = 7.0f32;
+        let gap_len = 5.0f32;
+        let period = dash_len + gap_len;
+        let cycle = (period - (anim_phase % period)) % period;
+        let mut in_dash = cycle < dash_len;
+        let mut remaining = if in_dash {
+            dash_len - cycle
+        } else {
+            period - cycle
+        };
+        let mut run: Vec<(f32, f32)> = Vec::new();
+        if in_dash {
+            run.push(pts[0]);
+        }
+
+        for seg in pts.windows(2) {
+            let mut p0 = seg[0];
+            let p1 = seg[1];
+            let sdx = p1.0 - p0.0;
+            let sdy = p1.1 - p0.1;
+            let mut seg_len = (sdx * sdx + sdy * sdy).sqrt();
+            if seg_len < 0.001 {
+                continue;
+            }
+            let ux = sdx / seg_len;
+            let uy = sdy / seg_len;
+            while seg_len >= remaining {
+                let next_pt = (p0.0 + ux * remaining, p0.1 + uy * remaining);
+                if in_dash {
+                    run.push(next_pt);
+                    if run.len() >= 2 {
+                        let mut b = PathBuilder::stroke(px(2.5));
+                        b.move_to(Point::new(px(run[0].0), px(run[0].1)));
+                        for &(rx, ry) in &run[1..] {
+                            b.line_to(Point::new(px(rx), px(ry)));
+                        }
+                        if let Ok(path) = b.build() {
+                            window.paint_path(path, color.clone());
+                        }
+                    }
+                    run.clear();
+                } else {
+                    run.push(next_pt);
+                }
+                p0 = next_pt;
+                seg_len -= remaining;
+                in_dash = !in_dash;
+                remaining = if in_dash { dash_len } else { gap_len };
+            }
+            if seg_len > 0.001 {
+                if in_dash {
+                    run.push(p1);
+                }
+                remaining -= seg_len;
+            }
+        }
+        if in_dash && run.len() >= 2 {
+            let mut b = PathBuilder::stroke(px(2.5));
+            b.move_to(Point::new(px(run[0].0), px(run[0].1)));
+            for &(rx, ry) in &run[1..] {
+                b.line_to(Point::new(px(rx), px(ry)));
+            }
+            if let Ok(path) = b.build() {
+                window.paint_path(path, color);
+            }
         }
     }
 }
@@ -846,12 +937,13 @@ impl Render for FlowGraph {
         let state_for_key = self.state.clone();
         let state_for_pinch = self.state.clone();
 
-        let has_animated_edges = self
-            .state
-            .read(cx)
-            .edges
-            .iter()
-            .any(|edge| !edge.hidden && edge.animated);
+        let has_animated_edges = is_connecting
+            || self
+                .state
+                .read(cx)
+                .edges
+                .iter()
+                .any(|edge| !edge.hidden && edge.animated);
         let anim_phase = if has_animated_edges {
             window.request_animation_frame();
             self.anim_start.elapsed().as_secs_f32() * 32.0
@@ -902,7 +994,7 @@ impl Render for FlowGraph {
 
                         // Paint draft connection line
                         if let Some(ref draft) = connecting_draft {
-                            Self::paint_connection_draft(draft, origin, window);
+                            Self::paint_connection_draft(draft, origin, anim_phase, window);
                         }
 
                         // Paint selection box
