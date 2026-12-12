@@ -121,6 +121,19 @@ impl FlowGraph {
         self
     }
 
+    /// Update the background pattern at runtime.
+    pub fn set_bg_pattern(&mut self, pattern: BackgroundPattern) {
+        self.bg_pattern = pattern;
+    }
+
+    /// Update canvas and node chrome colors at runtime (e.g. to match a host theme).
+    pub fn set_theme_colors(&mut self, bg: u32, grid: u32, node_bg: u32, node_border: u32) {
+        self.bg_color = bg;
+        self.grid_color = grid;
+        self.node_bg_color = node_bg;
+        self.node_border_color = node_border;
+    }
+
     /// Set custom connection validation.
     pub fn validate_connection(
         mut self,
@@ -1028,7 +1041,7 @@ impl Render for FlowGraph {
                 }
             })
             // Scroll to zoom / pan
-            .on_scroll_wheel({
+            .on_scroll({
                 move |event, _window, cx| {
                     let delta = event.delta.pixel_delta(px(20.0));
                     let mouse_pos = event.position;

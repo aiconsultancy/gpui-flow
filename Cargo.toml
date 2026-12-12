@@ -4,17 +4,16 @@ version = "0.1.0"
 edition = "2024"
 description = "A node-based flow graph editor for GPUI, inspired by React Flow / xyflow."
 license = "MIT"
-repository = "https://github.com/pacifio/gpui-flow"
-homepage = "https://github.com/pacifio/gpui-flow"
+repository = "https://github.com/aiconsultancy/gpui-flow"
 readme = "README.md"
 keywords = ["gpui", "flow", "graph", "node-editor", "react-flow"]
 categories = ["gui", "graphics"]
 
 [dependencies]
-gpui = { git = "https://github.com/zed-industries/zed", package = "gpui" }
+gpui = { package = "gpui-fast", version = "0.1.22" }
 
 [dev-dependencies]
-gpui_macos = { git = "https://github.com/zed-industries/zed", package = "gpui_macos", features = ["font-kit"] }
+gpui_macos = { package = "gpui-fast-platform", version = "0.1.22" }
 
 [[example]]
 name = "basic"
@@ -34,8 +33,8 @@ split-debuginfo = "unpacked"
 opt-level = 1
 
 [profile.dev.package]
-gpui = { opt-level = 3 }
-gpui_macos = { opt-level = 3 }
+gpui-fast = { opt-level = 3 }
+gpui-fast-platform = { opt-level = 3 }
 taffy = { opt-level = 3 }
 
 [lints.clippy]
