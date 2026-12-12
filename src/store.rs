@@ -932,4 +932,87 @@ impl FlowState {
         self.set_center(cx_flow, cy_flow, container_width, container_height);
         true
     }
+
+    /// Align all selected draggable foreground nodes to their minimum X coordinate.
+    pub fn align_selected_left(&mut self) -> usize {
+        if !self.interactive {
+            return 0;
+        }
+        let min_x = self
+            .nodes
+            .iter()
+            .filter(|n| n.selected && n.draggable && n.z_index >= 0)
+            .map(|n| n.position.x)
+            .fold(f32::INFINITY, f32::min);
+        if !min_x.is_finite() {
+            return 0;
+        }
+        self.push_undo();
+        let mut count = 0;
+        for node in &mut self.nodes {
+            if node.selected && node.draggable && node.z_index >= 0 {
+                node.position.x = min_x;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Align all selected draggable foreground nodes to their minimum Y coordinate.
+    pub fn align_selected_top(&mut self) -> usize {
+        if !self.interactive {
+            return 0;
+        }
+        let min_y = self
+            .nodes
+            .iter()
+            .filter(|n| n.selected && n.draggable && n.z_index >= 0)
+            .map(|n| n.position.y)
+            .fold(f32::INFINITY, f32::min);
+        if !min_y.is_finite() {
+            return 0;
+        }
+        self.push_undo();
+        let mut count = 0;
+        for node in &mut self.nodes {
+            if node.selected && node.draggable && node.z_index >= 0 {
+                node.position.y = min_y;
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Evenly space selected draggable foreground nodes horizontally between
+    /// the leftmost and rightmost selected nodes (requires 3+ selected nodes).
+    pub fn distribute_selected_horizontally(&mut self) -> usize {
+        if !self.interactive {
+            return 0;
+        }
+        let mut indices: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.selected && n.draggable && n.z_index >= 0)
+            .map(|(i, _)| i)
+            .collect();
+        if indices.len() < 3 {
+            return 0;
+        }
+        indices.sort_by(|&a, &b| {
+            self.nodes[a]
+                .position
+                .x
+                .total_cmp(&self.nodes[b].position.x)
+        });
+        let first_x = self.nodes[indices[0]].position.x;
+        let last_x = self.nodes[*indices.last().unwrap()].position.x;
+        let step = (last_x - first_x) / ((indices.len() - 1) as f32);
+
+        self.push_undo();
+        for (pos, &idx) in indices.iter().enumerate() {
+            self.nodes[idx].position.x = first_x + step * (pos as f32);
+        }
+        indices.len()
+    }
 }
