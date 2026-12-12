@@ -321,6 +321,37 @@ pub fn paint_edges(
             }
         }
     }
+
+    // Paint live dashed emerald preview edge for Proximity Auto-Connect
+    if let Some((ref src_id, ref dst_id)) = state.proximity_preview {
+        let preview = FlowEdge::new("__proximity-preview", src_id.clone(), dst_id.clone())
+            .floating(true)
+            .animated(true);
+        if let Some(((sx, sy), src_pos, (tx, ty), dst_pos)) = edge_endpoints(state, &preview) {
+            let (sx, sy) = (sx + ox, sy + oy);
+            let (tx, ty) = (tx + ox, ty + oy);
+            let bezier = get_bezier_path(sx, sy, src_pos, tx, ty, dst_pos, 0.25);
+            let samples = sample_cubic_bezier(
+                bezier.source,
+                bezier.source_control,
+                bezier.target_control,
+                bezier.target,
+                28,
+            );
+            let color: Background = gpui::rgb(0x10b981).into();
+            paint_dashed_polyline(&samples, 2.5, anim_phase, &color, window);
+            paint_marker(
+                window,
+                MarkerType::ArrowClosed,
+                bezier.target.0,
+                bezier.target.1,
+                bezier.target_control.0,
+                bezier.target_control.1,
+                2.5,
+                color,
+            );
+        }
+    }
 }
 
 fn sample_cubic_bezier(
