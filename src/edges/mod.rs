@@ -150,7 +150,9 @@ pub fn paint_edges(
         } else {
             edge.color.unwrap_or(default_edge_color)
         };
-        let color: Background = if is_dimmed {
+        let color: Background = if edge.temporary {
+            gpui::rgba((color_rgb << 8) | 0x78).into()
+        } else if is_dimmed {
             gpui::rgba((color_rgb << 8) | 0x4d).into()
         } else {
             gpui::rgb(color_rgb).into()
@@ -163,7 +165,7 @@ pub fn paint_edges(
             } else {
                 0.0
             };
-        let is_dashed = edge.animated || edge.dashed;
+        let is_dashed = edge.animated || edge.dashed || edge.temporary;
         let phase = if edge.animated { anim_phase } else { 0.0 };
 
         let is_kbd_focused = matches!(

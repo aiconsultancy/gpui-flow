@@ -72,6 +72,8 @@ pub struct FlowState {
     pub delete_edge_on_drop: bool,
     /// `Strict` requires Source↔Target; `Loose` allows connecting any handle types.
     pub connection_mode: ConnectionMode,
+    /// When true, dragging a connection anywhere over a target node snaps to its closest valid handle (React Flow Easy Connect).
+    pub easy_connect: bool,
     /// Granular interaction toggles (React Flow parity).
     pub nodes_draggable: bool,
     pub nodes_connectable: bool,
@@ -131,6 +133,7 @@ impl FlowState {
             highlight_connected_edges: true,
             delete_edge_on_drop: true,
             connection_mode: ConnectionMode::Strict,
+            easy_connect: false,
             nodes_draggable: true,
             nodes_connectable: true,
             elements_selectable: true,
@@ -562,7 +565,23 @@ impl FlowState {
                     let dy = mouse_y - hy;
                     let dist = (dx * dx + dy * dy).sqrt();
 
-                    if dist <= radius {
+                    // In easy_connect mode, hovering anywhere inside the target node's screen rect qualifies
+                    let inside_node = if self.easy_connect {
+                        let (nx, ny) = self.viewport.flow_to_screen(node.position);
+                        let nw = node
+                            .width
+                            .or_else(|| node.measured_width.map(|p| p.as_f32()))
+                            .unwrap_or(160.0);
+                        let nh = node
+                            .height
+                            .or_else(|| node.measured_height.map(|p| p.as_f32()))
+                            .unwrap_or(56.0);
+                        mouse_x >= nx && mouse_x <= nx + nw && mouse_y >= ny && mouse_y <= ny + nh
+                    } else {
+                        false
+                    };
+
+                    if dist <= radius || inside_node {
                         if best.is_none() || dist < best.as_ref().unwrap().0 {
                             best = Some((
                                 dist,
@@ -1670,6 +1689,56 @@ impl FlowState {
             edge.waypoints.clear();
         }
         true
+    }
+
+    /// Remove all edges marked `temporary = true`. Returns the number removed.
+    pub fn clear_temporary_edges(&mut self) -> usize {
+        let before = self.edges.len();
+        self.edges.retain(|e| !e.temporary);
+        before - self.edges.len()
+    }
+
+    /// Return the IDs of all visible foreground nodes whose flow-space bounding
+    /// box overlaps `node_id` (React Flow `getIntersectingNodes`).
+    pub fn get_intersecting_nodes(&self, node_id: &NodeId) -> Vec<NodeId> {
+        let Some(target) = self.get_node(node_id) else {
+            return Vec::new();
+        };
+        let tw = target
+            .width
+            .or_else(|| target.measured_width.map(|p| p.as_f32()))
+            .unwrap_or(160.0);
+        let th = target
+            .height
+            .or_else(|| target.measured_height.map(|p| p.as_f32()))
+            .unwrap_or(56.0);
+        let tx1 = target.position.x;
+        let ty1 = target.position.y;
+        let tx2 = tx1 + tw;
+        let ty2 = ty1 + th;
+
+        self.nodes
+            .iter()
+            .filter(|n| {
+                if n.hidden || n.z_index < 0 || n.id == *node_id {
+                    return false;
+                }
+                let nw = n
+                    .width
+                    .or_else(|| n.measured_width.map(|p| p.as_f32()))
+                    .unwrap_or(160.0);
+                let nh = n
+                    .height
+                    .or_else(|| n.measured_height.map(|p| p.as_f32()))
+                    .unwrap_or(56.0);
+                let nx1 = n.position.x;
+                let ny1 = n.position.y;
+                let nx2 = nx1 + nw;
+                let ny2 = ny1 + nh;
+                tx1 < nx2 && tx2 > nx1 && ty1 < ny2 && ty2 > ny1
+            })
+            .map(|n| n.id.clone())
+            .collect()
     }
 }
 
