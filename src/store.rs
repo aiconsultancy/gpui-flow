@@ -236,6 +236,55 @@ mod remediation_tests {
     }
 
     #[test]
+    fn paste_translates_waypoints_with_their_endpoints() {
+        let edge = FlowEdge::new("a-b", "a", "b").waypoints(vec![FlowPoint::new(80.0, 70.0)]);
+        let mut state = FlowState::new(nodes(), vec![edge]);
+        state.nodes[0].selected = true;
+        state.nodes[1].selected = true;
+        assert_eq!(state.copy_selected(), 2);
+        assert_eq!(state.paste_clipboard(), 2);
+        let original = &state.edges[0];
+        let pasted = &state.edges[1];
+        let source = state.get_node(&original.source).unwrap().position;
+        let pasted_source = state.get_node(&pasted.source).unwrap().position;
+        assert_eq!(
+            pasted.waypoints[0],
+            FlowPoint::new(
+                80.0 + pasted_source.x - source.x,
+                70.0 + pasted_source.y - source.y
+            )
+        );
+        assert_eq!(original.waypoints[0], FlowPoint::new(80.0, 70.0));
+    }
+
+    #[test]
+    fn bypass_adds_a_second_edge_when_the_ports_are_different() {
+        let source = FlowNode::new("source", 0.0, 0.0).handles(vec![
+            HandleDef::source(HandlePosition::Right).id("first"),
+            HandleDef::source(HandlePosition::Right).id("second"),
+        ]);
+        let target = FlowNode::new("target", 200.0, 0.0).handles(vec![
+            HandleDef::target(HandlePosition::Left).id("first"),
+            HandleDef::target(HandlePosition::Left).id("second"),
+        ]);
+        let edges = vec![
+            FlowEdge::new("direct", "source", "target")
+                .source_handle("first")
+                .target_handle("first"),
+            FlowEdge::new("incoming", "source", "middle").source_handle("second"),
+            FlowEdge::new("outgoing", "middle", "target").target_handle("second"),
+        ];
+        let mut state = FlowState::new(
+            vec![source, FlowNode::new("middle", 100.0, 0.0), target],
+            edges,
+        );
+        assert!(state.delete_node_reconnect(&"middle".into()));
+        assert_eq!(state.edges.len(), 2);
+        assert_eq!(state.edges[1].source_handle.as_deref(), Some("second"));
+        assert_eq!(state.edges[1].target_handle.as_deref(), Some("second"));
+    }
+
+    #[test]
     fn selection_and_deletion_respect_global_and_element_flags() {
         let mut nodes = nodes();
         nodes[1].selectable = false;
@@ -1905,6 +1954,10 @@ impl FlowState {
                 self.unique_id(&format!("{}-copy-{}-{idx}", src_edge.id, self.paste_count));
             cloned_edge.source = new_src.clone();
             cloned_edge.target = new_dst.clone();
+            for waypoint in &mut cloned_edge.waypoints {
+                waypoint.x += offset;
+                waypoint.y += offset;
+            }
             cloned_edge.selected = true;
             self.edges.push(cloned_edge);
         }
@@ -2411,13 +2464,6 @@ impl FlowState {
         for (src, src_h, color) in &incoming_sources {
             for (dst, dst_h) in &outgoing_targets {
                 if src == dst {
-                    continue;
-                }
-                let duplicate = self
-                    .edges
-                    .iter()
-                    .any(|e| e.source == *src && e.target == *dst);
-                if duplicate {
                     continue;
                 }
                 let connection = Connection {
