@@ -1178,6 +1178,61 @@ impl FlowState {
         let _ = writeln!(out, "</svg>");
         out
     }
+
+    /// Pan and zoom the viewport to frame only the currently selected visible
+    /// nodes. Returns `false` if no visible nodes are selected.
+    pub fn fit_selection(
+        &mut self,
+        padding: f32,
+        container_width: f32,
+        container_height: f32,
+    ) -> bool {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut count = 0usize;
+
+        for node in &self.nodes {
+            if !node.selected || node.hidden {
+                continue;
+            }
+            let w = node
+                .width
+                .or_else(|| node.measured_width.map(|p| p.as_f32()))
+                .unwrap_or(160.0);
+            let h = node
+                .height
+                .or_else(|| node.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(56.0);
+            min_x = min_x.min(node.position.x);
+            min_y = min_y.min(node.position.y);
+            max_x = max_x.max(node.position.x + w);
+            max_y = max_y.max(node.position.y + h);
+            count += 1;
+        }
+
+        if count == 0 {
+            return false;
+        }
+
+        let bounds_w = (max_x - min_x).max(1.0);
+        let bounds_h = (max_y - min_y).max(1.0);
+        let avail_w = (container_width - padding * 2.0).max(1.0);
+        let avail_h = (container_height - padding * 2.0).max(1.0);
+        let zoom = (avail_w / bounds_w)
+            .min(avail_h / bounds_h)
+            .clamp(self.min_zoom, self.max_zoom.min(1.5));
+
+        let center_x = (min_x + max_x) * 0.5;
+        let center_y = (min_y + max_y) * 0.5;
+        self.viewport = Viewport {
+            x: container_width * 0.5 - center_x * zoom,
+            y: container_height * 0.5 - center_y * zoom,
+            zoom,
+        };
+        true
+    }
 }
 
 fn escape_svg_text(input: &str) -> String {

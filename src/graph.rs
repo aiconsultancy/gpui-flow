@@ -29,6 +29,8 @@ pub struct FlowGraph {
     context_menu_renderer: Option<ContextMenuFn>,
     /// Called when a new connection is completed.
     on_connect: Option<Box<dyn Fn(&Connection, &mut FlowState)>>,
+    /// Called when a new connection drag is released over empty canvas.
+    on_connect_end_on_pane: Option<Rc<dyn Fn(&ConnectionDrop, &mut FlowState)>>,
     /// Custom validation for connections. Return false to reject.
     is_valid_connection: Option<Box<dyn Fn(&Connection, &FlowState) -> bool>>,
     /// Whether to show the default node wrapper chrome (bg, border, shadow, padding).
@@ -61,6 +63,7 @@ impl FlowGraph {
             node_toolbar_renderer: None,
             context_menu_renderer: None,
             on_connect: None,
+            on_connect_end_on_pane: None,
             is_valid_connection: None,
             show_node_chrome: true,
             bg_color: 0xf8f8f8,
@@ -119,6 +122,16 @@ impl FlowGraph {
         callback: impl Fn(&Connection, &mut FlowState) + 'static,
     ) -> Self {
         self.on_connect = Some(Box::new(callback));
+        self
+    }
+
+    /// Called when a new connection drag is released over empty canvas
+    /// (not snapped to any existing handle), enabling "Add Node on Edge Drop".
+    pub fn on_connect_end_on_pane(
+        mut self,
+        callback: impl Fn(&ConnectionDrop, &mut FlowState) + 'static,
+    ) -> Self {
+        self.on_connect_end_on_pane = Some(Rc::new(callback));
         self
     }
 
@@ -1471,6 +1484,7 @@ impl Render for FlowGraph {
             // Global mouse up → end dragging, panning, or cancel connection
             .on_mouse_up(MouseButton::Left, {
                 let entity_id = entity_id;
+                let on_connect_end_on_pane = self.on_connect_end_on_pane.clone();
                 move |_event, _window, cx| {
                     let mut changed = false;
 
@@ -1525,8 +1539,8 @@ impl Render for FlowGraph {
                                             .into();
                                     state.add_edge_from_connection(&connection, edge_id);
                                 }
-                            } else if state.delete_edge_on_drop {
-                                if let Some(existing_id) = draft.reconnecting_edge {
+                            } else if let Some(existing_id) = draft.reconnecting_edge {
+                                if state.delete_edge_on_drop {
                                     let deletable = state
                                         .edges
                                         .iter()
@@ -1535,6 +1549,20 @@ impl Render for FlowGraph {
                                         state.push_undo();
                                         state.edges.retain(|e| e.id != existing_id);
                                     }
+                                }
+                            } else if let Some(cb) = &on_connect_end_on_pane {
+                                let dist = (draft.to_point.0 - draft.from_point.0)
+                                    .hypot(draft.to_point.1 - draft.from_point.1);
+                                if dist >= 12.0 {
+                                    let drop_info = ConnectionDrop {
+                                        from_node: draft.from_node.clone(),
+                                        from_handle: draft.from_handle.clone(),
+                                        from_type: draft.from_type,
+                                        flow_position: state
+                                            .viewport
+                                            .screen_to_flow(draft.to_point.0, draft.to_point.1),
+                                    };
+                                    cb(&drop_info, state);
                                 }
                             }
                             changed = true;

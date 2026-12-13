@@ -418,6 +418,17 @@ pub struct ConnectionDraft {
     pub reconnecting_edge: Option<EdgeId>,
 }
 
+/// Info passed to `FlowGraph::on_connect_end_on_pane` when a new connection drag
+/// is released over empty canvas (React Flow's "Add Node on Edge Drop" pattern).
+#[derive(Debug, Clone)]
+pub struct ConnectionDrop {
+    pub from_node: NodeId,
+    pub from_handle: Option<SharedString>,
+    pub from_type: HandleType,
+    /// Release position converted into flow coordinates.
+    pub flow_position: FlowPoint,
+}
+
 /// A handle that the connection draft is snapping to.
 #[derive(Debug, Clone)]
 pub struct SnapTarget {
