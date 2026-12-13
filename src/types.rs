@@ -103,6 +103,16 @@ impl Default for EdgeType {
     }
 }
 
+/// Geometric shape primitive for diagramming and whiteboard nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeShape {
+    Rectangle,
+    RoundedRect,
+    Ellipse,
+    Diamond,
+    Text,
+}
+
 /// A node in the flow graph.
 #[derive(Debug, Clone)]
 pub struct FlowNode {
@@ -123,10 +133,26 @@ pub struct FlowNode {
     /// Optional parent node ID (e.g. a Subflow group container). Dragging the
     /// parent moves all of its descendants together.
     pub parent_id: Option<NodeId>,
+    /// Optional geometric shape primitive (Rectangle, RoundedRect, Ellipse, Diamond, Text).
+    pub shape: Option<NodeShape>,
+    /// Optional fill color (0xRRGGBB) for shape/whiteboard nodes.
+    pub fill_color: Option<u32>,
+    /// Optional stroke/border color (0xRRGGBB) for shape/whiteboard nodes.
+    pub stroke_color: Option<u32>,
     /// Explicit width override (e.g. from Node Resizer).
     pub width: Option<f32>,
     /// Explicit height override (e.g. from Node Resizer).
     pub height: Option<f32>,
+    /// Minimum width constraint for Node Resizer.
+    pub min_width: Option<f32>,
+    /// Minimum height constraint for Node Resizer.
+    pub min_height: Option<f32>,
+    /// Maximum width constraint for Node Resizer.
+    pub max_width: Option<f32>,
+    /// Maximum height constraint for Node Resizer.
+    pub max_height: Option<f32>,
+    /// When true, Node Resizer preserves the node's initial aspect ratio.
+    pub keep_aspect_ratio: bool,
     pub measured_width: Option<Pixels>,
     pub measured_height: Option<Pixels>,
 }
@@ -149,8 +175,16 @@ impl FlowNode {
             hidden: false,
             z_index: 0,
             parent_id: None,
+            shape: None,
+            fill_color: None,
+            stroke_color: None,
             width: None,
             height: None,
+            min_width: None,
+            min_height: None,
+            max_width: None,
+            max_height: None,
+            keep_aspect_ratio: false,
             measured_width: None,
             measured_height: None,
         }
@@ -191,6 +225,38 @@ impl FlowNode {
 
     pub fn resizable(mut self, resizable: bool) -> Self {
         self.resizable = resizable;
+        self
+    }
+
+    pub fn shape(mut self, shape: NodeShape) -> Self {
+        self.shape = Some(shape);
+        self
+    }
+
+    pub fn fill_color(mut self, color: u32) -> Self {
+        self.fill_color = Some(color);
+        self
+    }
+
+    pub fn stroke_color(mut self, color: u32) -> Self {
+        self.stroke_color = Some(color);
+        self
+    }
+
+    pub fn min_size(mut self, min_w: f32, min_h: f32) -> Self {
+        self.min_width = Some(min_w);
+        self.min_height = Some(min_h);
+        self
+    }
+
+    pub fn max_size(mut self, max_w: f32, max_h: f32) -> Self {
+        self.max_width = Some(max_w);
+        self.max_height = Some(max_h);
+        self
+    }
+
+    pub fn keep_aspect_ratio(mut self, keep: bool) -> Self {
+        self.keep_aspect_ratio = keep;
         self
     }
 }

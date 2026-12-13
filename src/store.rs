@@ -1160,15 +1160,56 @@ impl FlowState {
                 .height
                 .or_else(|| node.measured_height.map(|p| p.as_f32()))
                 .unwrap_or(56.0);
-            let stroke = if node.selected { "#3b82f6" } else { card_stroke };
+            let stroke_owned = node.stroke_color.map(|c| format!("#{c:06x}"));
+            let stroke = if node.selected {
+                "#3b82f6"
+            } else {
+                stroke_owned.as_deref().unwrap_or(card_stroke)
+            };
+            let fill_owned = node.fill_color.map(|c| format!("#{c:06x}"));
+            let fill = fill_owned.as_deref().unwrap_or(card_bg);
             let label = escape_svg_text(&node.label);
             let tx = node.position.x + 14.0;
             let ty = node.position.y + h * 0.5 + 4.0;
-            let _ = writeln!(
-                out,
-                "  <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"{card_bg}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
-                node.position.x, node.position.y
-            );
+            match node.shape {
+                Some(NodeShape::Ellipse) => {
+                    let cx_p = node.position.x + w * 0.5;
+                    let cy_p = node.position.y + h * 0.5;
+                    let _ = writeln!(
+                        out,
+                        "  <ellipse cx=\"{cx_p:.1}\" cy=\"{cy_p:.1}\" rx=\"{:.1}\" ry=\"{:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
+                        w * 0.5,
+                        h * 0.5
+                    );
+                }
+                Some(NodeShape::Diamond) => {
+                    let cx_p = node.position.x + w * 0.5;
+                    let cy_p = node.position.y + h * 0.5;
+                    let _ = writeln!(
+                        out,
+                        "  <polygon points=\"{cx_p:.1},{:.1} {:.1},{cy_p:.1} {cx_p:.1},{:.1} {:.1},{cy_p:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
+                        node.position.y,
+                        node.position.x + w,
+                        node.position.y + h,
+                        node.position.x
+                    );
+                }
+                Some(NodeShape::Text) => {}
+                Some(NodeShape::Rectangle) => {
+                    let _ = writeln!(
+                        out,
+                        "  <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"0\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
+                        node.position.x, node.position.y
+                    );
+                }
+                Some(NodeShape::RoundedRect) | None => {
+                    let _ = writeln!(
+                        out,
+                        "  <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
+                        node.position.x, node.position.y
+                    );
+                }
+            }
             let _ = writeln!(
                 out,
                 "  <text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"{text_fill}\" font-family=\"Inter, system-ui, sans-serif\" font-size=\"13\" font-weight=\"600\">{label}</text>"

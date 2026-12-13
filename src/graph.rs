@@ -1394,18 +1394,36 @@ impl Render for FlowGraph {
                             state.connecting = Some(draft);
                             changed = true;
                         }
-                        // Node resizing (Node Resizer)
+                        // Node resizing (Node Resizer with min/max & keepAspectRatio)
                         else if let Some(ref resize) = state.resize_state {
                             let dx = (mx - resize.origin_mouse.0) / state.viewport.zoom;
                             let dy = (my - resize.origin_mouse.1) / state.viewport.zoom;
-                            let mut new_w = (resize.origin_size.0 + dx).max(100.0);
-                            let mut new_h = (resize.origin_size.1 + dy).max(44.0);
+                            let nid = resize.node_id.clone();
+                            let (min_w, min_h, max_w, max_h, keep_ar) = state
+                                .get_node(&nid)
+                                .map(|n| {
+                                    (
+                                        n.min_width.unwrap_or(60.0),
+                                        n.min_height.unwrap_or(32.0),
+                                        n.max_width.unwrap_or(f32::INFINITY),
+                                        n.max_height.unwrap_or(f32::INFINITY),
+                                        n.keep_aspect_ratio,
+                                    )
+                                })
+                                .unwrap_or((60.0, 32.0, f32::INFINITY, f32::INFINITY, false));
+
+                            let mut new_w = (resize.origin_size.0 + dx).clamp(min_w, max_w);
+                            let mut new_h = if keep_ar && resize.origin_size.0 > 0.0 {
+                                let ratio = resize.origin_size.1 / resize.origin_size.0;
+                                (new_w * ratio).clamp(min_h, max_h)
+                            } else {
+                                (resize.origin_size.1 + dy).clamp(min_h, max_h)
+                            };
                             if state.snap_to_grid {
                                 let (gx, gy) = state.snap_grid;
-                                new_w = (new_w / gx).round().max(1.0) * gx;
-                                new_h = (new_h / gy).round().max(1.0) * gy;
+                                new_w = ((new_w / gx).round().max(1.0) * gx).clamp(min_w, max_w);
+                                new_h = ((new_h / gy).round().max(1.0) * gy).clamp(min_h, max_h);
                             }
-                            let nid = resize.node_id.clone();
                             if let Some(node) = state.get_node_mut(&nid) {
                                 node.width = Some(new_w);
                                 node.height = Some(new_h);
