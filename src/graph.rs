@@ -271,8 +271,26 @@ impl FlowGraph {
         let element_id: ElementId = ElementId::Name(node.id.clone());
 
         // Build handle dot elements (skip if not connecting to reduce overhead)
+        let node_w_for_handles = node
+            .width
+            .or_else(|| node.measured_width.map(|p| p.as_f32()))
+            .unwrap_or(114.0);
+        let node_h_for_handles = node
+            .height
+            .or_else(|| node.measured_height.map(|p| p.as_f32()))
+            .unwrap_or(54.0);
         let handle_elements = if !node.handles.is_empty() {
-            self.render_handles(&node.handles, &node.id, &state, is_connecting, snap_node_id, node_bg, node_border)
+            self.render_handles(
+                &node.handles,
+                &node.id,
+                node_w_for_handles,
+                node_h_for_handles,
+                &state,
+                is_connecting,
+                snap_node_id,
+                node_bg,
+                node_border,
+            )
         } else {
             Vec::new()
         };
@@ -527,10 +545,13 @@ impl FlowGraph {
     }
 
     /// Render handle dots for a node.
+    #[allow(clippy::too_many_arguments)]
     fn render_handles(
         &self,
         handles: &[HandleDef],
         node_id: &NodeId,
+        node_w: f32,
+        node_h: f32,
         state: &Entity<FlowState>,
         is_connecting: bool,
         snap_node_id: Option<&NodeId>,
@@ -551,6 +572,20 @@ impl FlowGraph {
                 let handle_position = handle.position;
                 let state = state.clone();
 
+                let same_side_count = handles
+                    .iter()
+                    .filter(|h| h.position == handle_position)
+                    .count();
+                let slot_idx = handles[..i]
+                    .iter()
+                    .filter(|h| h.position == handle_position)
+                    .count();
+                let frac = if same_side_count <= 1 {
+                    0.5
+                } else {
+                    0.14 + 0.72 * (slot_idx as f32 / (same_side_count - 1) as f32)
+                };
+
                 // Highlight: strongly if this is the snapped target, mildly if potential target
                 let is_snap_target = is_snapped_node && handle_type == HandleType::Target;
                 let is_potential_target = is_connecting && handle_type == HandleType::Target;
@@ -561,6 +596,8 @@ impl FlowGraph {
                 } else if is_potential_target {
                     // Valid potential target — subtle blue
                     (gpui::rgb(0x93c5fd), gpui::rgb(0x3b82f6), 1.0)
+                } else if let Some(custom) = handle.color {
+                    (gpui::rgb(custom), gpui::rgb(0x0f172a), 1.0)
                 } else {
                     (gpui::rgb(default_bg), gpui::rgb(default_border), 1.0)
                 };
@@ -662,27 +699,52 @@ impl FlowGraph {
                         }
                     });
 
-                let container = match handle.position {
-                    HandlePosition::Left => container
-                        .left(px(-half))
-                        .top_0()
-                        .bottom_0()
-                        .w(px(handle_size)),
-                    HandlePosition::Right => container
-                        .right(px(-half))
-                        .top_0()
-                        .bottom_0()
-                        .w(px(handle_size)),
-                    HandlePosition::Top => container
-                        .top(px(-half))
-                        .left_0()
-                        .right_0()
-                        .h(px(handle_size)),
-                    HandlePosition::Bottom => container
-                        .bottom(px(-half))
-                        .left_0()
-                        .right_0()
-                        .h(px(handle_size)),
+                let container = if same_side_count <= 1 {
+                    match handle.position {
+                        HandlePosition::Left => container
+                            .left(px(-half))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(handle_size)),
+                        HandlePosition::Right => container
+                            .right(px(-half))
+                            .top_0()
+                            .bottom_0()
+                            .w(px(handle_size)),
+                        HandlePosition::Top => container
+                            .top(px(-half))
+                            .left_0()
+                            .right_0()
+                            .h(px(handle_size)),
+                        HandlePosition::Bottom => container
+                            .bottom(px(-half))
+                            .left_0()
+                            .right_0()
+                            .h(px(handle_size)),
+                    }
+                } else {
+                    match handle.position {
+                        HandlePosition::Top => container
+                            .top(px(-half))
+                            .left(px(node_w * frac - half))
+                            .w(px(handle_size))
+                            .h(px(handle_size)),
+                        HandlePosition::Bottom => container
+                            .bottom(px(-half))
+                            .left(px(node_w * frac - half))
+                            .w(px(handle_size))
+                            .h(px(handle_size)),
+                        HandlePosition::Left => container
+                            .left(px(-half))
+                            .top(px(node_h * frac - half))
+                            .w(px(handle_size))
+                            .h(px(handle_size)),
+                        HandlePosition::Right => container
+                            .right(px(-half))
+                            .top(px(node_h * frac - half))
+                            .w(px(handle_size))
+                            .h(px(handle_size)),
+                    }
                 };
 
                 container.child(dot).into_any_element()

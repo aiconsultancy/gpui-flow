@@ -367,22 +367,46 @@ impl FlowState {
     pub fn find_handle_center(
         &self,
         node_id: &NodeId,
-        _handle_id: &Option<SharedString>,
+        handle_id: &Option<SharedString>,
         handle_position: HandlePosition,
     ) -> Option<(f32, f32)> {
         let node = self.get_node(node_id)?;
         let (sx, sy) = self.viewport.flow_to_screen(node.position);
 
-        // Use measured wrapper dimensions if available, otherwise estimate.
-        // measured_width/height store the full wrapper size (set by the measurement canvas).
-        let w = node.measured_width.map(|p| p.as_f32()).unwrap_or(114.0);
-        let h = node.measured_height.map(|p| p.as_f32()).unwrap_or(54.0);
+        let w = node
+            .width
+            .or_else(|| node.measured_width.map(|p| p.as_f32()))
+            .unwrap_or(114.0);
+        let h = node
+            .height
+            .or_else(|| node.measured_height.map(|p| p.as_f32()))
+            .unwrap_or(54.0);
+
+        let same_side: Vec<&HandleDef> = node
+            .handles
+            .iter()
+            .filter(|hd| hd.position == handle_position)
+            .collect();
+        let count = same_side.len();
+        let slot_idx = if let Some(target_id) = handle_id {
+            same_side
+                .iter()
+                .position(|hd| hd.id.as_ref() == Some(target_id))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let frac = if count <= 1 {
+            0.5
+        } else {
+            0.14 + 0.72 * (slot_idx as f32 / (count - 1) as f32)
+        };
 
         let (cx, cy) = match handle_position {
-            HandlePosition::Top => (sx + w / 2.0, sy),
-            HandlePosition::Bottom => (sx + w / 2.0, sy + h),
-            HandlePosition::Left => (sx, sy + h / 2.0),
-            HandlePosition::Right => (sx + w, sy + h / 2.0),
+            HandlePosition::Top => (sx + w * frac, sy),
+            HandlePosition::Bottom => (sx + w * frac, sy + h),
+            HandlePosition::Left => (sx, sy + h * frac),
+            HandlePosition::Right => (sx + w, sy + h * frac),
         };
         Some((cx, cy))
     }

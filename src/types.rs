@@ -45,6 +45,8 @@ pub struct HandleDef {
     pub is_connectable: bool,
     /// Optional maximum number of edges allowed on this handle (React Flow Connection Limit).
     pub max_connections: Option<usize>,
+    /// Optional custom fill color (0xRRGGBB), e.g. Max/MSP hot (orange), cold (blue), or audio (yellow) inlets.
+    pub color: Option<u32>,
 }
 
 impl HandleDef {
@@ -55,6 +57,7 @@ impl HandleDef {
             position,
             is_connectable: true,
             max_connections: None,
+            color: None,
         }
     }
 
@@ -65,6 +68,7 @@ impl HandleDef {
             position,
             is_connectable: true,
             max_connections: None,
+            color: None,
         }
     }
 
@@ -80,6 +84,11 @@ impl HandleDef {
 
     pub fn max_connections(mut self, limit: usize) -> Self {
         self.max_connections = Some(limit);
+        self
+    }
+
+    pub fn color(mut self, color: u32) -> Self {
+        self.color = Some(color);
         self
     }
 }
