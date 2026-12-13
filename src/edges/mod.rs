@@ -81,8 +81,12 @@ pub fn edge_endpoints(
     }
     let source_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
     let target_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
-    let src = handle_center_from_node(source_node, source_pos, &state.viewport);
-    let dst = handle_center_from_node(target_node, target_pos, &state.viewport);
+    let src = state
+        .find_handle_center(&edge.source, &edge.source_handle, source_pos)
+        .unwrap_or_else(|| handle_center_from_node(source_node, source_pos, &state.viewport));
+    let dst = state
+        .find_handle_center(&edge.target, &edge.target_handle, target_pos)
+        .unwrap_or_else(|| handle_center_from_node(target_node, target_pos, &state.viewport));
     Some((src, source_pos, dst, target_pos))
 }
 
