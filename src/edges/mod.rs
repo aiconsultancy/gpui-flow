@@ -166,8 +166,14 @@ pub fn paint_edges(
         let is_dashed = edge.animated || edge.dashed;
         let phase = if edge.animated { anim_phase } else { 0.0 };
 
-        // Optional selection halo behind selected or connected-path edges
-        let halo_color: Option<Background> = if edge.selected {
+        let is_kbd_focused = matches!(
+            state.focused_element.as_ref(),
+            Some(FocusedElement::Edge(id)) if *id == edge.id
+        );
+        // Optional focus / selection halo behind focused, selected, or connected-path edges
+        let halo_color: Option<Background> = if is_kbd_focused {
+            Some(gpui::rgba(0xf59e0b66).into())
+        } else if edge.selected {
             Some(gpui::rgba((color_rgb << 8) | 0x38).into())
         } else if is_connected_to_selected {
             Some(gpui::rgba((color_rgb << 8) | 0x2c).into())

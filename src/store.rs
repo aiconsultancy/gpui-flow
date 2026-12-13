@@ -39,6 +39,8 @@ pub struct FlowState {
     pub selection_box: Option<SelectionBox>,
     pub helper_lines: HelperLines,
     pub context_menu: Option<ContextMenuState>,
+    /// Currently keyboard-focused node or edge (Tab / Shift+Tab cycling).
+    pub focused_element: Option<FocusedElement>,
     /// Optional radius (in flow pixels) for Proximity Auto-Connect while dragging.
     pub proximity_connect_radius: Option<f32>,
     /// Active `(source, target)` preview edge computed while dragging near a neighbor.
@@ -105,6 +107,7 @@ impl FlowState {
             selection_box: None,
             helper_lines: HelperLines::default(),
             context_menu: None,
+            focused_element: None,
             proximity_connect_radius: None,
             proximity_preview: None,
             undo_stack: Vec::new(),
@@ -1424,6 +1427,94 @@ impl FlowState {
         }
 
         true
+    }
+
+    /// Cycle keyboard focus across visible selectable nodes (reading order)
+    /// and visible edges (`Tab` / `Shift+Tab`), selecting the newly focused item.
+    pub fn focus_next_element(&mut self, reverse: bool) -> Option<FocusedElement> {
+        if !self.elements_selectable {
+            return None;
+        }
+        let mut items: Vec<FocusedElement> = Vec::new();
+        let mut nodes: Vec<&FlowNode> = self
+            .nodes
+            .iter()
+            .filter(|n| !n.hidden && n.selectable && n.z_index >= 0)
+            .collect();
+        nodes.sort_by(|a, b| {
+            a.position
+                .y
+                .total_cmp(&b.position.y)
+                .then_with(|| a.position.x.total_cmp(&b.position.x))
+        });
+        for node in nodes {
+            items.push(FocusedElement::Node(node.id.clone()));
+        }
+        for edge in self.edges.iter().filter(|e| !e.hidden) {
+            items.push(FocusedElement::Edge(edge.id.clone()));
+        }
+        if items.is_empty() {
+            self.focused_element = None;
+            return None;
+        }
+
+        let next_idx = match self
+            .focused_element
+            .as_ref()
+            .and_then(|cur| items.iter().position(|item| item == cur))
+        {
+            Some(idx) => {
+                if reverse {
+                    if idx == 0 { items.len() - 1 } else { idx - 1 }
+                } else {
+                    (idx + 1) % items.len()
+                }
+            }
+            None => {
+                if reverse {
+                    items.len() - 1
+                } else {
+                    0
+                }
+            }
+        };
+
+        let next = items[next_idx].clone();
+        for n in &mut self.nodes {
+            n.selected = matches!(&next, FocusedElement::Node(id) if *id == n.id);
+        }
+        for e in &mut self.edges {
+            e.selected = matches!(&next, FocusedElement::Edge(id) if *id == e.id);
+        }
+        self.focused_element = Some(next.clone());
+        Some(next)
+    }
+
+    /// Toggle selection on the currently keyboard-focused element (`Enter` / `Space`).
+    pub fn toggle_focused_selection(&mut self) -> bool {
+        let Some(focused) = self.focused_element.clone() else {
+            return false;
+        };
+        match focused {
+            FocusedElement::Node(id) => {
+                if let Some(node) = self.get_node_mut(&id) {
+                    node.selected = !node.selected;
+                    return true;
+                }
+            }
+            FocusedElement::Edge(id) => {
+                if let Some(edge) = self.get_edge_mut(&id) {
+                    edge.selected = !edge.selected;
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Clear active keyboard focus ring (`Escape`).
+    pub fn clear_focus(&mut self) -> bool {
+        self.focused_element.take().is_some()
     }
 }
 
