@@ -12,7 +12,7 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 ## Features
 
 - **Node rendering** with custom renderers per type — plug in any GPUI element
-- **Edge types** — Bezier, Straight, SmoothStep with per-edge color and stroke width
+- **Edge types** — Bezier, SimpleBezier, Straight, Step, and SmoothStep, with per-edge color and stroke width
 - **Edge labels** at midpoints
 - **Pan & zoom** — scroll, drag, pinch-to-zoom with zoom-toward-cursor
 - **Node dragging** — single and multi-select drag with snap-to-grid
@@ -26,6 +26,7 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 - **Focus management** — child elements (inputs, buttons) properly capture keyboard focus
 - **Minimap** — bird's-eye view with viewport indicator and click-to-pan
 - **Controls panel** — zoom +/-, fit-view buttons
+- **Document images** — SVG and PNG preserve graph shapes, labels, and routes. They render the document rather than capturing custom GPUI widgets or animation.
 - **Background patterns** — Dots, Lines, Cross grid
 - **Viewport culling** — only renders visible nodes and edges for large graphs
 - **Customizable theming** — background color, grid color, node chrome colors, pattern style

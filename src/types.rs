@@ -1,4 +1,5 @@
 use gpui::{Pixels, SharedString};
+use serde::{Deserialize, Serialize};
 
 /// Unique identifier for a node.
 pub type NodeId = SharedString;
@@ -7,7 +8,7 @@ pub type NodeId = SharedString;
 pub type EdgeId = SharedString;
 
 /// A 2D point in flow (graph) coordinates.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct FlowPoint {
     pub x: f32,
     pub y: f32,
@@ -20,14 +21,14 @@ impl FlowPoint {
 }
 
 /// The type of a handle — determines connection direction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HandleType {
     Source,
     Target,
 }
 
 /// Where on the node a handle is positioned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HandlePosition {
     Top,
     Right,
@@ -36,7 +37,7 @@ pub enum HandlePosition {
 }
 
 /// Definition of a handle on a node.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HandleDef {
     pub id: Option<SharedString>,
     pub handle_type: HandleType,
@@ -94,7 +95,7 @@ impl HandleDef {
 }
 
 /// Controls whether handles only connect Source↔Target (`Strict`) or any-to-any (`Loose`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum ConnectionMode {
     #[default]
     Strict,
@@ -102,28 +103,30 @@ pub enum ConnectionMode {
 }
 
 /// Background grid pattern style.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum BackgroundPattern {
+    #[default]
     Dots,
     Lines,
     Cross,
 }
 
-impl Default for BackgroundPattern {
-    fn default() -> Self {
-        BackgroundPattern::Dots
-    }
-}
-
 /// The visual type and parameters of an edge.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum EdgeType {
-    Bezier { curvature: f32 },
+    Bezier {
+        curvature: f32,
+    },
     /// Simplified cubic bezier using midpoint control points along the handle axis.
     SimpleBezier,
-    SmoothStep { border_radius: f32, offset: f32 },
+    SmoothStep {
+        border_radius: f32,
+        offset: f32,
+    },
     /// Sharp 90° orthogonal step path (border radius = 0).
-    Step { offset: f32 },
+    Step {
+        offset: f32,
+    },
     Straight,
 }
 
@@ -134,7 +137,7 @@ impl Default for EdgeType {
 }
 
 /// Geometric shape primitive for diagramming and whiteboard nodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NodeShape {
     Rectangle,
     RoundedRect,
@@ -144,7 +147,7 @@ pub enum NodeShape {
 }
 
 /// A node in the flow graph.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowNode {
     pub id: NodeId,
     pub position: FlowPoint,
@@ -183,14 +186,82 @@ pub struct FlowNode {
     pub max_height: Option<f32>,
     /// When true, Node Resizer preserves the node's initial aspect ratio.
     pub keep_aspect_ratio: bool,
-    /// Optional top header grip height (in screen pixels) that restricts dragging
+    /// Optional top header grip height (in flow pixels) that restricts dragging
     /// to the top strip of the node (React Flow `dragHandle`).
     pub drag_handle_height: Option<f32>,
+    #[serde(skip)]
     pub measured_width: Option<Pixels>,
+    #[serde(skip)]
     pub measured_height: Option<Pixels>,
 }
 
 impl FlowNode {
+    /// Node wrapper size in world coordinates, independent of viewport zoom.
+    pub fn dimensions(&self) -> (f32, f32) {
+        (
+            self.width
+                .or_else(|| self.measured_width.map(|value| value.as_f32()))
+                .unwrap_or(160.0),
+            self.height
+                .or_else(|| self.measured_height.map(|value| value.as_f32()))
+                .unwrap_or(56.0),
+        )
+    }
+
+    pub(crate) fn intersects(&self, other: &Self) -> bool {
+        let (width, height) = self.dimensions();
+        let (other_width, other_height) = other.dimensions();
+        self.position.x < other.position.x + other_width
+            && self.position.x + width > other.position.x
+            && self.position.y < other.position.y + other_height
+            && self.position.y + height > other.position.y
+    }
+
+    pub(crate) fn resized_dimensions(
+        &self,
+        origin: (f32, f32),
+        delta: (f32, f32),
+        grid: Option<(f32, f32)>,
+    ) -> Option<(f32, f32)> {
+        let min_w = self.min_width.unwrap_or(60.0).max(0.0);
+        let min_h = self.min_height.unwrap_or(32.0).max(0.0);
+        let max_w = self.max_width.unwrap_or(f32::INFINITY);
+        let max_h = self.max_height.unwrap_or(f32::INFINITY);
+        if min_w > max_w || min_h > max_h {
+            return None;
+        }
+        let snap = |value: f32, spacing: f32| {
+            if spacing.is_finite() && spacing > 0.0 {
+                (value / spacing).round() * spacing
+            } else {
+                value
+            }
+        };
+        if self.keep_aspect_ratio && origin.0 > 0.0 && origin.1 > 0.0 {
+            let ratio = origin.1 / origin.0;
+            let min_w = min_w.max(min_h / ratio);
+            let max_w = max_w.min(max_h / ratio);
+            if min_w > max_w {
+                return None;
+            }
+            let width = if delta.0.abs() >= (delta.1 / ratio).abs() {
+                origin.0 + delta.0
+            } else {
+                (origin.1 + delta.1) / ratio
+            };
+            let width = grid
+                .map_or(width, |(gx, _)| snap(width, gx))
+                .clamp(min_w, max_w);
+            return Some((width, width * ratio));
+        }
+        let width = origin.0 + delta.0;
+        let height = origin.1 + delta.1;
+        let (width, height) = grid.map_or((width, height), |(gx, gy)| {
+            (snap(width, gx), snap(height, gy))
+        });
+        Some((width.clamp(min_w, max_w), height.clamp(min_h, max_h)))
+    }
+
     pub fn new(id: impl Into<SharedString>, x: f32, y: f32) -> Self {
         Self {
             id: id.into(),
@@ -302,12 +373,15 @@ impl FlowNode {
     /// Returns `true` if a pointer press at `local_y` pixels from the top of
     /// this node is allowed to initiate dragging.
     pub fn can_start_drag_at(&self, local_y: f32) -> bool {
-        self.draggable && self.drag_handle_height.is_none_or(|h| local_y >= 0.0 && local_y <= h)
+        self.draggable
+            && self
+                .drag_handle_height
+                .is_none_or(|h| local_y >= 0.0 && local_y <= h)
     }
 }
 
 /// Endpoint marker style for an edge (matching React Flow's MarkerType plus Diamond).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum MarkerType {
     None,
     #[default]
@@ -317,7 +391,7 @@ pub enum MarkerType {
 }
 
 /// An edge connecting two nodes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowEdge {
     pub id: EdgeId,
     pub source: NodeId,
@@ -463,7 +537,7 @@ pub struct WaypointDragState {
 }
 
 /// Viewport state: pan offset and zoom level.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Viewport {
     pub x: f32,
     pub y: f32,
@@ -483,10 +557,7 @@ impl Default for Viewport {
 impl Viewport {
     /// Convert a point from flow coordinates to screen coordinates.
     pub fn flow_to_screen(&self, point: FlowPoint) -> (f32, f32) {
-        (
-            point.x * self.zoom + self.x,
-            point.y * self.zoom + self.y,
-        )
+        (point.x * self.zoom + self.x, point.y * self.zoom + self.y)
     }
 
     /// Convert a point from screen coordinates to flow coordinates.
@@ -608,13 +679,8 @@ pub enum NodeChange {
 /// Change events for edges.
 #[derive(Debug, Clone)]
 pub enum EdgeChange {
-    Select {
-        id: EdgeId,
-        selected: bool,
-    },
-    Remove {
-        id: EdgeId,
-    },
+    Select { id: EdgeId, selected: bool },
+    Remove { id: EdgeId },
 }
 
 /// Active smart alignment helper lines shown while dragging a node.

@@ -82,12 +82,15 @@ impl FlowState {
             if edge.hidden {
                 continue;
             }
-            let Some(si) = self.nodes.iter().position(|node| node.id == edge.source) else {
+            let Some(si) = self.node_index(&edge.source) else {
                 continue;
             };
-            let Some(ti) = self.nodes.iter().position(|node| node.id == edge.target) else {
+            let Some(ti) = self.node_index(&edge.target) else {
                 continue;
             };
+            if self.nodes[si].hidden || self.nodes[ti].hidden {
+                continue;
+            }
             let dx = self.nodes[ti].position.x - self.nodes[si].position.x;
             let dy = self.nodes[ti].position.y - self.nodes[si].position.y;
             let dist = (dx * dx + dy * dy).sqrt().max(1.0);

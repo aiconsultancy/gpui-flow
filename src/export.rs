@@ -1,0 +1,260 @@
+use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
+
+use resvg::{tiny_skia, usvg};
+
+use crate::edges::{EdgeRoute, RouteBounds, world_route};
+use crate::{FlowPoint, FlowState, MarkerType, NodeShape};
+
+impl FlowState {
+    /// Export a standalone SVG of the document. Custom GPUI widgets are represented by
+    /// their document shape and label. Animation is represented by a static dashed path.
+    pub fn export_svg(&self, dark_theme: bool) -> String {
+        let (background, fill, border, text, edge_color) = if dark_theme {
+            (0x16181d, 0x22262f, 0x475569, 0xf8fafc, 0x94a3b8)
+        } else {
+            (0xf8fafc, 0xffffff, 0xcbd5e1, 0x0f172a, 0x64748b)
+        };
+        let mut bounds: Option<RouteBounds> = None;
+        let mut paths = String::new();
+        let mut labels = String::new();
+        for edge in &self.edges {
+            if edge.hidden || edge.temporary {
+                continue;
+            }
+            let Some(route) = world_route(self, edge) else {
+                continue;
+            };
+            include_bounds(&mut bounds, route.bounds());
+            let color = edge.color.unwrap_or(edge_color);
+            let stroke = edge.stroke_width.unwrap_or(2.0);
+            let dash = if edge.dashed || edge.animated {
+                r#" stroke-dasharray="7 5""#
+            } else {
+                ""
+            };
+            let _ = write!(
+                paths,
+                r##"<path fill="none" stroke="#{color:06x}" stroke-width="{stroke}"{dash} d=""##
+            );
+            match &route {
+                EdgeRoute::Cubic(path) => {
+                    let (x, y) = path.source;
+                    let (a, b) = path.source_control;
+                    let (c, d) = path.target_control;
+                    let (end_x, end_y) = path.target;
+                    let _ = write!(paths, "M {x} {y} C {a} {b} {c} {d} {end_x} {end_y}");
+                }
+                EdgeRoute::Polyline(points) => {
+                    let (x, y) = points[0];
+                    let _ = write!(paths, "M {x} {y}");
+                    for &(x, y) in &points[1..] {
+                        let _ = write!(paths, " L {x} {y}");
+                    }
+                }
+            }
+            paths.push_str("\"/>\n");
+            let [start, end] = route.marker_anchors();
+            write_marker(&mut paths, edge.marker_start, start, color);
+            write_marker(&mut paths, edge.marker_end, end, color);
+            if let Some(label) = &edge.label {
+                let (x, y) = route.label_position();
+                let _ = write!(
+                    labels,
+                    r##"<text x="{x}" y="{y}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3">{}</text><text x="{x}" y="{y}" fill="#{text:06x}">{}</text>"##,
+                    escape(label),
+                    escape(label)
+                );
+            }
+        }
+        let mut nodes: Vec<_> = self.nodes.iter().filter(|node| !node.hidden).collect();
+        nodes.sort_by_key(|node| node.z_index);
+        let mut shapes = String::new();
+        for node in nodes {
+            let FlowPoint { x, y } = node.position;
+            let (width, height) = node.dimensions();
+            let cx = x + width * 0.5;
+            let cy = y + height * 0.5;
+            include_bounds(
+                &mut bounds,
+                RouteBounds {
+                    min_x: x,
+                    min_y: y,
+                    max_x: x + width,
+                    max_y: y + height,
+                },
+            );
+            let fill = node.fill_color.unwrap_or(fill);
+            let border = node.stroke_color.unwrap_or(border);
+            let style =
+                format!(r##"fill="#{fill:06x}" stroke="#{border:06x}" stroke-width="1.5""##);
+            match node.shape.unwrap_or(NodeShape::RoundedRect) {
+                NodeShape::Rectangle | NodeShape::RoundedRect => {
+                    let radius = if node.shape == Some(NodeShape::Rectangle) {
+                        0
+                    } else {
+                        8
+                    };
+                    let _ = write!(
+                        shapes,
+                        r#"<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="{radius}" {style}/>"#
+                    );
+                }
+                NodeShape::Ellipse => {
+                    let _ = write!(
+                        shapes,
+                        r#"<ellipse cx="{cx}" cy="{cy}" rx="{}" ry="{}" {style}/>"#,
+                        width * 0.5,
+                        height * 0.5
+                    );
+                }
+                NodeShape::Diamond => {
+                    let _ = write!(
+                        shapes,
+                        r#"<polygon points="{cx},{y} {},{cy} {cx},{} {x},{cy}" {style}/>"#,
+                        x + width,
+                        y + height
+                    );
+                }
+                NodeShape::Text => {}
+            }
+            let _ = write!(
+                shapes,
+                r##"<text x="{cx}" y="{}" fill="#{text:06x}">{}</text>"##,
+                cy + 4.0,
+                escape(&node.label)
+            );
+        }
+        let RouteBounds {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        } = bounds.unwrap_or(RouteBounds {
+            min_x: 0.0,
+            min_y: 0.0,
+            max_x: 328.0,
+            max_y: 168.0,
+        });
+        let x = min_x - 36.0;
+        let y = min_y - 36.0;
+        let width = (max_x - min_x + 72.0).max(1.0);
+        let height = (max_y - min_y + 72.0).max(1.0);
+        format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}">
+<rect x="{x}" y="{y}" width="{width}" height="{height}" fill="#{background:06x}"/>
+<g font-family="sans-serif" font-size="13" text-anchor="middle">{paths}{shapes}{labels}</g>
+</svg>"##
+        )
+    }
+
+    /// Rasterize the same document representation as SVG, capped at 1600 × 1200.
+    /// Returns an empty vector when the document cannot be rendered.
+    pub fn export_png(&self, dark_theme: bool) -> Vec<u8> {
+        static SYSTEM_FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+        let options = usvg::Options {
+            fontdb: SYSTEM_FONTS
+                .get_or_init(|| {
+                    let mut fonts = usvg::fontdb::Database::new();
+                    fonts.load_system_fonts();
+                    Arc::new(fonts)
+                })
+                .clone(),
+            ..usvg::Options::default()
+        };
+        let svg = self.export_svg(dark_theme);
+        let Ok(tree) = usvg::Tree::from_str(&svg, &options) else {
+            return Vec::new();
+        };
+        let width = tree.size().width();
+        let height = tree.size().height();
+        let scale = (1600.0 / width).min(1200.0 / height).min(1.0);
+        let Some(mut pixmap) = tiny_skia::Pixmap::new(
+            (width * scale).ceil() as u32,
+            (height * scale).ceil() as u32,
+        ) else {
+            return Vec::new();
+        };
+        resvg::render(
+            &tree,
+            tiny_skia::Transform::from_scale(scale, scale),
+            &mut pixmap.as_mut(),
+        );
+        pixmap.encode_png().unwrap_or_default()
+    }
+}
+
+fn include_bounds(bounds: &mut Option<RouteBounds>, other: RouteBounds) {
+    let Some(bounds) = bounds else {
+        *bounds = Some(other);
+        return;
+    };
+    bounds.min_x = bounds.min_x.min(other.min_x);
+    bounds.min_y = bounds.min_y.min(other.min_y);
+    bounds.max_x = bounds.max_x.max(other.max_x);
+    bounds.max_y = bounds.max_y.max(other.max_y);
+}
+
+fn write_marker(
+    svg: &mut String,
+    marker: MarkerType,
+    ((x, y), (inner_x, inner_y)): ((f32, f32), (f32, f32)),
+    color: u32,
+) {
+    let (path, fill) = match marker {
+        MarkerType::None => return,
+        MarkerType::ArrowClosed => ("M 0 0 L -9 -4 L -9 4 Z", format!("#{color:06x}")),
+        MarkerType::ArrowOpen => ("M -9 -4 L 0 0 L -9 4", "none".to_string()),
+        MarkerType::Diamond => ("M 0 0 L -6 -4 L -12 0 L -6 4 Z", format!("#{color:06x}")),
+    };
+    let angle = (y - inner_y).atan2(x - inner_x).to_degrees();
+    let _ = write!(
+        svg,
+        r##"<path transform="translate({x} {y}) rotate({angle})" fill="{fill}" stroke="#{color:06x}" d="{path}"/>"##
+    );
+}
+
+fn escape(text: &str) -> String {
+    text.replace(
+        |c: char| {
+            (c.is_control() && !['\t', '\n', '\r'].contains(&c))
+                || ['\u{fffe}', '\u{ffff}'].contains(&c)
+        },
+        "\u{fffd}",
+    )
+    .replace('&', "&amp;")
+    .replace('<', "&lt;")
+    .replace('>', "&gt;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EdgeType, FlowEdge, FlowNode};
+
+    #[test]
+    fn vector_and_raster_export_preserve_shape_labels_and_route() {
+        let make_state = |label| {
+            let source = FlowNode::new("source", 0.0, 0.0)
+                .size(120.0, 40.0)
+                .shape(NodeShape::Ellipse)
+                .label(label);
+            let target = FlowNode::new("target", 300.0, 100.0).size(120.0, 40.0);
+            let edge = FlowEdge::new("edge", "source", "target")
+                .edge_type(EdgeType::Straight)
+                .marker_end(MarkerType::None)
+                .waypoints(vec![FlowPoint::new(200.0, 130.0)]);
+            FlowState::new(vec![source, target], vec![edge])
+        };
+        let state = make_state("Build & test");
+        let svg = state.export_svg(false);
+        assert!(svg.contains("<ellipse"));
+        assert!(svg.contains("Build &amp; test"));
+        assert!(svg.contains("L 200 130"));
+        assert!(!svg.contains("rotate("));
+        let rendered = tiny_skia::Pixmap::decode_png(&state.export_png(false)).expect("decode PNG");
+        let unlabeled =
+            tiny_skia::Pixmap::decode_png(&make_state("").export_png(false)).expect("decode PNG");
+        assert_ne!(rendered.data(), unlabeled.data());
+    }
+}
