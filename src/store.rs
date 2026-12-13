@@ -1018,4 +1018,148 @@ impl FlowState {
         }
         indices.len()
     }
+
+    /// Export all visible nodes and edges to a standalone SVG document.
+    pub fn export_svg(&self, dark_theme: bool) -> String {
+        use std::fmt::Write as _;
+
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for node in &self.nodes {
+            if node.hidden {
+                continue;
+            }
+            let w = node
+                .width
+                .or_else(|| node.measured_width.map(|p| p.as_f32()))
+                .unwrap_or(160.0);
+            let h = node
+                .height
+                .or_else(|| node.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(56.0);
+            min_x = min_x.min(node.position.x);
+            min_y = min_y.min(node.position.y);
+            max_x = max_x.max(node.position.x + w);
+            max_y = max_y.max(node.position.y + h);
+        }
+
+        if !min_x.is_finite() {
+            min_x = 0.0;
+            min_y = 0.0;
+            max_x = 400.0;
+            max_y = 240.0;
+        }
+
+        let pad = 48.0;
+        let vx = min_x - pad;
+        let vy = min_y - pad;
+        let vw = (max_x - min_x + pad * 2.0).max(200.0);
+        let vh = (max_y - min_y + pad * 2.0).max(120.0);
+
+        let (bg, card_bg, card_stroke, text_fill, edge_default) = if dark_theme {
+            ("#18181b", "#27272a", "#3f3f46", "#f4f4f5", "#71717a")
+        } else {
+            ("#fafaf9", "#ffffff", "#d4d4d8", "#18181b", "#71717a")
+        };
+
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{vx:.1} {vy:.1} {vw:.1} {vh:.1}\" width=\"{vw:.0}\" height=\"{vh:.0}\">"
+        );
+        let _ = writeln!(
+            out,
+            "  <defs><marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"context-stroke\"/></marker></defs>"
+        );
+        let _ = writeln!(
+            out,
+            "  <rect x=\"{vx:.1}\" y=\"{vy:.1}\" width=\"{vw:.1}\" height=\"{vh:.1}\" fill=\"{bg}\"/>"
+        );
+
+        // Edges
+        for edge in &self.edges {
+            if edge.hidden {
+                continue;
+            }
+            let (Some(src), Some(dst)) = (self.get_node(&edge.source), self.get_node(&edge.target))
+            else {
+                continue;
+            };
+            let sw = src
+                .width
+                .or_else(|| src.measured_width.map(|p| p.as_f32()))
+                .unwrap_or(160.0);
+            let sh = src
+                .height
+                .or_else(|| src.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(56.0);
+            let dh = dst
+                .height
+                .or_else(|| dst.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(56.0);
+
+            let x1 = src.position.x + sw;
+            let y1 = src.position.y + sh * 0.5;
+            let x2 = dst.position.x;
+            let y2 = dst.position.y + dh * 0.5;
+            let cx_off = ((x2 - x1).abs() * 0.45).max(36.0);
+            let color = edge
+                .color
+                .map(|c| format!("#{c:06x}"))
+                .unwrap_or_else(|| edge_default.to_string());
+            let stroke_w = edge.stroke_width.unwrap_or(2.0);
+            let dash = if edge.animated || edge.dashed {
+                " stroke-dasharray=\"6 4\""
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "  <path d=\"M {x1:.1} {y1:.1} C {:.1} {y1:.1}, {:.1} {y2:.1}, {x2:.1} {y2:.1}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{stroke_w:.1}\"{dash} marker-end=\"url(#arrow)\"/>",
+                x1 + cx_off,
+                x2 - cx_off
+            );
+        }
+
+        // Nodes
+        for node in &self.nodes {
+            if node.hidden {
+                continue;
+            }
+            let w = node
+                .width
+                .or_else(|| node.measured_width.map(|p| p.as_f32()))
+                .unwrap_or(160.0);
+            let h = node
+                .height
+                .or_else(|| node.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(56.0);
+            let stroke = if node.selected { "#3b82f6" } else { card_stroke };
+            let label = escape_svg_text(&node.label);
+            let tx = node.position.x + 14.0;
+            let ty = node.position.y + h * 0.5 + 4.0;
+            let _ = writeln!(
+                out,
+                "  <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"{card_bg}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
+                node.position.x, node.position.y
+            );
+            let _ = writeln!(
+                out,
+                "  <text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"{text_fill}\" font-family=\"Inter, system-ui, sans-serif\" font-size=\"13\" font-weight=\"600\">{label}</text>"
+            );
+        }
+
+        let _ = writeln!(out, "</svg>");
+        out
+    }
+}
+
+fn escape_svg_text(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
