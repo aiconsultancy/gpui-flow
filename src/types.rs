@@ -586,3 +586,10 @@ pub struct ContextMenuState {
     /// Target node ID when right-clicking a node, or `None` for the canvas background.
     pub node_id: Option<NodeId>,
 }
+
+/// Currently keyboard-focused graph element (cycled via Tab / Shift+Tab).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FocusedElement {
+    Node(NodeId),
+    Edge(EdgeId),
+}

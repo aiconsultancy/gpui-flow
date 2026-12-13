@@ -237,6 +237,10 @@ impl FlowGraph {
         let node_id = node.id.clone();
         let state = self.state.clone();
         let selected = node.selected;
+        let is_kbd_focused = matches!(
+            state.read(cx).focused_element.as_ref(),
+            Some(FocusedElement::Node(id)) if *id == node.id
+        );
         let dragging = node.dragging;
         let show_chrome = self.show_node_chrome;
         let node_bg = self.node_bg_color;
@@ -370,6 +374,17 @@ impl FlowGraph {
             })
             .when(selected, |el: Stateful<Div>| {
                 el.border_2().border_color(gpui::rgb(0x3b82f6))
+            })
+            .when(is_kbd_focused, |el: Stateful<Div>| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset(px(-5.0))
+                        .rounded(px(12.0))
+                        .border_2()
+                        .border_color(gpui::rgb(0xf59e0b))
+                        .bg(gpui::rgba(0xf59e0b14)),
+                )
             })
             .on_mouse_down(MouseButton::Right, {
                 let node_id = node_id.clone();
@@ -1678,13 +1693,39 @@ impl Render for FlowGraph {
                     // (like an Input inside a node) has focus.
                     let graph_focused = focus.is_focused(window);
 
-                    // Escape dismisses open context menu
+                    // Escape dismisses open context menu and clears keyboard focus ring
                     if key == "escape" {
-                        let had_menu = state_for_key.update(cx, |state, _| {
-                            state.context_menu.take().is_some()
+                        let changed = state_for_key.update(cx, |state, _| {
+                            let menu = state.context_menu.take().is_some();
+                            let focus = state.clear_focus();
+                            menu || focus
                         });
-                        if had_menu {
+                        if changed {
                             cx.notify(entity_id);
+                        }
+                        return;
+                    }
+
+                    // Tab / Shift+Tab cycles visible keyboard focus across nodes and edges
+                    if key == "tab" && graph_focused {
+                        let reverse = event.keystroke.modifiers.shift;
+                        let moved = state_for_key.update(cx, |state, _| {
+                            state.focus_next_element(reverse).is_some()
+                        });
+                        if moved {
+                            cx.notify(entity_id);
+                            cx.stop_propagation();
+                        }
+                        return;
+                    }
+
+                    // Enter / Space toggles selection on the keyboard-focused element
+                    if (key == "enter" || key == "space") && graph_focused {
+                        let toggled = state_for_key
+                            .update(cx, |state, _| state.toggle_focused_selection());
+                        if toggled {
+                            cx.notify(entity_id);
+                            cx.stop_propagation();
                         }
                         return;
                     }
