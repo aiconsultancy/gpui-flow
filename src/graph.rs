@@ -1149,6 +1149,53 @@ impl Render for FlowGraph {
             }
         }
 
+        // Draggable bend waypoint handles for selected edges
+        let waypoint_anchors: Vec<(EdgeId, usize, (f32, f32))> = {
+            let state = self.state.read(cx);
+            let mut out = Vec::new();
+            for edge in &state.edges {
+                if edge.selected && !edge.hidden && !edge.waypoints.is_empty() {
+                    for (wp_idx, wp) in edge.waypoints.iter().enumerate() {
+                        out.push((edge.id.clone(), wp_idx, state.viewport.flow_to_screen(*wp)));
+                    }
+                }
+            }
+            out
+        };
+        for (idx, (edge_id, wp_idx, (wx, wy))) in waypoint_anchors.into_iter().enumerate() {
+            let state_ref = self.state.clone();
+            toolbar_elements.push(
+                div()
+                    .id(("edge-waypoint", idx))
+                    .absolute()
+                    .left(px(wx - 7.0))
+                    .top(px(wy - 7.0))
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .rounded_full()
+                    .bg(gpui::rgb(0xf59e0b))
+                    .border_2()
+                    .border_color(gpui::rgb(0xffffff))
+                    .shadow_sm()
+                    .cursor(CursorStyle::Crosshair)
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        state_ref.update(cx, |s, _| {
+                            if !s.interactive {
+                                return;
+                            }
+                            s.push_undo();
+                            s.waypoint_drag = Some(WaypointDragState {
+                                edge_id: edge_id.clone(),
+                                index: wp_idx,
+                            });
+                        });
+                        cx.notify(entity_id);
+                        cx.stop_propagation();
+                    })
+                    .into_any_element(),
+            );
+        }
+
         // Draggable reconnect endpoint rings for selected edges
         let mut reconnect_elements: Vec<AnyElement> = Vec::with_capacity(reconnect_anchors.len());
         for (idx, (edge_id, fixed_node, fixed_handle, fixed_type, fixed_pos, fixed_pt, drag_pt)) in
@@ -1473,6 +1520,23 @@ impl Render for FlowGraph {
                             state.connecting = Some(draft);
                             changed = true;
                         }
+                        // Editable edge bend waypoint dragging
+                        else if let Some(ref wp_drag) = state.waypoint_drag {
+                            let mut pt = state.viewport.screen_to_flow(mx, my);
+                            if state.snap_to_grid {
+                                let (gx, gy) = state.snap_grid;
+                                pt.x = (pt.x / gx).round() * gx;
+                                pt.y = (pt.y / gy).round() * gy;
+                            }
+                            let eid = wp_drag.edge_id.clone();
+                            let widx = wp_drag.index;
+                            if let Some(edge) = state.get_edge_mut(&eid) {
+                                if let Some(slot) = edge.waypoints.get_mut(widx) {
+                                    *slot = pt;
+                                }
+                            }
+                            changed = true;
+                        }
                         // Node resizing (Node Resizer with min/max & keepAspectRatio)
                         else if let Some(ref resize) = state.resize_state {
                             let dx = (mx - resize.origin_mouse.0) / state.viewport.zoom;
@@ -1664,6 +1728,10 @@ impl Render for FlowGraph {
                                     cb(&drop_info, state);
                                 }
                             }
+                            changed = true;
+                        }
+                        if state.waypoint_drag.is_some() {
+                            state.waypoint_drag = None;
                             changed = true;
                         }
                         if state.resize_state.is_some() {

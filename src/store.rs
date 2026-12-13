@@ -34,6 +34,7 @@ pub struct FlowState {
     // Interaction state
     pub drag_state: Option<DragState>,
     pub resize_state: Option<ResizeState>,
+    pub waypoint_drag: Option<WaypointDragState>,
     pub pan_drag: Option<PanDragState>,
     pub connecting: Option<ConnectionDraft>,
     pub selection_box: Option<SelectionBox>,
@@ -104,6 +105,7 @@ impl FlowState {
             handle_bounds: HashMap::new(),
             drag_state: None,
             resize_state: None,
+            waypoint_drag: None,
             pan_drag: None,
             connecting: None,
             selection_box: None,
@@ -1640,6 +1642,34 @@ impl FlowState {
         let target = self.viewport;
         self.viewport = start;
         self.animate_viewport_to(target, duration_ms);
+    }
+
+    /// Append an editable bend waypoint (in flow coordinates) to an edge.
+    pub fn add_edge_waypoint(&mut self, edge_id: &EdgeId, point: FlowPoint) -> bool {
+        if self.get_edge_mut(edge_id).is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self.get_edge_mut(edge_id) {
+            edge.waypoints.push(point);
+        }
+        true
+    }
+
+    /// Remove all editable bend waypoints from an edge.
+    pub fn clear_edge_waypoints(&mut self, edge_id: &EdgeId) -> bool {
+        let has_wp = self
+            .edges
+            .iter()
+            .any(|e| e.id == *edge_id && !e.waypoints.is_empty());
+        if !has_wp {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self.get_edge_mut(edge_id) {
+            edge.waypoints.clear();
+        }
+        true
     }
 }
 
