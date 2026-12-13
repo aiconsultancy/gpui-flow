@@ -1367,6 +1367,64 @@ impl FlowState {
         };
         true
     }
+
+    /// Delete `node_id` and automatically reconnect every incoming source to
+    /// every outgoing target (React Flow's "Delete Middle Node" pattern).
+    /// Returns `true` if the node was found and removed.
+    pub fn delete_node_reconnect(&mut self, node_id: &NodeId) -> bool {
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if !node.deletable {
+            return false;
+        }
+
+        self.push_undo();
+
+        let incoming_sources: Vec<(NodeId, Option<SharedString>, Option<u32>)> = self
+            .edges
+            .iter()
+            .filter(|e| e.target == *node_id && e.source != *node_id)
+            .map(|e| (e.source.clone(), e.source_handle.clone(), e.color))
+            .collect();
+        let outgoing_targets: Vec<(NodeId, Option<SharedString>)> = self
+            .edges
+            .iter()
+            .filter(|e| e.source == *node_id && e.target != *node_id)
+            .map(|e| (e.target.clone(), e.target_handle.clone()))
+            .collect();
+
+        self.edges
+            .retain(|e| e.source != *node_id && e.target != *node_id);
+        self.nodes.retain(|n| n.id != *node_id);
+        self.rebuild_lookup();
+
+        for (src, src_h, color) in &incoming_sources {
+            for (dst, dst_h) in &outgoing_targets {
+                if src == dst {
+                    continue;
+                }
+                let duplicate = self
+                    .edges
+                    .iter()
+                    .any(|e| e.source == *src && e.target == *dst);
+                if duplicate {
+                    continue;
+                }
+                let mut edge = FlowEdge::new(format!("e-bridge-{src}-{dst}"), src.clone(), dst.clone())
+                    .stroke_width(2.2)
+                    .animated(true);
+                edge.source_handle = src_h.clone();
+                edge.target_handle = dst_h.clone();
+                if let Some(c) = *color {
+                    edge.color = Some(c);
+                }
+                self.edges.push(edge);
+            }
+        }
+
+        true
+    }
 }
 
 fn escape_svg_text(input: &str) -> String {
