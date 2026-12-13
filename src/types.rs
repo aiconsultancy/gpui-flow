@@ -338,6 +338,8 @@ pub struct FlowEdge {
     pub marker_start: MarkerType,
     /// Marker rendered at the target endpoint (default: ArrowClosed).
     pub marker_end: MarkerType,
+    /// Optional editable intermediate bend waypoints in flow coordinates.
+    pub waypoints: Vec<FlowPoint>,
 }
 
 impl FlowEdge {
@@ -366,6 +368,7 @@ impl FlowEdge {
             stroke_width: None,
             marker_start: MarkerType::None,
             marker_end: MarkerType::ArrowClosed,
+            waypoints: Vec::new(),
         }
     }
 
@@ -428,6 +431,18 @@ impl FlowEdge {
         self.marker_end = marker;
         self
     }
+
+    pub fn waypoints(mut self, waypoints: Vec<FlowPoint>) -> Self {
+        self.waypoints = waypoints;
+        self
+    }
+}
+
+/// Active drag state for an editable edge bend waypoint.
+#[derive(Debug, Clone)]
+pub struct WaypointDragState {
+    pub edge_id: EdgeId,
+    pub index: usize,
 }
 
 /// Viewport state: pan offset and zoom level.

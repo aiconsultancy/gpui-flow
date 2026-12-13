@@ -181,6 +181,67 @@ pub fn paint_edges(
             None
         };
 
+        if !edge.waypoints.is_empty() {
+            let mut pts = Vec::with_capacity(edge.waypoints.len() + 2);
+            pts.push((sx, sy));
+            for wp in &edge.waypoints {
+                let (wx, wy) = state.viewport.flow_to_screen(*wp);
+                pts.push((wx + ox, wy + oy));
+            }
+            pts.push((tx, ty));
+
+            if let Some(halo) = halo_color {
+                let mut hb = PathBuilder::stroke(px(stroke + 6.0));
+                hb.move_to(Point::new(px(pts[0].0), px(pts[0].1)));
+                for &(px_i, py_i) in &pts[1..] {
+                    hb.line_to(Point::new(px(px_i), px(py_i)));
+                }
+                if let Ok(path) = hb.build() {
+                    window.paint_path(path, halo);
+                }
+            }
+
+            if is_dashed {
+                paint_dashed_polyline(&pts, stroke, phase, &color, window);
+            } else {
+                let mut builder = PathBuilder::stroke(px(stroke));
+                builder.move_to(Point::new(px(pts[0].0), px(pts[0].1)));
+                for &(px_i, py_i) in &pts[1..] {
+                    builder.line_to(Point::new(px(px_i), px(py_i)));
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color.clone());
+                }
+            }
+
+            if edge.particle {
+                paint_edge_particle(&pts, anim_phase, color_rgb, window);
+            }
+            if pts.len() >= 2 {
+                paint_marker(
+                    window,
+                    edge.marker_start,
+                    pts[0].0,
+                    pts[0].1,
+                    pts[1].0,
+                    pts[1].1,
+                    stroke,
+                    color.clone(),
+                );
+                paint_marker(
+                    window,
+                    edge.marker_end,
+                    pts[pts.len() - 1].0,
+                    pts[pts.len() - 1].1,
+                    pts[pts.len() - 2].0,
+                    pts[pts.len() - 2].1,
+                    stroke,
+                    color,
+                );
+            }
+            continue;
+        }
+
         match edge.edge_type {
             EdgeType::Bezier { .. } | EdgeType::SimpleBezier => {
                 let bezier = if matches!(edge.edge_type, EdgeType::SimpleBezier) {
@@ -718,6 +779,11 @@ fn paint_marker(
 pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option<(f32, f32)> {
     let ((sx, sy), source_handle_pos, (tx, ty), target_handle_pos) = edge_endpoints(state, edge)?;
 
+    if !edge.waypoints.is_empty() {
+        let mid_wp = edge.waypoints[edge.waypoints.len() / 2];
+        return Some(state.viewport.flow_to_screen(mid_wp));
+    }
+
     match edge.edge_type {
         EdgeType::Bezier { curvature } => {
             let bezier = get_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos, curvature);
@@ -755,31 +821,43 @@ pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Op
             continue;
         };
 
-        let dist = match edge.edge_type {
-            EdgeType::Bezier { curvature } => {
-                let bezier = get_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos, curvature);
-                point_to_cubic_bezier_distance(
-                    mx, my,
-                    bezier.source.0, bezier.source.1,
-                    bezier.source_control.0, bezier.source_control.1,
-                    bezier.target_control.0, bezier.target_control.1,
-                    bezier.target.0, bezier.target.1,
-                    20,
-                )
+        let dist = if !edge.waypoints.is_empty() {
+            let mut pts = Vec::with_capacity(edge.waypoints.len() + 2);
+            pts.push((sx, sy));
+            for wp in &edge.waypoints {
+                pts.push(state.viewport.flow_to_screen(*wp));
             }
-            EdgeType::SimpleBezier => {
-                let bezier = simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos);
-                point_to_cubic_bezier_distance(
-                    mx, my,
-                    bezier.source.0, bezier.source.1,
-                    bezier.source_control.0, bezier.source_control.1,
-                    bezier.target_control.0, bezier.target_control.1,
-                    bezier.target.0, bezier.target.1,
-                    20,
-                )
-            }
-            EdgeType::Straight | EdgeType::SmoothStep { .. } | EdgeType::Step { .. } => {
-                point_to_segment_distance(mx, my, sx, sy, tx, ty)
+            pts.push((tx, ty));
+            pts.windows(2)
+                .map(|w| point_to_segment_distance(mx, my, w[0].0, w[0].1, w[1].0, w[1].1))
+                .fold(f32::MAX, f32::min)
+        } else {
+            match edge.edge_type {
+                EdgeType::Bezier { curvature } => {
+                    let bezier = get_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos, curvature);
+                    point_to_cubic_bezier_distance(
+                        mx, my,
+                        bezier.source.0, bezier.source.1,
+                        bezier.source_control.0, bezier.source_control.1,
+                        bezier.target_control.0, bezier.target_control.1,
+                        bezier.target.0, bezier.target.1,
+                        20,
+                    )
+                }
+                EdgeType::SimpleBezier => {
+                    let bezier = simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos);
+                    point_to_cubic_bezier_distance(
+                        mx, my,
+                        bezier.source.0, bezier.source.1,
+                        bezier.source_control.0, bezier.source_control.1,
+                        bezier.target_control.0, bezier.target_control.1,
+                        bezier.target.0, bezier.target.1,
+                        20,
+                    )
+                }
+                EdgeType::Straight | EdgeType::SmoothStep { .. } | EdgeType::Step { .. } => {
+                    point_to_segment_distance(mx, my, sx, sy, tx, ty)
+                }
             }
         };
 
