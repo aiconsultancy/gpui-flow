@@ -340,6 +340,8 @@ pub struct FlowEdge {
     pub marker_end: MarkerType,
     /// Optional editable intermediate bend waypoints in flow coordinates.
     pub waypoints: Vec<FlowPoint>,
+    /// When true, renders as a subtle dashed preview edge and can be cleared via `clear_temporary_edges`.
+    pub temporary: bool,
 }
 
 impl FlowEdge {
@@ -369,6 +371,7 @@ impl FlowEdge {
             marker_start: MarkerType::None,
             marker_end: MarkerType::ArrowClosed,
             waypoints: Vec::new(),
+            temporary: false,
         }
     }
 
@@ -434,6 +437,11 @@ impl FlowEdge {
 
     pub fn waypoints(mut self, waypoints: Vec<FlowPoint>) -> Self {
         self.waypoints = waypoints;
+        self
+    }
+
+    pub fn temporary(mut self, temporary: bool) -> Self {
+        self.temporary = temporary;
         self
     }
 }

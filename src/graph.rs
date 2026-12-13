@@ -15,6 +15,7 @@ type NodeToolbarFn = Box<dyn Fn(&FlowNode, &Entity<FlowState>, &mut Window, &mut
 type EdgeToolbarFn = Box<dyn Fn(&FlowEdge, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 type ContextMenuFn =
     Box<dyn Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
+type ViewportPortalFn = Box<dyn Fn(&Viewport, &mut Window, &mut App) -> AnyElement>;
 
 /// The top-level flow graph component.
 ///
@@ -30,6 +31,8 @@ pub struct FlowGraph {
     edge_toolbar_renderer: Option<EdgeToolbarFn>,
     /// Optional right-click context menu renderer for nodes and canvas background.
     context_menu_renderer: Option<ContextMenuFn>,
+    /// Optional flow-coordinate overlay portal rendered on top of the canvas (React Flow ViewportPortal).
+    viewport_portal_renderer: Option<ViewportPortalFn>,
     /// Called when a new connection is completed.
     on_connect: Option<Box<dyn Fn(&Connection, &mut FlowState)>>,
     /// Called when a new connection drag is released over empty canvas.
@@ -66,6 +69,7 @@ impl FlowGraph {
             node_toolbar_renderer: None,
             edge_toolbar_renderer: None,
             context_menu_renderer: None,
+            viewport_portal_renderer: None,
             on_connect: None,
             on_connect_end_on_pane: None,
             is_valid_connection: None,
@@ -126,6 +130,16 @@ impl FlowGraph {
             + 'static,
     ) -> Self {
         self.context_menu_renderer = Some(Box::new(renderer));
+        self
+    }
+
+    /// Register a flow-coordinate overlay portal rendered outside node wrappers
+    /// that pans and zooms with the viewport (React Flow `ViewportPortal`).
+    pub fn viewport_portal(
+        mut self,
+        renderer: impl Fn(&Viewport, &mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.viewport_portal_renderer = Some(Box::new(renderer));
         self
     }
 
@@ -241,6 +255,15 @@ impl FlowGraph {
             state.read(cx).focused_element.as_ref(),
             Some(FocusedElement::Node(id)) if *id == node.id
         );
+        let is_intersecting = {
+            let st = state.read(cx);
+            st.drag_state.is_some()
+                && !node.dragging
+                && st
+                    .nodes
+                    .iter()
+                    .any(|d| d.dragging && st.get_intersecting_nodes(&d.id).contains(&node.id))
+        };
         let dragging = node.dragging;
         let show_chrome = self.show_node_chrome;
         let node_bg = self.node_bg_color;
@@ -374,6 +397,9 @@ impl FlowGraph {
             })
             .when(selected, |el: Stateful<Div>| {
                 el.border_2().border_color(gpui::rgb(0x3b82f6))
+            })
+            .when(is_intersecting, |el: Stateful<Div>| {
+                el.border_2().border_color(gpui::rgb(0xf43f5e))
             })
             .when(is_kbd_focused, |el: Stateful<Div>| {
                 el.child(
@@ -1120,6 +1146,11 @@ impl Render for FlowGraph {
                     }
                 }
             }
+        }
+
+        // Optional ViewportPortal overlay in flow-coordinate space
+        if let Some(ref portal_fn) = self.viewport_portal_renderer {
+            toolbar_elements.push(portal_fn(&viewport, window, cx));
         }
 
         // Optional floating EdgeToolbar above a single selected edge midpoint
