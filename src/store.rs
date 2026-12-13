@@ -1,8 +1,512 @@
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 
 use gpui::{Bounds, Pixels, SharedString};
 
 use crate::types::*;
+
+#[cfg(test)]
+mod remediation_tests {
+    use super::*;
+
+    fn nodes() -> Vec<FlowNode> {
+        vec![
+            FlowNode::new("a", 10.0, 20.0)
+                .size(100.0, 50.0)
+                .handles(vec![
+                    HandleDef::source(HandlePosition::Right)
+                        .id("out")
+                        .max_connections(1),
+                ]),
+            FlowNode::new("b", 200.0, 20.0)
+                .handles(vec![HandleDef::target(HandlePosition::Left).id("in")]),
+            FlowNode::new("c", 400.0, 20.0),
+        ]
+    }
+
+    fn connection() -> Connection {
+        Connection {
+            source: "a".into(),
+            target: "b".into(),
+            source_handle: Some("out".into()),
+            target_handle: Some("in".into()),
+        }
+    }
+
+    #[test]
+    fn sequential_node_batch_removal_keeps_lookup_and_edges_consistent() {
+        let mut state = FlowState::new(nodes(), vec![FlowEdge::new("edge", "a", "b")]);
+        state.apply_node_changes(&[
+            NodeChange::Remove { id: "a".into() },
+            NodeChange::Position {
+                id: "b".into(),
+                position: FlowPoint::new(9.0, 8.0),
+                dragging: false,
+            },
+            NodeChange::Remove { id: "c".into() },
+        ]);
+        assert_eq!(state.nodes.len(), 1);
+        assert_eq!(state.get_node(&"b".into()).unwrap().position.x, 9.0);
+        assert!(state.edges.is_empty());
+    }
+
+    #[test]
+    fn validation_rejects_missing_or_disabled_endpoints_and_wrong_roles() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        assert!(state.is_valid_connection(&connection()));
+        let mut invalid = connection();
+        invalid.source = "missing".into();
+        assert!(!state.is_valid_connection(&invalid));
+        invalid = connection();
+        invalid.source_handle = Some("missing".into());
+        assert!(!state.is_valid_connection(&invalid));
+        state.nodes[0].handles[0].handle_type = HandleType::Target;
+        assert!(!state.is_valid_connection(&connection()));
+        state.nodes[0].handles[0].handle_type = HandleType::Source;
+        state.nodes[0].connectable = false;
+        assert!(!state.is_valid_connection(&connection()));
+    }
+
+    #[test]
+    fn handle_offsets_scale_with_world_dimensions() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.viewport = Viewport {
+            x: 7.0,
+            y: 9.0,
+            zoom: 2.0,
+        };
+        assert_eq!(
+            state.find_handle_center(&"a".into(), &Some("out".into()), HandlePosition::Right),
+            Some((227.0, 99.0))
+        );
+    }
+
+    #[test]
+    fn connection_commit_validates_once_notifies_once_and_reconnects_in_place() {
+        use std::cell::Cell;
+        let mut state = FlowState::new(nodes(), vec![]);
+        let validations = Cell::new(0);
+        let callbacks = Cell::new(0);
+        let validator = |_: &Connection, _: &FlowState| {
+            validations.set(validations.get() + 1);
+            true
+        };
+        let callback = |_: &Connection, id: &EdgeId, state: &mut FlowState| {
+            callbacks.set(callbacks.get() + 1);
+            state.get_edge_mut(id).unwrap().label = Some("custom".into());
+        };
+        assert!(state.complete_connection(&connection(), None, Some(&validator), Some(&callback)));
+        assert_eq!((validations.get(), callbacks.get()), (1, 1));
+        assert_eq!(state.edges.len(), 1);
+        let id = state.edges[0].id.clone();
+        assert!(!state.complete_connection(
+            &connection(),
+            Some(&id),
+            Some(&validator),
+            Some(&callback)
+        ));
+        assert_eq!(state.undo_depth(), 1);
+        state.nodes[2].handles = vec![HandleDef::target(HandlePosition::Left).id("in")];
+        let mut replacement = connection();
+        replacement.target = "c".into();
+        assert!(state.complete_connection(
+            &replacement,
+            Some(&id),
+            Some(&validator),
+            Some(&callback)
+        ));
+        assert_eq!((validations.get(), callbacks.get()), (2, 2));
+        assert_eq!(state.edges.len(), 1);
+        assert_eq!(state.edges[0].id, id);
+        assert_eq!(state.edges[0].label.as_deref(), Some("custom"));
+        assert!(state.undo());
+        assert_eq!(state.edges[0].target.as_ref(), "b");
+    }
+
+    #[test]
+    fn rejected_connections_do_not_record_history_or_invoke_callback() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        let reject = |_: &Connection, _: &FlowState| false;
+        let callback = |_: &Connection, _: &EdgeId, _: &mut FlowState| panic!("rejected callback");
+        assert!(!state.complete_connection(&connection(), None, Some(&reject), Some(&callback)));
+        assert!(state.edges.is_empty());
+        assert_eq!(state.undo_depth(), 0);
+        state.interactive = false;
+        assert!(!state.complete_connection(&connection(), None, None, Some(&callback)));
+    }
+
+    #[test]
+    fn connection_insertion_is_idempotent_and_ids_do_not_alias_other_ports() {
+        let mut state = FlowState::new(nodes(), vec![FlowEdge::new("edge-1", "b", "c")]);
+        state.add_edge_from_connection(&connection(), "edge-1");
+        assert_eq!(state.edges.len(), 1);
+        let id = state.unique_id("edge");
+        assert_eq!(id.as_ref(), "edge-2");
+        state.add_edge_from_connection(&connection(), id);
+        state.add_edge_from_connection(&connection(), "another");
+        assert_eq!(state.edges.len(), 2);
+        assert!(!state.is_valid_connection(&connection()));
+        assert!(state.is_valid_reconnection(&connection(), Some(&"edge-2".into())));
+    }
+
+    #[test]
+    fn handleless_middle_node_deletion_bridges_and_detaches_children() {
+        let mut children = nodes();
+        for node in &mut children {
+            node.handles.clear();
+        }
+        children[2].parent_id = Some("b".into());
+        let mut state = FlowState::new(
+            children,
+            vec![
+                FlowEdge::new("first", "a", "b"),
+                FlowEdge::new("second", "b", "c"),
+            ],
+        );
+        assert!(state.delete_node_reconnect(&"b".into()));
+        assert!(
+            state
+                .edges
+                .iter()
+                .any(|edge| edge.source.as_ref() == "a" && edge.target.as_ref() == "c")
+        );
+        assert_eq!(state.nodes[1].parent_id, None);
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"c".into()).unwrap().parent_id.as_deref(),
+            Some("b")
+        );
+    }
+
+    #[test]
+    fn gesture_history_ignores_clicks_and_undo_clears_transient_drag_state() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.begin_gesture();
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 0);
+        state.begin_gesture();
+        state.record_gesture_change();
+        state.nodes[0].position.x = 90.0;
+        state.nodes[0].dragging = true;
+        state.record_gesture_change();
+        assert_eq!(state.undo_depth(), 1);
+        state.drag_state = Some(DragState {
+            origin_mouse: (0.0, 0.0),
+            node_origins: vec![],
+        });
+        assert!(state.undo());
+        assert_eq!(state.nodes[0].position.x, 10.0);
+        assert!(state.drag_state.is_none());
+        assert!(state.nodes.iter().all(|node| !node.dragging));
+        assert!(state.redo());
+        assert_eq!(state.nodes[0].position.x, 90.0);
+        assert!(!state.nodes[0].dragging);
+    }
+
+    #[test]
+    fn collapse_restores_explicit_visibility_and_history() {
+        let mut nodes = nodes();
+        nodes[2].hidden = true;
+        let mut state = FlowState::new(nodes, vec![FlowEdge::new("ab", "a", "b")]);
+        assert!(state.toggle_subtree_collapse(&"a".into()));
+        assert!(state.nodes[1].hidden);
+        assert!(state.undo());
+        assert!(!state.is_node_collapsed(&"a".into()));
+        assert!(!state.nodes[1].hidden);
+        assert!(state.nodes[2].hidden);
+        assert!(state.redo());
+        state.expand_all_subtrees();
+        assert!(!state.nodes[1].hidden);
+        assert!(state.nodes[2].hidden);
+    }
+
+    #[test]
+    fn clipboard_empty_copy_clears_stale_data_and_paste_detaches_external_parent() {
+        let mut nodes = nodes();
+        nodes[1].selected = true;
+        nodes[1].parent_id = Some("a".into());
+        let mut state = FlowState::new(nodes, vec![]);
+        assert_eq!(state.copy_selected(), 1);
+        assert_eq!(state.paste_clipboard(), 1);
+        assert_eq!(state.nodes.last().unwrap().parent_id, None);
+        for node in &mut state.nodes {
+            node.selected = false;
+        }
+        assert_eq!(state.copy_selected(), 0);
+        assert_eq!(state.paste_clipboard(), 0);
+    }
+
+    #[test]
+    fn selection_and_deletion_respect_global_and_element_flags() {
+        let mut nodes = nodes();
+        nodes[1].selectable = false;
+        nodes[2].hidden = true;
+        let mut state = FlowState::new(nodes, vec![]);
+        state.select_all();
+        assert!(state.nodes[0].selected);
+        assert!(!state.nodes[1].selected);
+        assert!(!state.nodes[2].selected);
+        state.interactive = false;
+        assert!(!state.delete_selected());
+        assert_eq!(state.undo_depth(), 0);
+        state.interactive = true;
+        state.nodes[1].parent_id = Some("a".into());
+        assert!(state.delete_selected());
+        assert_eq!(state.nodes[0].parent_id, None);
+        assert!(state.undo());
+        assert_eq!(state.nodes.len(), 3);
+    }
+
+    #[test]
+    fn resize_preserves_ratio_with_grid_and_both_axis_limits() {
+        let mut node = FlowNode::new("node", 0.0, 0.0);
+        node.keep_aspect_ratio = true;
+        node.min_width = Some(100.0);
+        node.min_height = Some(60.0);
+        node.max_width = Some(300.0);
+        node.max_height = Some(90.0);
+        assert_eq!(
+            node.resized_dimensions((200.0, 100.0), (200.0, 80.0), Some((32.0, 32.0))),
+            Some((180.0, 90.0))
+        );
+        assert_eq!(
+            node.resized_dimensions((200.0, 100.0), (-200.0, -80.0), None),
+            Some((120.0, 60.0))
+        );
+        node.min_height = Some(200.0);
+        assert_eq!(
+            node.resized_dimensions((200.0, 100.0), (0.0, 0.0), None),
+            None
+        );
+    }
+
+    #[test]
+    fn document_history_round_trips_viewports_but_plain_edits_do_not() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        let first = Viewport {
+            x: 10.0,
+            y: 20.0,
+            zoom: 1.2,
+        };
+        let second = Viewport {
+            x: 30.0,
+            y: 40.0,
+            zoom: 1.8,
+        };
+        state.viewport = first;
+        state.push_document_undo();
+        state.set_nodes(vec![FlowNode::new("replacement", 0.0, 0.0)]);
+        state.viewport = second;
+        assert!(state.undo());
+        assert_eq!(state.viewport, first);
+        assert!(state.redo());
+        assert_eq!(state.viewport, second);
+        state.push_undo();
+        state.nodes[0].position.x = 100.0;
+        state.viewport = first;
+        assert!(state.undo());
+        assert_eq!(state.viewport, first);
+        assert_eq!(state.nodes[0].position.x, 0.0);
+    }
+
+    #[test]
+    fn edge_drop_origin_checks_capacity_and_current_connectability() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        let id = "a".into();
+        let handle = Some("out".into());
+        assert!(state.can_start_connection(&id, &handle, HandleType::Source));
+        state.add_edge_from_connection(&connection(), "edge");
+        assert!(!state.can_start_connection(&id, &handle, HandleType::Source));
+        state.edges.clear();
+        state.nodes[0].handles[0].is_connectable = false;
+        assert!(!state.can_start_connection(&id, &handle, HandleType::Source));
+        state.nodes[0].handles.clear();
+        assert!(!state.can_start_connection(&id, &handle, HandleType::Source));
+        assert!(state.node_at_screen_point(20.0, 30.0));
+        assert!(!state.node_at_screen_point(-20.0, -30.0));
+    }
+
+    #[test]
+    fn named_ports_receive_distinct_edge_ids_and_unnamed_roles_have_independent_limits() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.nodes[0]
+            .handles
+            .push(HandleDef::source(HandlePosition::Right).id("out2"));
+        assert!(state.complete_connection(&connection(), None, None, None));
+        let mut second = connection();
+        second.source_handle = Some("out2".into());
+        assert!(state.complete_connection(&second, None, None, None));
+        assert_ne!(state.edges[0].id, state.edges[1].id);
+
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).handles(vec![
+                    HandleDef::source(HandlePosition::Right).max_connections(1),
+                    HandleDef::target(HandlePosition::Left).max_connections(1),
+                ]),
+                FlowNode::new("b", 200.0, 0.0),
+                FlowNode::new("c", -200.0, 0.0),
+            ],
+            vec![FlowEdge::new("incoming", "c", "a")],
+        );
+        let outgoing = state.connection_between(&"a".into(), &"b".into()).unwrap();
+        assert!(state.complete_connection(&outgoing, None, None, None));
+        assert!(!state.can_start_connection(&"a".into(), &None, HandleType::Source));
+    }
+
+    fn draft() -> ConnectionDraft {
+        ConnectionDraft {
+            from_node: "a".into(),
+            from_handle: Some("out".into()),
+            from_type: HandleType::Source,
+            from_position: HandlePosition::Right,
+            from_point: (110.0, 45.0),
+            to_point: (195.0, 48.0),
+            snap_target: None,
+            reconnecting_edge: Some("original".into()),
+        }
+    }
+
+    #[test]
+    fn rejected_handle_drop_outside_node_is_not_empty_pane() {
+        for limited in [false, true] {
+            let mut nodes = nodes();
+            nodes[0].handles[0].max_connections = None;
+            let occupied = if limited {
+                nodes[1].handles[0].max_connections = Some(1);
+                FlowEdge::new("occupied", "c", "b").target_handle("in")
+            } else {
+                FlowEdge::new("occupied", "a", "b")
+                    .source_handle("out")
+                    .target_handle("in")
+            };
+            let state = FlowState::new(
+                nodes,
+                vec![
+                    FlowEdge::new("original", "a", "c").source_handle("out"),
+                    occupied,
+                ],
+            );
+            assert!(!state.node_at_screen_point(195.0, 48.0));
+            assert!(state.find_snap_target(&draft(), 195.0, 48.0).is_none());
+            assert!(state.connection_target_at_screen_point(195.0, 48.0));
+            assert!(!state.connection_target_at_screen_point(195.0, -100.0));
+        }
+    }
+
+    #[test]
+    fn elements_added_during_collapse_recover_their_original_visibility() {
+        let mut state = FlowState::new(nodes()[..2].to_vec(), vec![FlowEdge::new("ab", "a", "b")]);
+        state.toggle_subtree_collapse(&"a".into());
+        state.nodes.push(FlowNode::new("new", 400.0, 20.0));
+        let mut hidden = FlowNode::new("hidden", 600.0, 20.0);
+        hidden.hidden = true;
+        state.nodes.push(hidden);
+        state.edges.push(FlowEdge::new("new-edge", "b", "new"));
+        state.rebuild_lookup();
+        state.toggle_subtree_collapse(&"b".into());
+        assert!(state.get_node(&"new".into()).unwrap().hidden);
+        assert!(
+            state
+                .edges
+                .iter()
+                .find(|edge| edge.id.as_ref() == "new-edge")
+                .unwrap()
+                .hidden
+        );
+        state.toggle_subtree_collapse(&"b".into());
+        state.expand_all_subtrees();
+        assert!(!state.get_node(&"new".into()).unwrap().hidden);
+        assert!(state.get_node(&"hidden".into()).unwrap().hidden);
+        assert!(
+            !state
+                .edges
+                .iter()
+                .find(|edge| edge.id.as_ref() == "new-edge")
+                .unwrap()
+                .hidden
+        );
+    }
+
+    #[test]
+    fn loose_unnamed_validation_skips_disabled_handle_of_another_type() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).handles(vec![
+                    HandleDef::target(HandlePosition::Left).connectable(false),
+                    HandleDef::source(HandlePosition::Right),
+                ]),
+                FlowNode::new("b", 200.0, 0.0)
+                    .handles(vec![HandleDef::target(HandlePosition::Left)]),
+            ],
+            vec![],
+        );
+        state.connection_mode = ConnectionMode::Loose;
+        let connection = Connection {
+            source: "a".into(),
+            target: "b".into(),
+            source_handle: None,
+            target_handle: None,
+        };
+        assert!(state.is_valid_connection(&connection));
+        assert!(state.complete_connection(&connection, None, None, None));
+        assert_eq!(state.edges.len(), 1);
+    }
+
+    #[test]
+    fn strict_interactive_drop_preserves_concrete_unnamed_handle_roles() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0)
+                    .handles(vec![HandleDef::source(HandlePosition::Right)]),
+                FlowNode::new("b", 200.0, 0.0).handles(vec![
+                    HandleDef::target(HandlePosition::Left),
+                    HandleDef::source(HandlePosition::Right),
+                ]),
+            ],
+            vec![],
+        );
+        let mut draft = draft();
+        draft.from_handle = None;
+        draft.reconnecting_edge = None;
+        let mut target = SnapTarget {
+            node_id: "b".into(),
+            handle_id: None,
+            handle_type: HandleType::Source,
+            position: HandlePosition::Right,
+            point: (360.0, 28.0),
+        };
+        assert!(!state.interactive_endpoints_valid(&draft, &target));
+        target.handle_type = HandleType::Target;
+        target.position = HandlePosition::Left;
+        assert!(state.interactive_endpoints_valid(&draft, &target));
+        state.connection_mode = ConnectionMode::Loose;
+        state.nodes[1].handles[1].is_connectable = false;
+        target.handle_type = HandleType::Source;
+        target.position = HandlePosition::Right;
+        assert!(!state.interactive_endpoints_valid(&draft, &target));
+    }
+
+    #[test]
+    fn selection_flags_do_not_disable_an_otherwise_draggable_node() {
+        for globally_selectable in [false, true] {
+            let mut nodes = nodes();
+            nodes[0].selectable = false;
+            nodes[1].selected = true;
+            let mut state = FlowState::new(nodes, vec![]);
+            state.elements_selectable = globally_selectable;
+            state.start_node_drag(&"a".into(), false, (20.0, 30.0));
+            assert!(state.nodes[0].dragging);
+            assert!(!state.nodes[0].selected);
+            assert!(state.nodes[1].selected);
+            assert!(!state.nodes[1].dragging);
+            assert_eq!(state.drag_state.as_ref().unwrap().node_origins.len(), 1);
+            state.cancel_gestures();
+            state.nodes_draggable = false;
+            state.start_node_drag(&"a".into(), false, (20.0, 30.0));
+            assert!(state.drag_state.is_none());
+        }
+    }
+}
 
 /// Resolved handle position in screen coordinates, stored after layout.
 #[derive(Debug, Clone)]
@@ -22,6 +526,10 @@ pub type HandleKey = (NodeId, Option<SharedString>);
 struct HistoryEntry {
     nodes: Vec<FlowNode>,
     edges: Vec<FlowEdge>,
+    collapsed_nodes: Vec<NodeId>,
+    collapse_node_visibility: HashMap<NodeId, bool>,
+    collapse_edge_visibility: HashMap<EdgeId, bool>,
+    viewport: Option<Viewport>,
 }
 
 /// The central state store for a flow graph. Wrapped in `Entity<FlowState>`.
@@ -29,7 +537,9 @@ pub struct FlowState {
     pub nodes: Vec<FlowNode>,
     pub edges: Vec<FlowEdge>,
     node_lookup: HashMap<NodeId, usize>,
+    next_id: Cell<u64>,
     pub viewport: Viewport,
+    pub(crate) canvas_size: Option<(f32, f32)>,
     pub handle_bounds: HashMap<HandleKey, ResolvedHandle>,
     // Interaction state
     pub drag_state: Option<DragState>,
@@ -51,12 +561,16 @@ pub struct FlowState {
     // Undo/redo
     undo_stack: Vec<HistoryEntry>,
     redo_stack: Vec<HistoryEntry>,
+    gesture_active: bool,
+    gesture_recorded: bool,
     // Clipboard for copy/paste (Cmd+C / Cmd+V)
     clipboard_nodes: Vec<FlowNode>,
     clipboard_edges: Vec<FlowEdge>,
     paste_count: u32,
     // Collapsed tree roots (Expand & Collapse subtrees)
     collapsed_nodes: Vec<NodeId>,
+    collapse_node_visibility: HashMap<NodeId, bool>,
+    collapse_edge_visibility: HashMap<EdgeId, bool>,
     // Config
     pub min_zoom: f32,
     pub max_zoom: f32,
@@ -93,6 +607,11 @@ pub struct FlowState {
 }
 
 impl FlowState {
+    /// Actual canvas dimensions from the most recent layout, in screen pixels.
+    pub fn canvas_size(&self) -> Option<(f32, f32)> {
+        self.canvas_size
+    }
+
     pub fn new(nodes: Vec<FlowNode>, edges: Vec<FlowEdge>) -> Self {
         let mut node_lookup = HashMap::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -103,7 +622,9 @@ impl FlowState {
             nodes,
             edges,
             node_lookup,
+            next_id: Cell::new(1),
             viewport: Viewport::default(),
+            canvas_size: None,
             handle_bounds: HashMap::new(),
             drag_state: None,
             resize_state: None,
@@ -119,10 +640,14 @@ impl FlowState {
             proximity_preview: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            gesture_active: false,
+            gesture_recorded: false,
             clipboard_nodes: Vec::new(),
             clipboard_edges: Vec::new(),
             paste_count: 0,
             collapsed_nodes: Vec::new(),
+            collapse_node_visibility: HashMap::new(),
+            collapse_edge_visibility: HashMap::new(),
             min_zoom: 0.8,
             max_zoom: 2.5,
             snap_to_grid: false,
@@ -156,16 +681,238 @@ impl FlowState {
 
     /// Push the current state onto the undo stack. Call before destructive operations.
     pub fn push_undo(&mut self) {
-        self.undo_stack.push(HistoryEntry {
-            nodes: self.nodes.clone(),
-            edges: self.edges.clone(),
-        });
+        self.undo_stack.push(self.snapshot());
         // Clear redo stack on new action
         self.redo_stack.clear();
         // Limit history size
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
         }
+    }
+
+    /// Record a document replacement, including the viewport in both directions.
+    pub fn push_document_undo(&mut self) {
+        self.push_undo();
+        if let Some(entry) = self.undo_stack.last_mut() {
+            entry.viewport = Some(self.viewport);
+        }
+    }
+
+    fn snapshot(&self) -> HistoryEntry {
+        let mut nodes = self.nodes.clone();
+        for node in &mut nodes {
+            node.dragging = false;
+        }
+        HistoryEntry {
+            nodes,
+            edges: self.edges.clone(),
+            collapsed_nodes: self.collapsed_nodes.clone(),
+            collapse_node_visibility: self.collapse_node_visibility.clone(),
+            collapse_edge_visibility: self.collapse_edge_visibility.clone(),
+            viewport: None,
+        }
+    }
+
+    fn restore(&mut self, entry: HistoryEntry) {
+        self.nodes = entry.nodes;
+        self.edges = entry.edges;
+        self.collapsed_nodes = entry.collapsed_nodes;
+        self.collapse_node_visibility = entry.collapse_node_visibility;
+        self.collapse_edge_visibility = entry.collapse_edge_visibility;
+        if let Some(viewport) = entry.viewport {
+            self.viewport = viewport;
+        }
+        self.clear_interactions();
+        self.rebuild_lookup();
+    }
+
+    /// Cancel gestures and clear cached presentation state after document replacement.
+    pub fn clear_interactions(&mut self) {
+        self.cancel_gestures();
+        self.context_menu = None;
+        self.viewport_transition = None;
+        self.focused_element = None;
+        self.handle_bounds.clear();
+    }
+
+    /// End active gestures without changing the document, selection, or viewport.
+    pub fn cancel_gestures(&mut self) {
+        self.drag_state = None;
+        self.resize_state = None;
+        self.waypoint_drag = None;
+        self.pan_drag = None;
+        self.connecting = None;
+        self.selection_box = None;
+        self.helper_lines = HelperLines::default();
+        self.proximity_preview = None;
+        self.gesture_active = false;
+        self.gesture_recorded = false;
+        for node in &mut self.nodes {
+            node.dragging = false;
+        }
+    }
+
+    /// Delete selected deletable elements as one guarded, undoable edit.
+    pub fn delete_selected(&mut self) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let removed: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|node| node.selected && node.deletable)
+            .map(|node| node.id.clone())
+            .collect();
+        if removed.is_empty()
+            && !self
+                .edges
+                .iter()
+                .any(|edge| edge.selected && edge.deletable)
+        {
+            return false;
+        }
+        self.push_undo();
+        self.edges.retain(|edge| {
+            !removed.contains(&edge.source)
+                && !removed.contains(&edge.target)
+                && !(edge.selected && edge.deletable)
+        });
+        for id in &removed {
+            self.remove_node_topology(id);
+        }
+        self.clear_interactions();
+        self.rebuild_lookup();
+        true
+    }
+
+    /// Remove a node and incident edges, detaching surviving children.
+    pub fn delete_node(&mut self, id: &NodeId) -> bool {
+        if !self.interactive || !self.get_node(id).is_some_and(|node| node.deletable) {
+            return false;
+        }
+        self.push_undo();
+        self.remove_node_topology(id);
+        self.clear_interactions();
+        true
+    }
+
+    fn remove_node_topology(&mut self, id: &NodeId) {
+        self.nodes.retain(|node| node.id != *id);
+        self.edges
+            .retain(|edge| edge.source != *id && edge.target != *id);
+        for node in &mut self.nodes {
+            if node.parent_id.as_ref() == Some(id) {
+                node.parent_id = None;
+            }
+        }
+        self.collapsed_nodes.retain(|root| root != id);
+        self.collapse_node_visibility.remove(id);
+        self.handle_bounds.retain(|(node, _), _| node != id);
+        self.rebuild_lookup();
+        if !self.collapse_node_visibility.is_empty() {
+            self.recompute_collapsed_visibility();
+        }
+        self.clear_interactions();
+    }
+
+    pub(crate) fn begin_gesture(&mut self) {
+        self.gesture_active = true;
+        self.gesture_recorded = false;
+    }
+
+    pub(crate) fn start_node_drag(&mut self, id: &NodeId, multi: bool, mouse: (f32, f32)) {
+        if !self.interactive || self.connecting.is_some() || self.resize_state.is_some() {
+            return;
+        }
+        let Some(node) = self.get_node(id).filter(|node| !node.hidden) else {
+            return;
+        };
+        let selectable = self.elements_selectable && node.selectable;
+        let already_selected = node.selected;
+        if selectable {
+            if !multi && !already_selected {
+                for node in &mut self.nodes {
+                    node.selected = false;
+                }
+                for edge in &mut self.edges {
+                    edge.selected = false;
+                }
+            }
+            let max_z = self
+                .nodes
+                .iter()
+                .map(|node| node.z_index)
+                .max()
+                .unwrap_or(0);
+            if let Some(node) = self.get_node_mut(id) {
+                node.selected = !node.selected || !multi;
+                if node.selected && node.z_index >= 0 {
+                    node.z_index = max_z.saturating_add(1);
+                }
+            }
+        }
+        let Some(node) = self.get_node(id) else {
+            return;
+        };
+        let (_, screen_y) = self.viewport.flow_to_screen(node.position);
+        let local_y = (mouse.1 - screen_y) / self.viewport.zoom;
+        if !self.nodes_draggable
+            || !node.draggable
+            || !node.can_start_drag_at(local_y)
+            || (selectable && !node.selected)
+        {
+            return;
+        }
+        let mut ids = if selectable {
+            self.nodes
+                .iter()
+                .filter(|node| node.selected && node.draggable && !node.hidden)
+                .map(|node| node.id.clone())
+                .collect::<Vec<_>>()
+        } else {
+            vec![id.clone()]
+        };
+        let mut cursor = 0;
+        while cursor < ids.len() {
+            let parent = ids[cursor].clone();
+            for child in &self.nodes {
+                if child.parent_id.as_ref() == Some(&parent) && !ids.contains(&child.id) {
+                    ids.push(child.id.clone());
+                }
+            }
+            cursor += 1;
+        }
+        let node_origins = ids
+            .iter()
+            .filter_map(|id| {
+                self.get_node(id)
+                    .map(|node| (node.id.clone(), node.position))
+            })
+            .collect();
+        self.begin_gesture();
+        self.drag_state = Some(DragState {
+            origin_mouse: mouse,
+            node_origins,
+        });
+        for node in &mut self.nodes {
+            node.dragging = ids.contains(&node.id);
+        }
+    }
+
+    pub(crate) fn record_gesture_change(&mut self) {
+        if self.gesture_active && !self.gesture_recorded {
+            self.gesture_recorded = true;
+            self.undo_stack.push(self.snapshot());
+            self.redo_stack.clear();
+            if self.undo_stack.len() > 100 {
+                self.undo_stack.remove(0);
+            }
+        }
+    }
+
+    pub(crate) fn end_gesture(&mut self) {
+        self.gesture_active = false;
+        self.gesture_recorded = false;
     }
 
     /// Returns true if at least one undo entry is available.
@@ -191,13 +938,10 @@ impl FlowState {
     /// Undo the last operation. Returns true if undo was performed.
     pub fn undo(&mut self) -> bool {
         if let Some(entry) = self.undo_stack.pop() {
-            self.redo_stack.push(HistoryEntry {
-                nodes: self.nodes.clone(),
-                edges: self.edges.clone(),
-            });
-            self.nodes = entry.nodes;
-            self.edges = entry.edges;
-            self.rebuild_lookup();
+            let mut snapshot = self.snapshot();
+            snapshot.viewport = entry.viewport.map(|_| self.viewport);
+            self.redo_stack.push(snapshot);
+            self.restore(entry);
             true
         } else {
             false
@@ -207,13 +951,10 @@ impl FlowState {
     /// Redo the last undone operation. Returns true if redo was performed.
     pub fn redo(&mut self) -> bool {
         if let Some(entry) = self.redo_stack.pop() {
-            self.undo_stack.push(HistoryEntry {
-                nodes: self.nodes.clone(),
-                edges: self.edges.clone(),
-            });
-            self.nodes = entry.nodes;
-            self.edges = entry.edges;
-            self.rebuild_lookup();
+            let mut snapshot = self.snapshot();
+            snapshot.viewport = entry.viewport.map(|_| self.viewport);
+            self.undo_stack.push(snapshot);
+            self.restore(entry);
             true
         } else {
             false
@@ -223,6 +964,10 @@ impl FlowState {
     /// Get a node by ID.
     pub fn get_node(&self, id: &NodeId) -> Option<&FlowNode> {
         self.node_lookup.get(id).map(|&i| &self.nodes[i])
+    }
+
+    pub(crate) fn node_index(&self, id: &NodeId) -> Option<usize> {
+        self.node_lookup.get(id).copied()
     }
 
     /// Get a mutable node by ID.
@@ -254,6 +999,10 @@ impl FlowState {
     /// Set all nodes, rebuilding the index.
     pub fn set_nodes(&mut self, nodes: Vec<FlowNode>) {
         self.nodes = nodes;
+        self.collapsed_nodes.clear();
+        self.collapse_node_visibility.clear();
+        self.collapse_edge_visibility.clear();
+        self.clear_interactions();
         self.rebuild_lookup();
     }
 
@@ -264,8 +1013,6 @@ impl FlowState {
 
     /// Apply a batch of node changes.
     pub fn apply_node_changes(&mut self, changes: &[NodeChange]) {
-        let mut needs_rebuild = false;
-
         for change in changes {
             match change {
                 NodeChange::Position {
@@ -278,11 +1025,7 @@ impl FlowState {
                         node.dragging = *dragging;
                     }
                 }
-                NodeChange::Dimensions {
-                    id,
-                    width,
-                    height,
-                } => {
+                NodeChange::Dimensions { id, width, height } => {
                     if let Some(node) = self.get_node_mut(id) {
                         node.measured_width = Some(*width);
                         node.measured_height = Some(*height);
@@ -294,16 +1037,9 @@ impl FlowState {
                     }
                 }
                 NodeChange::Remove { id } => {
-                    if let Some(&idx) = self.node_lookup.get(id) {
-                        self.nodes.remove(idx);
-                        needs_rebuild = true;
-                    }
+                    self.remove_node_topology(id);
                 }
             }
-        }
-
-        if needs_rebuild {
-            self.rebuild_lookup();
         }
     }
 
@@ -373,14 +1109,8 @@ impl FlowState {
         let node = self.get_node(node_id)?;
         let (sx, sy) = self.viewport.flow_to_screen(node.position);
 
-        let w = node
-            .width
-            .or_else(|| node.measured_width.map(|p| p.as_f32()))
-            .unwrap_or(114.0);
-        let h = node
-            .height
-            .or_else(|| node.measured_height.map(|p| p.as_f32()))
-            .unwrap_or(54.0);
+        let (w, h) = node.dimensions();
+        let (w, h) = (w * self.viewport.zoom, h * self.viewport.zoom);
 
         let same_side: Vec<&HandleDef> = node
             .handles
@@ -426,8 +1156,7 @@ impl FlowState {
             if node.hidden {
                 continue;
             }
-            let w = node.measured_width.map(|p| p.as_f32()).unwrap_or(150.0);
-            let h = node.measured_height.map(|p| p.as_f32()).unwrap_or(40.0);
+            let (w, h) = node.dimensions();
             min_x = min_x.min(node.position.x);
             min_y = min_y.min(node.position.y);
             max_x = max_x.max(node.position.x + w);
@@ -437,7 +1166,11 @@ impl FlowState {
         let content_width = max_x - min_x + padding * 2.0;
         let content_height = max_y - min_y + padding * 2.0;
 
-        if content_width <= 0.0 || content_height <= 0.0 {
+        if !content_width.is_finite()
+            || !content_height.is_finite()
+            || content_width <= 0.0
+            || content_height <= 0.0
+        {
             return;
         }
 
@@ -447,7 +1180,8 @@ impl FlowState {
 
         self.viewport.zoom = zoom;
         self.viewport.x = (container_width - content_width * zoom) / 2.0 - (min_x - padding) * zoom;
-        self.viewport.y = (container_height - content_height * zoom) / 2.0 - (min_y - padding) * zoom;
+        self.viewport.y =
+            (container_height - content_height * zoom) / 2.0 - (min_y - padding) * zoom;
     }
 
     /// Zoom in by a step, centered on the container center.
@@ -475,20 +1209,29 @@ impl FlowState {
     }
 
     /// Center the viewport on a specific flow coordinate.
-    pub fn set_center(&mut self, flow_x: f32, flow_y: f32, container_width: f32, container_height: f32) {
+    pub fn set_center(
+        &mut self,
+        flow_x: f32,
+        flow_y: f32,
+        container_width: f32,
+        container_height: f32,
+    ) {
         self.viewport.x = container_width / 2.0 - flow_x * self.viewport.zoom;
         self.viewport.y = container_height / 2.0 - flow_y * self.viewport.zoom;
     }
 
     /// Select all nodes and edges.
     pub fn select_all(&mut self) {
+        if !self.elements_selectable {
+            return;
+        }
         for node in &mut self.nodes {
-            if node.selectable {
+            if node.selectable && !node.hidden {
                 node.selected = true;
             }
         }
         for edge in &mut self.edges {
-            if edge.selectable {
+            if edge.selectable && !edge.hidden {
                 edge.selected = true;
             }
         }
@@ -535,16 +1278,140 @@ impl FlowState {
             .count()
     }
 
-    /// Returns true if the specified handle on `node_id` has room for another edge.
-    fn handle_under_limit(&self, node_id: &NodeId, handle_id: &Option<SharedString>) -> bool {
+    /// Whether a new connection may start from this current handle.
+    pub fn can_start_connection(
+        &self,
+        node_id: &NodeId,
+        handle_id: &Option<SharedString>,
+        role: HandleType,
+    ) -> bool {
+        if !self.interactive || !self.nodes_connectable {
+            return false;
+        }
         let Some(node) = self.get_node(node_id) else {
-            return true;
+            return false;
         };
-        let handle = node.handles.iter().find(|h| h.id == *handle_id);
-        let Some(limit) = handle.and_then(|h| h.max_connections) else {
-            return true;
+        if node.hidden || !node.connectable {
+            return false;
+        }
+        let Some(handle) = node
+            .handles
+            .iter()
+            .find(|handle| handle.id == *handle_id && handle.handle_type == role)
+        else {
+            return node.handles.is_empty() && handle_id.is_none();
         };
-        self.handle_connection_count(node_id, handle_id) < limit
+        handle.is_connectable
+            && handle.max_connections.is_none_or(|limit| {
+                self.connection_count_excluding(node_id, handle_id, role, None) < limit
+            })
+    }
+
+    fn connection_count_excluding(
+        &self,
+        node_id: &NodeId,
+        handle_id: &Option<SharedString>,
+        role: HandleType,
+        replacing: Option<&EdgeId>,
+    ) -> usize {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                if Some(&edge.id) == replacing {
+                    return false;
+                }
+                let source = edge.source == *node_id && edge.source_handle == *handle_id;
+                let target = edge.target == *node_id && edge.target_handle == *handle_id;
+                if self.connection_mode == ConnectionMode::Loose {
+                    return source || target;
+                }
+                match role {
+                    HandleType::Source => source,
+                    HandleType::Target => target,
+                }
+            })
+            .count()
+    }
+
+    pub(crate) fn node_at_screen_point(&self, x: f32, y: f32) -> bool {
+        self.nodes.iter().any(|node| {
+            if node.hidden {
+                return false;
+            }
+            let (left, top) = self.viewport.flow_to_screen(node.position);
+            let (width, height) = node.dimensions();
+            x >= left
+                && x <= left + width * self.viewport.zoom
+                && y >= top
+                && y <= top + height * self.viewport.zoom
+        })
+    }
+
+    /// Includes invalid/full handles so a rejected drop is never mistaken for empty pane.
+    pub(crate) fn connection_target_at_screen_point(&self, x: f32, y: f32) -> bool {
+        self.node_at_screen_point(x, y)
+            || self.nodes.iter().filter(|node| !node.hidden).any(|node| {
+                node.handles.iter().any(|handle| {
+                    self.find_handle_center(&node.id, &handle.id, handle.position)
+                        .is_some_and(|(hx, hy)| {
+                            (hx - x).hypot(hy - y) <= self.connection_radius.max(5.0)
+                        })
+                })
+            })
+    }
+
+    pub(crate) fn interactive_endpoints_valid(
+        &self,
+        draft: &ConnectionDraft,
+        target: &SnapTarget,
+    ) -> bool {
+        if !self.interactive
+            || !self.nodes_connectable
+            || (self.connection_mode == ConnectionMode::Strict
+                && draft.from_type == target.handle_type)
+        {
+            return false;
+        }
+        [
+            (
+                &draft.from_node,
+                &draft.from_handle,
+                draft.from_type,
+                draft.from_position,
+            ),
+            (
+                &target.node_id,
+                &target.handle_id,
+                target.handle_type,
+                target.position,
+            ),
+        ]
+        .into_iter()
+        .all(|(node_id, handle_id, role, position)| {
+            let Some(node) = self.get_node(node_id) else {
+                return false;
+            };
+            if node.hidden || !node.connectable {
+                return false;
+            }
+            if node.handles.is_empty() {
+                return handle_id.is_none();
+            }
+            node.handles.iter().any(|handle| {
+                handle.id == *handle_id
+                    && handle.handle_type == role
+                    && handle.position == position
+                    && handle.is_connectable
+                    && handle.max_connections.is_none_or(|limit| {
+                        self.connection_count_excluding(
+                            node_id,
+                            handle_id,
+                            role,
+                            draft.reconnecting_edge.as_ref(),
+                        ) < limit
+                    })
+            })
+        })
     }
 
     /// Find the nearest valid handle to snap to during connection dragging.
@@ -567,6 +1434,16 @@ impl FlowState {
             }
 
             for handle in &node.handles {
+                let target = SnapTarget {
+                    node_id: node.id.clone(),
+                    handle_id: handle.id.clone(),
+                    handle_type: handle.handle_type,
+                    position: handle.position,
+                    point: (0.0, 0.0),
+                };
+                if !self.interactive_endpoints_valid(draft, &target) {
+                    continue;
+                }
                 // In Strict mode: Source→Target or Target→Source only.
                 if self.connection_mode == ConnectionMode::Strict
                     && handle.handle_type == draft.from_type
@@ -577,14 +1454,28 @@ impl FlowState {
                 if !handle.is_connectable {
                     continue;
                 }
-                // Check per-handle connection limit
-                if let Some(limit) = handle.max_connections
-                    && self.handle_connection_count(&node.id, &handle.id) >= limit
-                {
+                let connection = if draft.from_type == HandleType::Source {
+                    Connection {
+                        source: draft.from_node.clone(),
+                        source_handle: draft.from_handle.clone(),
+                        target: node.id.clone(),
+                        target_handle: handle.id.clone(),
+                    }
+                } else {
+                    Connection {
+                        target: draft.from_node.clone(),
+                        target_handle: draft.from_handle.clone(),
+                        source: node.id.clone(),
+                        source_handle: handle.id.clone(),
+                    }
+                };
+                if !self.is_valid_reconnection(&connection, draft.reconnecting_edge.as_ref()) {
                     continue;
                 }
 
-                if let Some((hx, hy)) = self.find_handle_center(&node.id, &handle.id, handle.position) {
+                if let Some((hx, hy)) =
+                    self.find_handle_center(&node.id, &handle.id, handle.position)
+                {
                     let dx = mouse_x - hx;
                     let dy = mouse_y - hy;
                     let dist = (dx * dx + dy * dy).sqrt();
@@ -595,29 +1486,31 @@ impl FlowState {
                         let nw = node
                             .width
                             .or_else(|| node.measured_width.map(|p| p.as_f32()))
-                            .unwrap_or(160.0);
+                            .unwrap_or(160.0)
+                            * self.viewport.zoom;
                         let nh = node
                             .height
                             .or_else(|| node.measured_height.map(|p| p.as_f32()))
-                            .unwrap_or(56.0);
+                            .unwrap_or(56.0)
+                            * self.viewport.zoom;
                         mouse_x >= nx && mouse_x <= nx + nw && mouse_y >= ny && mouse_y <= ny + nh
                     } else {
                         false
                     };
 
-                    if dist <= radius || inside_node {
-                        if best.is_none() || dist < best.as_ref().unwrap().0 {
-                            best = Some((
-                                dist,
-                                SnapTarget {
-                                    node_id: node.id.clone(),
-                                    handle_id: handle.id.clone(),
-                                    handle_type: handle.handle_type,
-                                    position: handle.position,
-                                    point: (hx, hy),
-                                },
-                            ));
-                        }
+                    if (dist <= radius || inside_node)
+                        && best.as_ref().is_none_or(|(distance, _)| dist < *distance)
+                    {
+                        best = Some((
+                            dist,
+                            SnapTarget {
+                                node_id: node.id.clone(),
+                                handle_id: handle.id.clone(),
+                                handle_type: handle.handle_type,
+                                position: handle.position,
+                                point: (hx, hy),
+                            },
+                        ));
                     }
                 }
             }
@@ -628,6 +1521,16 @@ impl FlowState {
 
     /// Check if a connection is valid (default rules).
     pub fn is_valid_connection(&self, connection: &Connection) -> bool {
+        self.is_valid_reconnection(connection, None)
+    }
+
+    /// Validate against the graph with the edge being replaced excluded from
+    /// duplicate checks and handle capacity counts.
+    pub fn is_valid_reconnection(
+        &self,
+        connection: &Connection,
+        replacing: Option<&EdgeId>,
+    ) -> bool {
         // No self-connections
         if connection.source == connection.target {
             return false;
@@ -635,7 +1538,8 @@ impl FlowState {
 
         // No duplicate edges
         let duplicate = self.edges.iter().any(|e| {
-            e.source == connection.source
+            Some(&e.id) != replacing
+                && e.source == connection.source
                 && e.target == connection.target
                 && e.source_handle == connection.source_handle
                 && e.target_handle == connection.target_handle
@@ -644,19 +1548,65 @@ impl FlowState {
             return false;
         }
 
-        // Respect per-handle connection limits on both source and target
-        if !self.handle_under_limit(&connection.source, &connection.source_handle)
-            || !self.handle_under_limit(&connection.target, &connection.target_handle)
-        {
-            return false;
+        for (node_id, handle_id, role) in [
+            (
+                &connection.source,
+                &connection.source_handle,
+                HandleType::Source,
+            ),
+            (
+                &connection.target,
+                &connection.target_handle,
+                HandleType::Target,
+            ),
+        ] {
+            let Some(node) = self.get_node(node_id) else {
+                return false;
+            };
+            if node.hidden || !node.connectable {
+                return false;
+            }
+            // Programmatic edges may use an implicit endpoint on handleless nodes.
+            if node.handles.is_empty() && handle_id.is_none() {
+                continue;
+            }
+            let available = node.handles.iter().any(|handle| {
+                handle.id == *handle_id
+                    && (self.connection_mode == ConnectionMode::Loose || handle.handle_type == role)
+                    && handle.is_connectable
+                    && handle.max_connections.is_none_or(|limit| {
+                        self.connection_count_excluding(
+                            node_id,
+                            handle_id,
+                            handle.handle_type,
+                            replacing,
+                        ) < limit
+                    })
+            });
+            if !available {
+                return false;
+            }
         }
 
         true
     }
 
     /// Add an edge from a completed connection.
-    pub fn add_edge_from_connection(&mut self, connection: &Connection, edge_id: impl Into<SharedString>) {
-        let mut edge = FlowEdge::new(edge_id, connection.source.clone(), connection.target.clone());
+    pub fn add_edge_from_connection(
+        &mut self,
+        connection: &Connection,
+        edge_id: impl Into<SharedString>,
+    ) {
+        let edge_id = edge_id.into();
+        if self.edges.iter().any(|edge| edge.id == edge_id) || !self.is_valid_connection(connection)
+        {
+            return;
+        }
+        let mut edge = FlowEdge::new(
+            edge_id,
+            connection.source.clone(),
+            connection.target.clone(),
+        );
         if let Some(ref sh) = connection.source_handle {
             edge.source_handle = Some(sh.clone());
         }
@@ -664,6 +1614,115 @@ impl FlowState {
             edge.target_handle = Some(th.clone());
         }
         self.edges.push(edge);
+    }
+
+    /// Allocate an ID distinct from every current node and edge.
+    pub fn unique_id(&self, prefix: &str) -> SharedString {
+        loop {
+            let suffix = self.next_id.get();
+            self.next_id
+                .set(suffix.checked_add(1).expect("graph ID space exhausted"));
+            let id: SharedString = format!("{prefix}-{suffix}").into();
+            if !self.nodes.iter().any(|node| node.id == id)
+                && !self.edges.iter().any(|edge| edge.id == id)
+            {
+                return id;
+            }
+        }
+    }
+
+    /// Commit an already validated connection, preserving reconnect metadata.
+    pub(crate) fn complete_connection(
+        &mut self,
+        connection: &Connection,
+        replacing: Option<&EdgeId>,
+        validator: Option<&dyn Fn(&Connection, &FlowState) -> bool>,
+        on_connect: Option<&dyn Fn(&Connection, &EdgeId, &mut FlowState)>,
+    ) -> bool {
+        if !self.interactive
+            || !self.nodes_connectable
+            || !self.is_valid_reconnection(connection, replacing)
+        {
+            return false;
+        }
+        if let Some(id) = replacing {
+            let Some(edge) = self.edges.iter().find(|edge| edge.id == *id) else {
+                return false;
+            };
+            if edge.source == connection.source
+                && edge.target == connection.target
+                && edge.source_handle == connection.source_handle
+                && edge.target_handle == connection.target_handle
+            {
+                return false;
+            }
+        }
+        if validator.is_some_and(|validate| !validate(connection, self)) {
+            return false;
+        }
+        if !self.gesture_recorded {
+            self.push_undo();
+        }
+        let edge_id = match replacing {
+            Some(id) => {
+                let edge = self.get_edge_mut(id).unwrap();
+                edge.source = connection.source.clone();
+                edge.target = connection.target.clone();
+                edge.source_handle = connection.source_handle.clone();
+                edge.target_handle = connection.target_handle.clone();
+                id.clone()
+            }
+            None => {
+                let id = self.unique_id("edge");
+                let mut edge = FlowEdge::new(
+                    id.clone(),
+                    connection.source.clone(),
+                    connection.target.clone(),
+                );
+                edge.source_handle = connection.source_handle.clone();
+                edge.target_handle = connection.target_handle.clone();
+                self.edges.push(edge);
+                id
+            }
+        };
+        if let Some(callback) = on_connect {
+            callback(connection, &edge_id, self);
+        }
+        true
+    }
+
+    /// Pick the first valid endpoint pair, respecting roles, connectability and capacity.
+    pub fn connection_between(&self, source: &NodeId, target: &NodeId) -> Option<Connection> {
+        let source_node = self.get_node(source)?;
+        let target_node = self.get_node(target)?;
+        let handles = |node: &FlowNode, role| -> Vec<Option<SharedString>> {
+            if node.handles.is_empty() {
+                return vec![None];
+            }
+            node.handles
+                .iter()
+                .filter(|handle| {
+                    handle.is_connectable
+                        && (self.connection_mode == ConnectionMode::Loose
+                            || handle.handle_type == role)
+                })
+                .map(|handle| handle.id.clone())
+                .collect()
+        };
+        for source_handle in handles(source_node, HandleType::Source) {
+            for target_handle in handles(target_node, HandleType::Target) {
+                let connection = Connection {
+                    source: source.clone(),
+                    target: target.clone(),
+                    source_handle: source_handle.clone(),
+                    target_handle,
+                };
+                if self.is_valid_connection(&connection) {
+                    return Some(connection);
+                }
+            }
+        }
+        None
     }
 
     /// Look up a mutable reference to an edge by id.
@@ -710,13 +1769,13 @@ impl FlowState {
     /// Nudge all selected draggable nodes (and their transitive Subflow
     /// descendants) by `(dx, dy)` in flow coordinates, recording an undo step.
     pub fn nudge_selected_nodes(&mut self, dx: f32, dy: f32) -> bool {
-        if !self.interactive {
+        if !self.interactive || !self.nodes_draggable || (dx == 0.0 && dy == 0.0) {
             return false;
         }
         let mut moving_ids: Vec<NodeId> = self
             .nodes
             .iter()
-            .filter(|n| n.selected && n.draggable)
+            .filter(|n| n.selected && n.draggable && !n.hidden)
             .map(|n| n.id.clone())
             .collect();
         if moving_ids.is_empty() {
@@ -735,11 +1794,21 @@ impl FlowState {
             }
         }
 
+        let changes: Vec<(NodeId, FlowPoint)> = moving_ids
+            .into_iter()
+            .filter_map(|id| {
+                let node = self.get_node(&id)?;
+                let position = self.clamp_node_position(node.position.x + dx, node.position.y + dy);
+                (node.position != position).then_some((id, position))
+            })
+            .collect();
+        if changes.is_empty() {
+            return false;
+        }
         self.push_undo();
-        for node in &mut self.nodes {
-            if moving_ids.contains(&node.id) {
-                node.position.x += dx;
-                node.position.y += dy;
+        for (id, position) in changes {
+            if let Some(node) = self.get_node_mut(&id) {
+                node.position = position;
             }
         }
         true
@@ -751,10 +1820,13 @@ impl FlowState {
         let copied_nodes: Vec<FlowNode> = self
             .nodes
             .iter()
-            .filter(|n| n.selected)
+            .filter(|n| n.selected && !n.hidden)
             .cloned()
             .collect();
         if copied_nodes.is_empty() {
+            self.clipboard_nodes.clear();
+            self.clipboard_edges.clear();
+            self.paste_count = 0;
             return 0;
         }
         let copied_ids: Vec<NodeId> = copied_nodes.iter().map(|n| n.id.clone()).collect();
@@ -807,15 +1879,14 @@ impl FlowState {
             cloned.position.x += offset;
             cloned.position.y += offset;
             cloned.selected = true;
+            cloned.dragging = false;
             new_nodes.push(cloned);
         }
 
         // Remap parent_id for pasted subflow children whose parent was also pasted.
         for node in &mut new_nodes {
             if let Some(ref pid) = node.parent_id {
-                if let Some(mapped) = id_map.get(pid) {
-                    node.parent_id = Some(mapped.clone());
-                }
+                node.parent_id = id_map.get(pid).cloned();
             }
         }
 
@@ -830,7 +1901,8 @@ impl FlowState {
                 continue;
             };
             let mut cloned_edge = src_edge.clone();
-            cloned_edge.id = format!("{}-copy-{}-{idx}", src_edge.id, self.paste_count).into();
+            cloned_edge.id =
+                self.unique_id(&format!("{}-copy-{}-{idx}", src_edge.id, self.paste_count));
             cloned_edge.source = new_src.clone();
             cloned_edge.target = new_dst.clone();
             cloned_edge.selected = true;
@@ -955,9 +2027,7 @@ impl FlowState {
         let mut stack: Vec<NodeId> = vec![root_id.clone()];
         while let Some(curr) = stack.pop() {
             for edge in &self.edges {
-                if edge.source == curr
-                    && edge.target != *root_id
-                    && !visited.contains(&edge.target)
+                if edge.source == curr && edge.target != *root_id && !visited.contains(&edge.target)
                 {
                     visited.push(edge.target.clone());
                     stack.push(edge.target.clone());
@@ -970,6 +2040,22 @@ impl FlowState {
     /// Toggle collapse/expand for all downstream descendants of `root_id`.
     /// Returns the new collapsed state (`true` = collapsed, `false` = expanded).
     pub fn toggle_subtree_collapse(&mut self, root_id: &NodeId) -> bool {
+        if !self.interactive || self.get_node(root_id).is_none() {
+            return self.is_node_collapsed(root_id);
+        }
+        self.push_undo();
+        if self.collapsed_nodes.is_empty() {
+            self.collapse_node_visibility = self
+                .nodes
+                .iter()
+                .map(|node| (node.id.clone(), node.hidden))
+                .collect();
+            self.collapse_edge_visibility = self
+                .edges
+                .iter()
+                .map(|edge| (edge.id.clone(), edge.hidden))
+                .collect();
+        }
         if let Some(pos) = self.collapsed_nodes.iter().position(|id| id == root_id) {
             self.collapsed_nodes.remove(pos);
         } else {
@@ -981,11 +2067,25 @@ impl FlowState {
 
     /// Expand all collapsed subtrees.
     pub fn expand_all_subtrees(&mut self) {
+        if !self.interactive || self.collapsed_nodes.is_empty() {
+            return;
+        }
+        self.push_undo();
         self.collapsed_nodes.clear();
         self.recompute_collapsed_visibility();
     }
 
     fn recompute_collapsed_visibility(&mut self) {
+        for node in &self.nodes {
+            self.collapse_node_visibility
+                .entry(node.id.clone())
+                .or_insert(node.hidden);
+        }
+        for edge in &self.edges {
+            self.collapse_edge_visibility
+                .entry(edge.id.clone())
+                .or_insert(edge.hidden);
+        }
         let mut hidden_nodes: Vec<NodeId> = Vec::new();
         for root in &self.collapsed_nodes {
             for desc in self.collect_descendants(root) {
@@ -995,16 +2095,31 @@ impl FlowState {
             }
         }
         for node in &mut self.nodes {
-            node.hidden = hidden_nodes.contains(&node.id);
+            node.hidden = self
+                .collapse_node_visibility
+                .get(&node.id)
+                .copied()
+                .unwrap_or(node.hidden)
+                || hidden_nodes.contains(&node.id);
             if node.hidden {
                 node.selected = false;
             }
         }
         for edge in &mut self.edges {
-            edge.hidden = hidden_nodes.contains(&edge.source) || hidden_nodes.contains(&edge.target);
+            edge.hidden = self
+                .collapse_edge_visibility
+                .get(&edge.id)
+                .copied()
+                .unwrap_or(edge.hidden)
+                || hidden_nodes.contains(&edge.source)
+                || hidden_nodes.contains(&edge.target);
             if edge.hidden {
                 edge.selected = false;
             }
+        }
+        if self.collapsed_nodes.is_empty() {
+            self.collapse_node_visibility.clear();
+            self.collapse_edge_visibility.clear();
         }
     }
 
@@ -1105,22 +2220,31 @@ impl FlowState {
 
     /// Align all selected draggable foreground nodes to their minimum X coordinate.
     pub fn align_selected_left(&mut self) -> usize {
-        if !self.interactive {
+        if !self.interactive || !self.nodes_draggable {
             return 0;
         }
         let min_x = self
             .nodes
             .iter()
-            .filter(|n| n.selected && n.draggable && n.z_index >= 0)
+            .filter(|n| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
             .map(|n| n.position.x)
             .fold(f32::INFINITY, f32::min);
         if !min_x.is_finite() {
             return 0;
         }
+        if !self.nodes.iter().any(|node| {
+            node.selected
+                && node.draggable
+                && !node.hidden
+                && node.z_index >= 0
+                && node.position.x != min_x
+        }) {
+            return 0;
+        }
         self.push_undo();
         let mut count = 0;
         for node in &mut self.nodes {
-            if node.selected && node.draggable && node.z_index >= 0 {
+            if node.selected && node.draggable && !node.hidden && node.z_index >= 0 {
                 node.position.x = min_x;
                 count += 1;
             }
@@ -1130,22 +2254,31 @@ impl FlowState {
 
     /// Align all selected draggable foreground nodes to their minimum Y coordinate.
     pub fn align_selected_top(&mut self) -> usize {
-        if !self.interactive {
+        if !self.interactive || !self.nodes_draggable {
             return 0;
         }
         let min_y = self
             .nodes
             .iter()
-            .filter(|n| n.selected && n.draggable && n.z_index >= 0)
+            .filter(|n| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
             .map(|n| n.position.y)
             .fold(f32::INFINITY, f32::min);
         if !min_y.is_finite() {
             return 0;
         }
+        if !self.nodes.iter().any(|node| {
+            node.selected
+                && node.draggable
+                && !node.hidden
+                && node.z_index >= 0
+                && node.position.y != min_y
+        }) {
+            return 0;
+        }
         self.push_undo();
         let mut count = 0;
         for node in &mut self.nodes {
-            if node.selected && node.draggable && node.z_index >= 0 {
+            if node.selected && node.draggable && !node.hidden && node.z_index >= 0 {
                 node.position.y = min_y;
                 count += 1;
             }
@@ -1156,14 +2289,14 @@ impl FlowState {
     /// Evenly space selected draggable foreground nodes horizontally between
     /// the leftmost and rightmost selected nodes (requires 3+ selected nodes).
     pub fn distribute_selected_horizontally(&mut self) -> usize {
-        if !self.interactive {
+        if !self.interactive || !self.nodes_draggable {
             return 0;
         }
         let mut indices: Vec<usize> = self
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.selected && n.draggable && n.z_index >= 0)
+            .filter(|(_, n)| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
             .map(|(i, _)| i)
             .collect();
         if indices.len() < 3 {
@@ -1178,309 +2311,17 @@ impl FlowState {
         let first_x = self.nodes[indices[0]].position.x;
         let last_x = self.nodes[*indices.last().unwrap()].position.x;
         let step = (last_x - first_x) / ((indices.len() - 1) as f32);
+        if !indices.iter().enumerate().any(|(position, &index)| {
+            self.nodes[index].position.x != first_x + step * position as f32
+        }) {
+            return 0;
+        }
 
         self.push_undo();
         for (pos, &idx) in indices.iter().enumerate() {
             self.nodes[idx].position.x = first_x + step * (pos as f32);
         }
         indices.len()
-    }
-
-    /// Export all visible nodes and edges to a standalone SVG document.
-    pub fn export_svg(&self, dark_theme: bool) -> String {
-        use std::fmt::Write as _;
-
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-
-        for node in &self.nodes {
-            if node.hidden {
-                continue;
-            }
-            let w = node
-                .width
-                .or_else(|| node.measured_width.map(|p| p.as_f32()))
-                .unwrap_or(160.0);
-            let h = node
-                .height
-                .or_else(|| node.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(56.0);
-            min_x = min_x.min(node.position.x);
-            min_y = min_y.min(node.position.y);
-            max_x = max_x.max(node.position.x + w);
-            max_y = max_y.max(node.position.y + h);
-        }
-
-        if !min_x.is_finite() {
-            min_x = 0.0;
-            min_y = 0.0;
-            max_x = 400.0;
-            max_y = 240.0;
-        }
-
-        let pad = 48.0;
-        let vx = min_x - pad;
-        let vy = min_y - pad;
-        let vw = (max_x - min_x + pad * 2.0).max(200.0);
-        let vh = (max_y - min_y + pad * 2.0).max(120.0);
-
-        let (bg, card_bg, card_stroke, text_fill, edge_default) = if dark_theme {
-            ("#18181b", "#27272a", "#3f3f46", "#f4f4f5", "#71717a")
-        } else {
-            ("#fafaf9", "#ffffff", "#d4d4d8", "#18181b", "#71717a")
-        };
-
-        let mut out = String::new();
-        let _ = writeln!(
-            out,
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{vx:.1} {vy:.1} {vw:.1} {vh:.1}\" width=\"{vw:.0}\" height=\"{vh:.0}\">"
-        );
-        let _ = writeln!(
-            out,
-            "  <defs><marker id=\"arrow\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"context-stroke\"/></marker></defs>"
-        );
-        let _ = writeln!(
-            out,
-            "  <rect x=\"{vx:.1}\" y=\"{vy:.1}\" width=\"{vw:.1}\" height=\"{vh:.1}\" fill=\"{bg}\"/>"
-        );
-
-        // Edges
-        for edge in &self.edges {
-            if edge.hidden {
-                continue;
-            }
-            let (Some(src), Some(dst)) = (self.get_node(&edge.source), self.get_node(&edge.target))
-            else {
-                continue;
-            };
-            let sw = src
-                .width
-                .or_else(|| src.measured_width.map(|p| p.as_f32()))
-                .unwrap_or(160.0);
-            let sh = src
-                .height
-                .or_else(|| src.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(56.0);
-            let dh = dst
-                .height
-                .or_else(|| dst.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(56.0);
-
-            let x1 = src.position.x + sw;
-            let y1 = src.position.y + sh * 0.5;
-            let x2 = dst.position.x;
-            let y2 = dst.position.y + dh * 0.5;
-            let cx_off = ((x2 - x1).abs() * 0.45).max(36.0);
-            let color = edge
-                .color
-                .map(|c| format!("#{c:06x}"))
-                .unwrap_or_else(|| edge_default.to_string());
-            let stroke_w = edge.stroke_width.unwrap_or(2.0);
-            let dash = if edge.animated || edge.dashed {
-                " stroke-dasharray=\"6 4\""
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                out,
-                "  <path d=\"M {x1:.1} {y1:.1} C {:.1} {y1:.1}, {:.1} {y2:.1}, {x2:.1} {y2:.1}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"{stroke_w:.1}\"{dash} marker-end=\"url(#arrow)\"/>",
-                x1 + cx_off,
-                x2 - cx_off
-            );
-        }
-
-        // Nodes
-        for node in &self.nodes {
-            if node.hidden {
-                continue;
-            }
-            let w = node
-                .width
-                .or_else(|| node.measured_width.map(|p| p.as_f32()))
-                .unwrap_or(160.0);
-            let h = node
-                .height
-                .or_else(|| node.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(56.0);
-            let stroke_owned = node.stroke_color.map(|c| format!("#{c:06x}"));
-            let stroke = if node.selected {
-                "#3b82f6"
-            } else {
-                stroke_owned.as_deref().unwrap_or(card_stroke)
-            };
-            let fill_owned = node.fill_color.map(|c| format!("#{c:06x}"));
-            let fill = fill_owned.as_deref().unwrap_or(card_bg);
-            let label = escape_svg_text(&node.label);
-            let tx = node.position.x + 14.0;
-            let ty = node.position.y + h * 0.5 + 4.0;
-            match node.shape {
-                Some(NodeShape::Ellipse) => {
-                    let cx_p = node.position.x + w * 0.5;
-                    let cy_p = node.position.y + h * 0.5;
-                    let _ = writeln!(
-                        out,
-                        "  <ellipse cx=\"{cx_p:.1}\" cy=\"{cy_p:.1}\" rx=\"{:.1}\" ry=\"{:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
-                        w * 0.5,
-                        h * 0.5
-                    );
-                }
-                Some(NodeShape::Diamond) => {
-                    let cx_p = node.position.x + w * 0.5;
-                    let cy_p = node.position.y + h * 0.5;
-                    let _ = writeln!(
-                        out,
-                        "  <polygon points=\"{cx_p:.1},{:.1} {:.1},{cy_p:.1} {cx_p:.1},{:.1} {:.1},{cy_p:.1}\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
-                        node.position.y,
-                        node.position.x + w,
-                        node.position.y + h,
-                        node.position.x
-                    );
-                }
-                Some(NodeShape::Text) => {}
-                Some(NodeShape::Rectangle) => {
-                    let _ = writeln!(
-                        out,
-                        "  <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"0\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
-                        node.position.x, node.position.y
-                    );
-                }
-                Some(NodeShape::RoundedRect) | None => {
-                    let _ = writeln!(
-                        out,
-                        "  <rect x=\"{:.1}\" y=\"{:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"1.5\"/>",
-                        node.position.x, node.position.y
-                    );
-                }
-            }
-            let _ = writeln!(
-                out,
-                "  <text x=\"{tx:.1}\" y=\"{ty:.1}\" fill=\"{text_fill}\" font-family=\"Inter, system-ui, sans-serif\" font-size=\"13\" font-weight=\"600\">{label}</text>"
-            );
-        }
-
-        let _ = writeln!(out, "</svg>");
-        out
-    }
-
-    /// Rasterize the current visible graph into a standalone PNG image (RGB,
-    /// zero external dependencies) suitable for saving or sharing.
-    pub fn export_png(&self, dark_theme: bool) -> Vec<u8> {
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        for node in &self.nodes {
-            if node.hidden {
-                continue;
-            }
-            let w = node
-                .width
-                .or_else(|| node.measured_width.map(|p| p.as_f32()))
-                .unwrap_or(160.0);
-            let h = node
-                .height
-                .or_else(|| node.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(56.0);
-            min_x = min_x.min(node.position.x);
-            min_y = min_y.min(node.position.y);
-            max_x = max_x.max(node.position.x + w);
-            max_y = max_y.max(node.position.y + h);
-        }
-        if !min_x.is_finite() {
-            min_x = 0.0;
-            min_y = 0.0;
-            max_x = 400.0;
-            max_y = 240.0;
-        }
-        let pad = 36.0;
-        let ox = min_x - pad;
-        let oy = min_y - pad;
-        let width = ((max_x - min_x + pad * 2.0).ceil() as usize).clamp(120, 1600);
-        let height = ((max_y - min_y + pad * 2.0).ceil() as usize).clamp(80, 1200);
-        let scale_x = width as f32 / (max_x - min_x + pad * 2.0).max(1.0);
-        let scale_y = height as f32 / (max_y - min_y + pad * 2.0).max(1.0);
-        let scale = scale_x.min(scale_y).min(1.0);
-
-        let bg: [u8; 3] = if dark_theme { [0x16, 0x18, 0x1d] } else { [0xf8, 0xfa, 0xfc] };
-        let card_bg: [u8; 3] = if dark_theme { [0x22, 0x26, 0x2f] } else { [0xff, 0xff, 0xff] };
-        let card_border: [u8; 3] = if dark_theme { [0x47, 0x55, 0x69] } else { [0xcb, 0xd5, 0xe1] };
-        let default_edge: [u8; 3] = if dark_theme { [0x94, 0xa3, 0xb8] } else { [0x64, 0x74, 0x8b] };
-
-        let mut pixels = vec![0u8; width * height * 3];
-        for chunk in pixels.chunks_exact_mut(3) {
-            chunk.copy_from_slice(&bg);
-        }
-
-        let set_px = |buf: &mut [u8], x: i32, y: i32, rgb: [u8; 3]| {
-            if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
-                let idx = ((y as usize) * width + (x as usize)) * 3;
-                buf[idx..idx + 3].copy_from_slice(&rgb);
-            }
-        };
-
-        // Draw edges
-        for edge in &self.edges {
-            if edge.hidden {
-                continue;
-            }
-            let (Some(src), Some(dst)) = (self.get_node(&edge.source), self.get_node(&edge.target))
-            else {
-                continue;
-            };
-            let sw = src.width.or_else(|| src.measured_width.map(|p| p.as_f32())).unwrap_or(160.0);
-            let sh = src.height.or_else(|| src.measured_height.map(|p| p.as_f32())).unwrap_or(56.0);
-            let dh = dst.height.or_else(|| dst.measured_height.map(|p| p.as_f32())).unwrap_or(56.0);
-            let x0 = ((src.position.x + sw - ox) * scale) as i32;
-            let y0 = ((src.position.y + sh * 0.5 - oy) * scale) as i32;
-            let x1 = ((dst.position.x - ox) * scale) as i32;
-            let y1 = ((dst.position.y + dh * 0.5 - oy) * scale) as i32;
-            let rgb = edge
-                .color
-                .map(|c| [((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8])
-                .unwrap_or(default_edge);
-
-            let steps = ((x1 - x0).abs().max((y1 - y0).abs())).max(1);
-            for i in 0..=steps {
-                let t = i as f32 / steps as f32;
-                let px_x = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
-                let px_y = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
-                for dy in 0..=1 {
-                    for dx in 0..=1 {
-                        set_px(&mut pixels, px_x + dx, px_y + dy, rgb);
-                    }
-                }
-            }
-        }
-
-        // Draw nodes
-        for node in &self.nodes {
-            if node.hidden {
-                continue;
-            }
-            let w = node.width.or_else(|| node.measured_width.map(|p| p.as_f32())).unwrap_or(160.0);
-            let h = node.height.or_else(|| node.measured_height.map(|p| p.as_f32())).unwrap_or(56.0);
-            let x0 = ((node.position.x - ox) * scale).round() as i32;
-            let y0 = ((node.position.y - oy) * scale).round() as i32;
-            let x1 = ((node.position.x + w - ox) * scale).round() as i32;
-            let y1 = ((node.position.y + h - oy) * scale).round() as i32;
-            let border = if node.selected {
-                [0x3b, 0x82, 0xf6]
-            } else {
-                node.stroke_color
-                    .map(|c| [((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8])
-                    .unwrap_or(card_border)
-            };
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let is_edge = x <= x0 + 1 || x >= x1 - 1 || y <= y0 + 1 || y >= y1 - 1;
-                    set_px(&mut pixels, x, y, if is_edge { border } else { card_bg });
-                }
-            }
-        }
-
-        encode_rgb_png(width as u32, height as u32, &pixels)
     }
 
     /// Pan and zoom the viewport to frame only the currently selected visible
@@ -1545,7 +2386,7 @@ impl FlowState {
         let Some(node) = self.get_node(node_id) else {
             return false;
         };
-        if !node.deletable {
+        if !self.interactive || !node.deletable {
             return false;
         }
 
@@ -1564,10 +2405,8 @@ impl FlowState {
             .map(|e| (e.target.clone(), e.target_handle.clone()))
             .collect();
 
-        self.edges
-            .retain(|e| e.source != *node_id && e.target != *node_id);
-        self.nodes.retain(|n| n.id != *node_id);
-        self.rebuild_lookup();
+        self.remove_node_topology(node_id);
+        self.clear_interactions();
 
         for (src, src_h, color) in &incoming_sources {
             for (dst, dst_h) in &outgoing_targets {
@@ -1581,7 +2420,16 @@ impl FlowState {
                 if duplicate {
                     continue;
                 }
-                let mut edge = FlowEdge::new(format!("e-bridge-{src}-{dst}"), src.clone(), dst.clone())
+                let connection = Connection {
+                    source: src.clone(),
+                    target: dst.clone(),
+                    source_handle: src_h.clone(),
+                    target_handle: dst_h.clone(),
+                };
+                if !self.is_valid_connection(&connection) {
+                    continue;
+                }
+                let mut edge = FlowEdge::new(self.unique_id("bridge"), src.clone(), dst.clone())
                     .stroke_width(2.2)
                     .animated(true);
                 edge.source_handle = src_h.clone();
@@ -1617,7 +2465,7 @@ impl FlowState {
         for node in nodes {
             items.push(FocusedElement::Node(node.id.clone()));
         }
-        for edge in self.edges.iter().filter(|e| !e.hidden) {
+        for edge in self.edges.iter().filter(|e| !e.hidden && e.selectable) {
             items.push(FocusedElement::Edge(edge.id.clone()));
         }
         if items.is_empty() {
@@ -1659,18 +2507,27 @@ impl FlowState {
 
     /// Toggle selection on the currently keyboard-focused element (`Enter` / `Space`).
     pub fn toggle_focused_selection(&mut self) -> bool {
+        if !self.elements_selectable {
+            return false;
+        }
         let Some(focused) = self.focused_element.clone() else {
             return false;
         };
         match focused {
             FocusedElement::Node(id) => {
-                if let Some(node) = self.get_node_mut(&id) {
+                if let Some(node) = self
+                    .get_node_mut(&id)
+                    .filter(|node| node.selectable && !node.hidden)
+                {
                     node.selected = !node.selected;
                     return true;
                 }
             }
             FocusedElement::Edge(id) => {
-                if let Some(edge) = self.get_edge_mut(&id) {
+                if let Some(edge) = self
+                    .get_edge_mut(&id)
+                    .filter(|edge| edge.selectable && !edge.hidden)
+                {
                     edge.selected = !edge.selected;
                     return true;
                 }
@@ -1769,7 +2626,7 @@ impl FlowState {
         duration_ms: u64,
     ) -> bool {
         let start = self.viewport;
-        if !self.focus_node(node_id, target_zoom, container_width, container_height) {
+        if !self.focus_node(node_id, container_width, container_height, target_zoom) {
             return false;
         }
         let target = self.viewport;
@@ -1883,85 +2740,4 @@ impl FlowState {
             .map(|n| n.id.clone())
             .collect()
     }
-}
-
-fn escape_svg_text(input: &str) -> String {
-    input
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-}
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in data {
-        crc ^= b as u32;
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xedb8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
-fn adler32(data: &[u8]) -> u32 {
-    let mut s1 = 1u32;
-    let mut s2 = 0u32;
-    for &b in data {
-        s1 = (s1 + b as u32) % 65521;
-        s2 = (s2 + s1) % 65521;
-    }
-    (s2 << 16) | s1
-}
-
-fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
-    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    let start = out.len();
-    out.extend_from_slice(chunk_type);
-    out.extend_from_slice(data);
-    let crc = crc32_ieee(&out[start..]);
-    out.extend_from_slice(&crc.to_be_bytes());
-}
-
-fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
-    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
-    let row_bytes = width as usize * 3;
-    for y in 0..height as usize {
-        raw.push(0u8); // filter type: None
-        raw.extend_from_slice(&rgb[y * row_bytes..(y + 1) * row_bytes]);
-    }
-
-    // Wrap raw scanlines in valid uncompressed zlib stored blocks
-    let mut zlib = Vec::with_capacity(raw.len() + 64);
-    zlib.push(0x78);
-    zlib.push(0x01);
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let len = (raw.len() - offset).min(65535);
-        let is_last = offset + len >= raw.len();
-        zlib.push(if is_last { 0x01 } else { 0x00 });
-        zlib.extend_from_slice(&(len as u16).to_le_bytes());
-        zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + len]);
-        offset += len;
-    }
-    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
-
-    let mut png = Vec::with_capacity(zlib.len() + 64);
-    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
-    let mut ihdr = Vec::with_capacity(13);
-    ihdr.extend_from_slice(&width.to_be_bytes());
-    ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.push(8); // bit depth
-    ihdr.push(2); // color type: truecolor RGB
-    ihdr.push(0); // compression
-    ihdr.push(0); // filter
-    ihdr.push(0); // interlace
-    push_png_chunk(&mut png, b"IHDR", &ihdr);
-    push_png_chunk(&mut png, b"IDAT", &zlib);
-    push_png_chunk(&mut png, b"IEND", &[]);
-    png
 }

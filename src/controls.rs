@@ -58,7 +58,7 @@ impl Render for Controls {
         let state_fit = self.state.clone();
         let state_lock = self.state.clone();
         let is_locked = !self.state.read(cx).interactive;
-        let (cw, ch) = self.container_size;
+        let fallback = self.container_size;
         let entity_id = cx.entity_id();
 
         let bg = self.bg_color;
@@ -80,6 +80,7 @@ impl Render for Controls {
             .child(control_button("+", text, hover, false, active, {
                 move |_, _, cx| {
                     state_zoom_in.update(cx, |state, cx| {
+                        let (cw, ch) = state.canvas_size.unwrap_or(fallback);
                         state.zoom_in_animated(cw, ch, 220);
                         cx.notify();
                     });
@@ -89,6 +90,7 @@ impl Render for Controls {
             .child(control_button("\u{2212}", text, hover, false, active, {
                 move |_, _, cx| {
                     state_zoom_out.update(cx, |state, cx| {
+                        let (cw, ch) = state.canvas_size.unwrap_or(fallback);
                         state.zoom_out_animated(cw, ch, 220);
                         cx.notify();
                     });
@@ -99,6 +101,7 @@ impl Render for Controls {
             .child(control_button("\u{2922}", text, hover, false, active, {
                 move |_, _, cx| {
                     state_fit.update(cx, |state, cx| {
+                        let (cw, ch) = state.canvas_size.unwrap_or(fallback);
                         state.fit_view_animated(40.0, cw, ch, 260);
                         cx.notify();
                     });

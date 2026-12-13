@@ -10,7 +10,6 @@ use crate::types::Viewport;
 
 use self::bezier::get_bezier_path;
 use self::smooth_step::get_smooth_step_path;
-use self::straight::get_straight_path;
 
 const ARROW_SIZE: f32 = 6.0;
 const DASH_LEN: f32 = 7.0;
@@ -25,14 +24,14 @@ fn floating_perimeter_point(
     viewport: &Viewport,
 ) -> ((f32, f32), HandlePosition) {
     let (fx, fy) = viewport.flow_to_screen(from_node.position);
-    let fw = from_node.measured_width.map(|p| p.as_f32()).unwrap_or(114.0);
-    let fh = from_node.measured_height.map(|p| p.as_f32()).unwrap_or(54.0);
+    let (fw, fh) = from_node.dimensions();
+    let (fw, fh) = (fw * viewport.zoom, fh * viewport.zoom);
     let fcx = fx + fw * 0.5;
     let fcy = fy + fh * 0.5;
 
     let (tx, ty) = viewport.flow_to_screen(to_node.position);
-    let tw = to_node.measured_width.map(|p| p.as_f32()).unwrap_or(114.0);
-    let th = to_node.measured_height.map(|p| p.as_f32()).unwrap_or(54.0);
+    let (tw, th) = to_node.dimensions();
+    let (tw, th) = (tw * viewport.zoom, th * viewport.zoom);
     let tcx = tx + tw * 0.5;
     let tcy = ty + th * 0.5;
 
@@ -65,7 +64,6 @@ fn floating_perimeter_point(
 
     ((ix, iy), side)
 }
-
 /// Compute canvas-local source and target handle centers and positions for an edge.
 /// For `edge.floating`, dynamically computes perimeter intersections and closest sides.
 pub fn edge_endpoints(
@@ -74,20 +72,189 @@ pub fn edge_endpoints(
 ) -> Option<((f32, f32), HandlePosition, (f32, f32), HandlePosition)> {
     let source_node = state.get_node(&edge.source)?;
     let target_node = state.get_node(&edge.target)?;
+    if source_node.hidden || target_node.hidden {
+        return None;
+    }
     if edge.floating {
         let (src, src_pos) = floating_perimeter_point(source_node, target_node, &state.viewport);
         let (dst, dst_pos) = floating_perimeter_point(target_node, source_node, &state.viewport);
         return Some((src, src_pos, dst, dst_pos));
     }
-    let source_pos = find_handle_position(source_node, &edge.source_handle, HandleType::Source);
-    let target_pos = find_handle_position(target_node, &edge.target_handle, HandleType::Target);
-    let src = state
-        .find_handle_center(&edge.source, &edge.source_handle, source_pos)
-        .unwrap_or_else(|| handle_center_from_node(source_node, source_pos, &state.viewport));
-    let dst = state
-        .find_handle_center(&edge.target, &edge.target_handle, target_pos)
-        .unwrap_or_else(|| handle_center_from_node(target_node, target_pos, &state.viewport));
+    let (source_handle, source_pos) =
+        resolve_handle(source_node, &edge.source_handle, HandleType::Source);
+    let (target_handle, target_pos) =
+        resolve_handle(target_node, &edge.target_handle, HandleType::Target);
+    let src = state.find_handle_center(&edge.source, source_handle, source_pos)?;
+    let dst = state.find_handle_center(&edge.target, target_handle, target_pos)?;
     Some((src, source_pos, dst, target_pos))
+}
+
+type RoutePoint = (f32, f32);
+type Endpoints = (RoutePoint, HandlePosition, RoutePoint, HandlePosition);
+
+pub(crate) enum EdgeRoute {
+    Cubic(bezier::BezierPath),
+    Polyline(Vec<RoutePoint>),
+}
+
+pub(crate) struct RouteBounds {
+    pub min_x: f32,
+    pub min_y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+}
+
+impl EdgeRoute {
+    fn map_points(mut self, project: impl Fn(RoutePoint) -> RoutePoint) -> Self {
+        match &mut self {
+            Self::Cubic(path) => {
+                path.source = project(path.source);
+                path.target = project(path.target);
+                path.source_control = project(path.source_control);
+                path.target_control = project(path.target_control);
+                (path.label_x, path.label_y) = project((path.label_x, path.label_y));
+            }
+            Self::Polyline(points) => {
+                for point in points {
+                    *point = project(*point);
+                }
+            }
+        }
+        self
+    }
+
+    pub(crate) fn label_position(&self) -> RoutePoint {
+        match self {
+            Self::Cubic(path) => (path.label_x, path.label_y),
+            Self::Polyline(points) => {
+                let lengths = points.windows(2).map(|segment| {
+                    let [(ax, ay), (bx, by)] = [segment[0], segment[1]];
+                    (bx - ax).hypot(by - ay)
+                });
+                let mut remaining = lengths.clone().sum::<f32>() * 0.5;
+                for (segment, length) in points.windows(2).zip(lengths) {
+                    if length > 0.0 && remaining <= length {
+                        let [(ax, ay), (bx, by)] = [segment[0], segment[1]];
+                        let t = remaining / length;
+                        return (ax + (bx - ax) * t, ay + (by - ay) * t);
+                    }
+                    remaining -= length;
+                }
+                points[0]
+            }
+        }
+    }
+
+    pub(crate) fn bounds(&self) -> RouteBounds {
+        let control_points;
+        let points = match self {
+            Self::Cubic(path) => {
+                control_points = [path.source, path.source_control, path.target_control, path.target];
+                &control_points[..]
+            }
+            Self::Polyline(points) => points,
+        };
+        let (x, y) = points[0];
+        let mut bounds = RouteBounds { min_x: x, min_y: y, max_x: x, max_y: y };
+        for &(x, y) in &points[1..] {
+            bounds.min_x = bounds.min_x.min(x);
+            bounds.min_y = bounds.min_y.min(y);
+            bounds.max_x = bounds.max_x.max(x);
+            bounds.max_y = bounds.max_y.max(y);
+        }
+        bounds
+    }
+
+    pub(crate) fn samples(&self) -> std::borrow::Cow<'_, [RoutePoint]> {
+        match self {
+            Self::Cubic(path) => sample_cubic_bezier(
+                path.source, path.source_control, path.target_control, path.target, 36,
+            ).into(),
+            Self::Polyline(points) => points.as_slice().into(),
+        }
+    }
+
+    pub(crate) fn marker_anchors(&self) -> [(RoutePoint, RoutePoint); 2] {
+        match self {
+            Self::Cubic(path) => [
+                (path.source, path.source_control),
+                (path.target, path.target_control),
+            ],
+            Self::Polyline(points) => {
+                let start = points[0];
+                let end = points[points.len() - 1];
+                let next = points.iter().copied().find(|&p| p != start).unwrap_or(end);
+                let previous = points.iter().rev().copied().find(|&p| p != end).unwrap_or(start);
+                [(start, next), (end, previous)]
+            }
+        }
+    }
+
+    fn paint(&self, stroke: f32, color: &Background, window: &mut Window) {
+        match self {
+            Self::Cubic(path) => {
+                let mut builder = PathBuilder::stroke(px(stroke));
+                builder.move_to(Point::new(px(path.source.0), px(path.source.1)));
+                builder.cubic_bezier_to(
+                    Point::new(px(path.target.0), px(path.target.1)),
+                    Point::new(px(path.source_control.0), px(path.source_control.1)),
+                    Point::new(px(path.target_control.0), px(path.target_control.1)),
+                );
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, *color);
+                }
+            }
+            Self::Polyline(points) => paint_solid_polyline(points, stroke, color, window),
+        }
+    }
+}
+
+pub(crate) fn edge_route(
+    edge: &FlowEdge,
+    ((sx, sy), source_side, (tx, ty), target_side): Endpoints,
+    project: impl Fn(FlowPoint) -> RoutePoint,
+) -> EdgeRoute {
+    if !edge.waypoints.is_empty() {
+        let mut points = Vec::with_capacity(edge.waypoints.len() + 2);
+        points.push((sx, sy));
+        points.extend(edge.waypoints.iter().copied().map(project));
+        points.push((tx, ty));
+        return EdgeRoute::Polyline(points);
+    }
+    let step = |offset, radius| {
+        let path = get_smooth_step_path(sx, sy, source_side, tx, ty, target_side, offset);
+        EdgeRoute::Polyline(round_polyline(&path.points, radius))
+    };
+    match edge.edge_type {
+        EdgeType::Bezier { curvature } => EdgeRoute::Cubic(
+            get_bezier_path(sx, sy, source_side, tx, ty, target_side, curvature),
+        ),
+        EdgeType::SimpleBezier => EdgeRoute::Cubic(
+            simple_bezier_path(sx, sy, source_side, tx, ty, target_side),
+        ),
+        EdgeType::Straight => EdgeRoute::Polyline(vec![(sx, sy), (tx, ty)]),
+        EdgeType::Step { offset } => step(offset, 0.0),
+        EdgeType::SmoothStep { offset, border_radius } => step(offset, border_radius),
+    }
+}
+
+pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
+    let (start, source_side, end, target_side) = edge_endpoints(state, edge)?;
+    let to_world = |(x, y)| {
+        let FlowPoint { x, y } = state.viewport.screen_to_flow(x, y);
+        (x, y)
+    };
+    Some(edge_route(
+        edge,
+        (to_world(start), source_side, to_world(end), target_side),
+        |point| (point.x, point.y),
+    ))
+}
+
+fn route_for_edge(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
+    Some(world_route(state, edge)?.map_points(|(x, y)| {
+        state.viewport.flow_to_screen(FlowPoint::new(x, y))
+    }))
 }
 
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
@@ -127,20 +294,16 @@ pub fn paint_edges(
             continue;
         }
 
-        let Some(((sx, sy), source_handle_pos, (tx, ty), target_handle_pos)) =
-            edge_endpoints(state, edge)
-        else {
+        let Some(route) = route_for_edge(state, edge) else {
             continue;
         };
-        let (sx, sy) = (sx + ox, sy + oy);
-        let (tx, ty) = (tx + ox, ty + oy);
-
-        // Cull edges where both endpoints are off-screen
-        let both_off_x =
-            (sx < -margin && tx < -margin) || (sx > win_w + margin && tx > win_w + margin);
-        let both_off_y =
-            (sy < -margin && ty < -margin) || (sy > win_h + margin && ty > win_h + margin);
-        if both_off_x || both_off_y {
+        let route = route.map_points(|(x, y)| (x + ox, y + oy));
+        let bounds = route.bounds();
+        if bounds.max_x < -margin
+            || bounds.min_x > win_w + margin
+            || bounds.max_y < -margin
+            || bounds.min_y > win_h + margin
+        {
             continue;
         }
 
@@ -187,265 +350,26 @@ pub fn paint_edges(
             None
         };
 
-        if !edge.waypoints.is_empty() {
-            let mut pts = Vec::with_capacity(edge.waypoints.len() + 2);
-            pts.push((sx, sy));
-            for wp in &edge.waypoints {
-                let (wx, wy) = state.viewport.flow_to_screen(*wp);
-                pts.push((wx + ox, wy + oy));
-            }
-            pts.push((tx, ty));
-
-            if let Some(halo) = halo_color {
-                let mut hb = PathBuilder::stroke(px(stroke + 6.0));
-                hb.move_to(Point::new(px(pts[0].0), px(pts[0].1)));
-                for &(px_i, py_i) in &pts[1..] {
-                    hb.line_to(Point::new(px(px_i), px(py_i)));
-                }
-                if let Ok(path) = hb.build() {
-                    window.paint_path(path, halo);
-                }
-            }
-
-            if is_dashed {
-                paint_dashed_polyline(&pts, stroke, phase, &color, window);
-            } else {
-                let mut builder = PathBuilder::stroke(px(stroke));
-                builder.move_to(Point::new(px(pts[0].0), px(pts[0].1)));
-                for &(px_i, py_i) in &pts[1..] {
-                    builder.line_to(Point::new(px(px_i), px(py_i)));
-                }
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color.clone());
-                }
-            }
-
-            if edge.particle {
-                paint_edge_particle(&pts, anim_phase, color_rgb, window);
-            }
-            if pts.len() >= 2 {
-                paint_marker(
-                    window,
-                    edge.marker_start,
-                    pts[0].0,
-                    pts[0].1,
-                    pts[1].0,
-                    pts[1].1,
-                    stroke,
-                    color.clone(),
-                );
-                paint_marker(
-                    window,
-                    edge.marker_end,
-                    pts[pts.len() - 1].0,
-                    pts[pts.len() - 1].1,
-                    pts[pts.len() - 2].0,
-                    pts[pts.len() - 2].1,
-                    stroke,
-                    color,
-                );
-            }
-            continue;
+        if let Some(halo) = halo_color {
+            route.paint(stroke + 6.0, &halo, window);
         }
-
-        match edge.edge_type {
-            EdgeType::Bezier { .. } | EdgeType::SimpleBezier => {
-                let bezier = if matches!(edge.edge_type, EdgeType::SimpleBezier) {
-                    simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos)
-                } else {
-                    let curvature = match edge.edge_type {
-                        EdgeType::Bezier { curvature } => curvature,
-                        _ => 0.25,
-                    };
-                    get_bezier_path(
-                        sx,
-                        sy,
-                        source_handle_pos,
-                        tx,
-                        ty,
-                        target_handle_pos,
-                        curvature,
-                    )
-                };
-
-                if let Some(halo) = halo_color {
-                    let mut halo_builder = PathBuilder::stroke(px(stroke + 6.0));
-                    halo_builder.move_to(Point::new(px(bezier.source.0), px(bezier.source.1)));
-                    halo_builder.cubic_bezier_to(
-                        Point::new(px(bezier.target.0), px(bezier.target.1)),
-                        Point::new(px(bezier.source_control.0), px(bezier.source_control.1)),
-                        Point::new(px(bezier.target_control.0), px(bezier.target_control.1)),
-                    );
-                    if let Ok(path) = halo_builder.build() {
-                        window.paint_path(path, halo);
-                    }
-                }
-
-                if is_dashed {
-                    let polyline = sample_cubic_bezier(
-                        bezier.source,
-                        bezier.source_control,
-                        bezier.target_control,
-                        bezier.target,
-                        36,
-                    );
-                    paint_dashed_polyline(&polyline, stroke, phase, &color, window);
-                } else {
-                    let mut builder = PathBuilder::stroke(px(stroke));
-                    builder.move_to(Point::new(px(bezier.source.0), px(bezier.source.1)));
-                    builder.cubic_bezier_to(
-                        Point::new(px(bezier.target.0), px(bezier.target.1)),
-                        Point::new(px(bezier.source_control.0), px(bezier.source_control.1)),
-                        Point::new(px(bezier.target_control.0), px(bezier.target_control.1)),
-                    );
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, color.clone());
-                    }
-                }
-
-                if edge.particle {
-                    let polyline = sample_cubic_bezier(
-                        bezier.source,
-                        bezier.source_control,
-                        bezier.target_control,
-                        bezier.target,
-                        36,
-                    );
-                    paint_edge_particle(&polyline, anim_phase, color_rgb, window);
-                }
-
-                paint_marker(
-                    window,
-                    edge.marker_start,
-                    bezier.source.0,
-                    bezier.source.1,
-                    bezier.source_control.0,
-                    bezier.source_control.1,
-                    stroke,
-                    color.clone(),
-                );
-                paint_marker(
-                    window,
-                    edge.marker_end,
-                    bezier.target.0,
-                    bezier.target.1,
-                    bezier.target_control.0,
-                    bezier.target_control.1,
-                    stroke,
-                    color,
-                );
+        let samples = (is_dashed || edge.particle).then(|| route.samples());
+        if is_dashed {
+            if let Some(points) = &samples {
+                paint_dashed_polyline(points, stroke, phase, &color, window);
             }
-            EdgeType::Straight => {
-                let straight = get_straight_path(sx, sy, tx, ty);
-
-                if let Some(halo) = halo_color {
-                    let mut halo_builder = PathBuilder::stroke(px(stroke + 6.0));
-                    halo_builder.move_to(Point::new(px(straight.source.0), px(straight.source.1)));
-                    halo_builder.line_to(Point::new(px(straight.target.0), px(straight.target.1)));
-                    if let Ok(path) = halo_builder.build() {
-                        window.paint_path(path, halo);
-                    }
-                }
-
-                if is_dashed {
-                    let polyline = [straight.source, straight.target];
-                    paint_dashed_polyline(&polyline, stroke, phase, &color, window);
-                } else {
-                    let mut builder = PathBuilder::stroke(px(stroke));
-                    builder.move_to(Point::new(px(straight.source.0), px(straight.source.1)));
-                    builder.line_to(Point::new(px(straight.target.0), px(straight.target.1)));
-                    if let Ok(path) = builder.build() {
-                        window.paint_path(path, color.clone());
-                    }
-                }
-
-                if edge.particle {
-                    let polyline = [straight.source, straight.target];
-                    paint_edge_particle(&polyline, anim_phase, color_rgb, window);
-                }
-
-                paint_marker(
-                    window,
-                    edge.marker_start,
-                    straight.source.0,
-                    straight.source.1,
-                    straight.target.0,
-                    straight.target.1,
-                    stroke,
-                    color.clone(),
-                );
-                paint_marker(
-                    window,
-                    edge.marker_end,
-                    straight.target.0,
-                    straight.target.1,
-                    straight.source.0,
-                    straight.source.1,
-                    stroke,
-                    color,
-                );
-            }
-            EdgeType::SmoothStep { offset, .. } | EdgeType::Step { offset } => {
-                let border_radius = match edge.edge_type {
-                    EdgeType::SmoothStep { border_radius, .. } => border_radius,
-                    _ => 0.0,
-                };
-                let step = get_smooth_step_path(
-                    sx,
-                    sy,
-                    source_handle_pos,
-                    tx,
-                    ty,
-                    target_handle_pos,
-                    offset,
-                );
-
-                if step.points.len() < 2 {
-                    continue;
-                }
-
-                let rounded = round_polyline(&step.points, border_radius);
-                let n = rounded.len();
-                let last = rounded[n - 1];
-                let prev = rounded[n - 2];
-
-                if let Some(halo) = halo_color {
-                    paint_solid_polyline(&rounded, stroke + 6.0, &halo, window);
-                }
-
-                if is_dashed {
-                    paint_dashed_polyline(&rounded, stroke, phase, &color, window);
-                } else {
-                    paint_solid_polyline(&rounded, stroke, &color, window);
-                }
-
-                if edge.particle {
-                    paint_edge_particle(&rounded, anim_phase, color_rgb, window);
-                }
-
-                let first = rounded[0];
-                let second = rounded[1];
-                paint_marker(
-                    window,
-                    edge.marker_start,
-                    first.0,
-                    first.1,
-                    second.0,
-                    second.1,
-                    stroke,
-                    color.clone(),
-                );
-                paint_marker(
-                    window,
-                    edge.marker_end,
-                    last.0,
-                    last.1,
-                    prev.0,
-                    prev.1,
-                    stroke,
-                    color,
-                );
-            }
+        } else {
+            route.paint(stroke, &color, window);
+        }
+        if edge.particle && let Some(points) = &samples {
+            paint_edge_particle(points, anim_phase, color_rgb, window);
+        }
+        let [(start, next), (end, previous)] = route.marker_anchors();
+        for (marker, (x, y), (inner_x, inner_y)) in [
+            (edge.marker_start, start, next),
+            (edge.marker_end, end, previous),
+        ] {
+            paint_marker(window, marker, x, y, inner_x, inner_y, stroke, color);
         }
     }
 
@@ -623,7 +547,7 @@ fn paint_solid_polyline(
         builder.line_to(Point::new(px(x), px(y)));
     }
     if let Ok(path) = builder.build() {
-        window.paint_path(path, color.clone());
+        window.paint_path(path, *color);
     }
 }
 
@@ -635,62 +559,79 @@ fn paint_dashed_polyline(
     color: &Background,
     window: &mut Window,
 ) {
-    if points.len() < 2 {
-        return;
-    }
-    let period = DASH_LEN + GAP_LEN;
-    let mut cycle_pos = (period - (phase % period)) % period;
-    let mut in_dash = cycle_pos < DASH_LEN;
-    let mut remaining = if in_dash {
-        DASH_LEN - cycle_pos
-    } else {
-        period - cycle_pos
-    };
-    let _ = &mut cycle_pos;
-
-    let mut current_run: Vec<(f32, f32)> = Vec::new();
-    if in_dash {
-        current_run.push(points[0]);
-    }
-
-    for seg in points.windows(2) {
-        let mut p0 = seg[0];
-        let p1 = seg[1];
-        let dx = p1.0 - p0.0;
-        let dy = p1.1 - p0.1;
-        let mut seg_len = (dx * dx + dy * dy).sqrt();
-        if seg_len < 0.001 {
+    let size = window.viewport_size();
+    let margin = f64::from(stroke.ceil().max(12.0));
+    let clip = [
+        (-margin, f64::from(size.width.as_f32()) + margin),
+        (-margin, f64::from(size.height.as_f32()) + margin),
+    ];
+    let length = f64::from(DASH_LEN);
+    let period = length + f64::from(GAP_LEN);
+    let mut phase = -f64::from(phase);
+    for pair in points.windows(2) {
+        let start = (f64::from(pair[0].0), f64::from(pair[0].1));
+        let end = (f64::from(pair[1].0), f64::from(pair[1].1));
+        let delta = (end.0 - start.0, end.1 - start.1);
+        let distance = delta.0.hypot(delta.1);
+        if !distance.is_finite() || distance < 0.001 {
             continue;
         }
-        let ux = dx / seg_len;
-        let uy = dy / seg_len;
-
-        while seg_len >= remaining {
-            let next_pt = (p0.0 + ux * remaining, p0.1 + uy * remaining);
-            if in_dash {
-                current_run.push(next_pt);
-                paint_solid_polyline(&current_run, stroke, color, window);
-                current_run.clear();
-            } else {
-                current_run.push(next_pt);
+        if let Some((first, last)) = clip_segment(start, delta, clip) {
+            let at = |t: f64| {
+                (
+                    (start.0 + delta.0 * t).clamp(clip[0].0, clip[0].1) as f32,
+                    (start.1 + delta.1 * t).clamp(clip[1].0, clip[1].1) as f32,
+                )
+            };
+            let start = at(first);
+            let end = at(last);
+            let (dx, dy) = (f64::from(end.0 - start.0), f64::from(end.1 - start.1));
+            let visible_distance = dx.hypot(dy);
+            let point = |offset: f64| {
+                let t = offset / visible_distance;
+                (start.0 + (dx * t) as f32, start.1 + (dy * t) as f32)
+            };
+            let mut offset = -(phase + (first * distance).rem_euclid(period)).rem_euclid(period);
+            // Walk the clipped length, never the potentially much longer full edge.
+            while visible_distance.is_finite() && offset < visible_distance {
+                let dash_start = offset.max(0.0);
+                let dash_end = (offset + length).min(visible_distance);
+                if dash_start < dash_end {
+                    paint_solid_polyline(&[point(dash_start), point(dash_end)], stroke, color, window);
+                }
+                offset += period;
             }
-            p0 = next_pt;
-            seg_len -= remaining;
-            in_dash = !in_dash;
-            remaining = if in_dash { DASH_LEN } else { GAP_LEN };
         }
+        phase = (phase + distance.rem_euclid(period)).rem_euclid(period);
+    }
+}
 
-        if seg_len > 0.001 {
-            if in_dash {
-                current_run.push(p1);
+fn clip_segment(
+    start: (f64, f64),
+    delta: (f64, f64),
+    [(min_x, max_x), (min_y, max_y)]: [(f64, f64); 2],
+) -> Option<(f64, f64)> {
+    let mut first: f64 = 0.0;
+    let mut last: f64 = 1.0;
+    for (origin, direction, min, max) in [
+        (start.0, delta.0, min_x, max_x),
+        (start.1, delta.1, min_y, max_y),
+    ] {
+        if direction == 0.0 {
+            if origin < min || origin > max {
+                return None;
             }
-            remaining -= seg_len;
+            continue;
+        }
+        let a = (min - origin) / direction;
+        let b = (max - origin) / direction;
+        first = first.max(a.min(b));
+        last = last.min(a.max(b));
+        if first >= last {
+            return None;
         }
     }
-
-    if in_dash && current_run.len() >= 2 {
-        paint_solid_polyline(&current_run, stroke, color, window);
-    }
+    Some((first, last))
 }
 
 /// Paint an edge endpoint marker pointing from `(from_x, from_y)` toward `(tip_x, tip_y)`.
@@ -783,27 +724,7 @@ fn paint_marker(
 
 /// Compute the label position (midpoint) for an edge.
 pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option<(f32, f32)> {
-    let ((sx, sy), source_handle_pos, (tx, ty), target_handle_pos) = edge_endpoints(state, edge)?;
-
-    if !edge.waypoints.is_empty() {
-        let mid_wp = edge.waypoints[edge.waypoints.len() / 2];
-        return Some(state.viewport.flow_to_screen(mid_wp));
-    }
-
-    match edge.edge_type {
-        EdgeType::Bezier { curvature } => {
-            let bezier = get_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos, curvature);
-            Some((bezier.label_x, bezier.label_y))
-        }
-        EdgeType::SimpleBezier => {
-            let bezier = simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos);
-            Some((bezier.label_x, bezier.label_y))
-        }
-        EdgeType::Straight | EdgeType::SmoothStep { .. } | EdgeType::Step { .. } => {
-            let straight = get_straight_path(sx, sy, tx, ty);
-            Some((straight.label_x, straight.label_y))
-        }
-    }
+    Some(route_for_edge(state, edge)?.label_position())
 }
 
 /// Hit test all edges — return the ID of the first edge within `threshold` pixels of (mx, my).
@@ -821,53 +742,19 @@ pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Op
             continue;
         }
 
-        let Some(((sx, sy), source_handle_pos, (tx, ty), target_handle_pos)) =
-            edge_endpoints(state, edge)
-        else {
+        let Some(route) = route_for_edge(state, edge) else {
             continue;
         };
-
-        let dist = if !edge.waypoints.is_empty() {
-            let mut pts = Vec::with_capacity(edge.waypoints.len() + 2);
-            pts.push((sx, sy));
-            for wp in &edge.waypoints {
-                pts.push(state.viewport.flow_to_screen(*wp));
-            }
-            pts.push((tx, ty));
-            pts.windows(2)
-                .map(|w| point_to_segment_distance(mx, my, w[0].0, w[0].1, w[1].0, w[1].1))
-                .fold(f32::MAX, f32::min)
-        } else {
-            match edge.edge_type {
-                EdgeType::Bezier { curvature } => {
-                    let bezier = get_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos, curvature);
-                    point_to_cubic_bezier_distance(
-                        mx, my,
-                        bezier.source.0, bezier.source.1,
-                        bezier.source_control.0, bezier.source_control.1,
-                        bezier.target_control.0, bezier.target_control.1,
-                        bezier.target.0, bezier.target.1,
-                        20,
-                    )
-                }
-                EdgeType::SimpleBezier => {
-                    let bezier = simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos);
-                    point_to_cubic_bezier_distance(
-                        mx, my,
-                        bezier.source.0, bezier.source.1,
-                        bezier.source_control.0, bezier.source_control.1,
-                        bezier.target_control.0, bezier.target_control.1,
-                        bezier.target.0, bezier.target.1,
-                        20,
-                    )
-                }
-                EdgeType::Straight | EdgeType::SmoothStep { .. } | EdgeType::Step { .. } => {
-                    point_to_segment_distance(mx, my, sx, sy, tx, ty)
-                }
-            }
-        };
-
-        if dist <= threshold {
+        let bounds = route.bounds();
+        if mx < bounds.min_x - threshold || mx > bounds.max_x + threshold
+            || my < bounds.min_y - threshold || my > bounds.max_y + threshold
+        {
+            continue;
+        }
+        if route.samples().windows(2).any(|segment| {
+            point_to_segment_distance(mx, my, segment[0].0, segment[0].1, segment[1].0, segment[1].1)
+                <= threshold
+        }) {
             return Some(edge.id.clone());
         }
     }
@@ -918,62 +805,34 @@ fn simple_bezier_path(
     }
 }
 
-/// Approximate distance from point to cubic bezier by sampling.
-fn point_to_cubic_bezier_distance(
-    px: f32, py: f32,
-    x0: f32, y0: f32,
-    cx0: f32, cy0: f32,
-    cx1: f32, cy1: f32,
-    x1: f32, y1: f32,
-    samples: usize,
-) -> f32 {
-    let mut min_dist = f32::MAX;
-    for i in 0..=samples {
-        let t = i as f32 / samples as f32;
-        let u = 1.0 - t;
-        let bx = u * u * u * x0 + 3.0 * u * u * t * cx0 + 3.0 * u * t * t * cx1 + t * t * t * x1;
-        let by = u * u * u * y0 + 3.0 * u * u * t * cy0 + 3.0 * u * t * t * cy1 + t * t * t * y1;
-        let dist = ((px - bx).powi(2) + (py - by).powi(2)).sqrt();
-        if dist < min_dist {
-            min_dist = dist;
-        }
-    }
-    min_dist
-}
-
 /// Find the handle position for a given node and handle type.
-fn find_handle_position(
-    node: &FlowNode,
-    handle_id: &Option<SharedString>,
+fn resolve_handle<'a>(
+    node: &'a FlowNode,
+    handle_id: &'a Option<SharedString>,
     handle_type: HandleType,
-) -> HandlePosition {
-    // Try exact match first
-    if let Some(id) = handle_id {
-        if let Some(def) = node.handles.iter().find(|h| h.id.as_ref() == Some(id)) {
-            return def.position;
+) -> (&'a Option<SharedString>, HandlePosition) {
+    if handle_id.is_some() {
+        let mut named = node.handles.iter().filter(|handle| handle.id == *handle_id);
+        if let Some(handle) = named.clone().find(|handle| handle.handle_type == handle_type)
+            .or_else(|| named.next())
+        {
+            return (&handle.id, handle.position);
         }
     }
-
-    // Fall back to first handle of the right type
-    node.handles
+    if let Some(handle) = node.handles
         .iter()
         .find(|h| h.handle_type == handle_type)
-        .map(|h| h.position)
-        .unwrap_or(match handle_type {
+    {
+        return (&handle.id, handle.position);
+    }
+    (
+        handle_id,
+        match handle_type {
             HandleType::Source => HandlePosition::Right,
             HandleType::Target => HandlePosition::Left,
-        })
+        },
+    )
 }
 
-/// Compute handle center directly from a node reference (no HashMap lookup).
-fn handle_center_from_node(node: &FlowNode, handle_pos: HandlePosition, viewport: &Viewport) -> (f32, f32) {
-    let (sx, sy) = viewport.flow_to_screen(node.position);
-    let w = node.measured_width.map(|p| p.as_f32()).unwrap_or(114.0);
-    let h = node.measured_height.map(|p| p.as_f32()).unwrap_or(54.0);
-    match handle_pos {
-        HandlePosition::Top => (sx + w / 2.0, sy),
-        HandlePosition::Bottom => (sx + w / 2.0, sy + h),
-        HandlePosition::Left => (sx, sy + h / 2.0),
-        HandlePosition::Right => (sx + w, sy + h / 2.0),
-    }
-}
+#[cfg(test)]
+mod tests;

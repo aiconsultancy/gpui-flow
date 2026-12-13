@@ -72,14 +72,13 @@ impl Render for Minimap {
                     move |bounds, _: (), window, cx| {
                         origin_for_canvas.set((bounds.origin.x.as_f32(), bounds.origin.y.as_f32()));
                         let state = state_for_canvas.read(cx);
-                        paint_minimap(&bounds, state, container, window);
+                        paint_minimap(&bounds, state, state.canvas_size.unwrap_or(container), window);
                     },
                 )
                 .size_full(),
             )
             .on_mouse_down(MouseButton::Left, {
                 let state = state_for_mouse.clone();
-                let entity_id = entity_id;
                 move |event, _window, cx| {
                     let (ox, oy) = origin_for_down.get();
                     let mx = event.position.x.as_f32() - ox;
@@ -91,7 +90,6 @@ impl Render for Minimap {
             })
             .on_mouse_move({
                 let state = state_for_mouse.clone();
-                let entity_id = entity_id;
                 move |event, _window, cx| {
                     if event.pressed_button == Some(MouseButton::Left) {
                         let (ox, oy) = origin_for_move.get();
@@ -104,21 +102,21 @@ impl Render for Minimap {
             })
             .on_scroll({
                 let state = state_for_mouse.clone();
-                let entity_id = entity_id;
                 move |event, _window, cx| {
                     let delta = event.delta.pixel_delta(px(20.0));
                     let zoom_delta = -delta.y.as_f32() * 0.01;
                     state.update(cx, |state, cx| {
+                        let container = state.canvas_size.unwrap_or(container);
                         let old_zoom = state.viewport.zoom;
                         let new_zoom =
                             (old_zoom + zoom_delta).clamp(state.min_zoom, state.max_zoom);
                         let cx_pos = container.0 / 2.0;
                         let cy_pos = container.1 / 2.0;
-                        state.viewport.x =
-                            cx_pos - (cx_pos - state.viewport.x) * (new_zoom / old_zoom);
-                        state.viewport.y =
-                            cy_pos - (cy_pos - state.viewport.y) * (new_zoom / old_zoom);
-                        state.viewport.zoom = new_zoom;
+                        state.set_viewport(crate::Viewport {
+                            x: cx_pos - (cx_pos - state.viewport.x) * (new_zoom / old_zoom),
+                            y: cy_pos - (cy_pos - state.viewport.y) * (new_zoom / old_zoom),
+                            zoom: new_zoom,
+                        });
                         cx.notify();
                     });
                     cx.notify(entity_id);
@@ -137,6 +135,7 @@ fn pan_to_minimap_point(
     cx: &mut App,
 ) {
     state.update(cx, |state, cx| {
+        let container = state.canvas_size.unwrap_or(container);
         let (graph_bounds, _) = compute_graph_bounds(state);
         if graph_bounds.2 <= 0.0 || graph_bounds.3 <= 0.0 {
             return;
@@ -154,8 +153,8 @@ fn pan_to_minimap_point(
         let flow_x = (mx - offset_x) / scale + graph_bounds.0;
         let flow_y = (my - offset_y) / scale + graph_bounds.1;
 
-        state.viewport.x = container.0 / 2.0 - flow_x * state.viewport.zoom;
-        state.viewport.y = container.1 / 2.0 - flow_y * state.viewport.zoom;
+        state.set_center(flow_x, flow_y, container.0, container.1);
+        state.clamp_viewport_extent();
         cx.notify();
     });
 }
@@ -191,8 +190,7 @@ fn paint_minimap(
         if node.hidden {
             continue;
         }
-        let w = node.measured_width.map(|p| p.as_f32()).unwrap_or(120.0);
-        let h = node.measured_height.map(|p| p.as_f32()).unwrap_or(40.0);
+        let (w, h) = node.dimensions();
         let nx = offset_x + (node.position.x - graph_bounds.0) * scale;
         let ny = offset_y + (node.position.y - graph_bounds.1) * scale;
         let nw = w * scale;
@@ -219,11 +217,11 @@ fn paint_minimap(
         }
         let source = state.get_node(&edge.source);
         let target = state.get_node(&edge.target);
-        if let (Some(src), Some(tgt)) = (source, target) {
-            let sw = src.measured_width.map(|p| p.as_f32()).unwrap_or(120.0);
-            let sh = src.measured_height.map(|p| p.as_f32()).unwrap_or(40.0);
-            let tw = tgt.measured_width.map(|p| p.as_f32()).unwrap_or(120.0);
-            let th = tgt.measured_height.map(|p| p.as_f32()).unwrap_or(40.0);
+        if let (Some(src), Some(tgt)) = (source, target)
+            && !src.hidden && !tgt.hidden
+        {
+            let (sw, sh) = src.dimensions();
+            let (tw, th) = tgt.dimensions();
 
             let sx = offset_x + (src.position.x + sw / 2.0 - graph_bounds.0) * scale;
             let sy = offset_y + (src.position.y + sh / 2.0 - graph_bounds.1) * scale;
@@ -234,7 +232,7 @@ fn paint_minimap(
             builder.move_to(Point::new(px(sx), px(sy)));
             builder.line_to(Point::new(px(tx), px(ty)));
             if let Ok(path) = builder.build() {
-                window.paint_path(path, edge_color.clone());
+                window.paint_path(path, edge_color);
             }
         }
     }
@@ -261,11 +259,11 @@ fn paint_minimap(
     // Viewport border
     let border_color: Background = gpui::rgba(0x3b82f6aa).into();
     let top = Bounds::new(Point::new(px(vx), px(vy)), Size { width: px(vw), height: px(1.0) });
-    window.paint_quad(fill(top, border_color.clone()));
+    window.paint_quad(fill(top, border_color));
     let bottom = Bounds::new(Point::new(px(vx), px(vy + vh)), Size { width: px(vw), height: px(1.0) });
-    window.paint_quad(fill(bottom, border_color.clone()));
+    window.paint_quad(fill(bottom, border_color));
     let left = Bounds::new(Point::new(px(vx), px(vy)), Size { width: px(1.0), height: px(vh) });
-    window.paint_quad(fill(left, border_color.clone()));
+    window.paint_quad(fill(left, border_color));
     let right = Bounds::new(Point::new(px(vx + vw), px(vy)), Size { width: px(1.0), height: px(vh) });
     window.paint_quad(fill(right, border_color));
 }
@@ -283,8 +281,7 @@ fn compute_graph_bounds(state: &FlowState) -> ((f32, f32, f32, f32), bool) {
         if node.hidden {
             continue;
         }
-        let w = node.measured_width.map(|p| p.as_f32()).unwrap_or(120.0);
-        let h = node.measured_height.map(|p| p.as_f32()).unwrap_or(40.0);
+        let (w, h) = node.dimensions();
         min_x = min_x.min(node.position.x);
         min_y = min_y.min(node.position.y);
         max_x = max_x.max(node.position.x + w);
