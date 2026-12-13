@@ -67,6 +67,22 @@ pub struct FlowState {
     pub delete_edge_on_drop: bool,
     /// `Strict` requires Source↔Target; `Loose` allows connecting any handle types.
     pub connection_mode: ConnectionMode,
+    /// Granular interaction toggles (React Flow parity).
+    pub nodes_draggable: bool,
+    pub nodes_connectable: bool,
+    pub elements_selectable: bool,
+    /// When true (default), plain scroll wheel pans the canvas; when false, plain scroll zooms (if `zoom_on_scroll`).
+    pub pan_on_scroll: bool,
+    /// When true (default), scroll wheel zooming is enabled.
+    pub zoom_on_scroll: bool,
+    /// When true, left-dragging on empty canvas starts a box selection without requiring Shift.
+    pub selection_on_drag: bool,
+    /// Configurable key names that delete selected nodes/edges (default: `["backspace", "delete"]`).
+    pub delete_key_codes: Vec<SharedString>,
+    /// Optional viewport pan bounds `((min_x, min_y), (max_x, max_y))` in screen offset coordinates.
+    pub translate_extent: Option<((f32, f32), (f32, f32))>,
+    /// Optional node position bounds `((min_x, min_y), (max_x, max_y))` in flow coordinates.
+    pub node_extent: Option<((f32, f32), (f32, f32))>,
 }
 
 impl FlowState {
@@ -107,6 +123,15 @@ impl FlowState {
             highlight_connected_edges: true,
             delete_edge_on_drop: true,
             connection_mode: ConnectionMode::Strict,
+            nodes_draggable: true,
+            nodes_connectable: true,
+            elements_selectable: true,
+            pan_on_scroll: true,
+            zoom_on_scroll: true,
+            selection_on_drag: false,
+            delete_key_codes: vec!["backspace".into(), "delete".into()],
+            translate_extent: None,
+            node_extent: None,
         }
     }
 
@@ -287,13 +312,36 @@ impl FlowState {
         }
     }
 
-    /// Set the viewport, clamping zoom to min/max.
+    /// Set the viewport, clamping zoom to min/max and pan to `translate_extent`.
     pub fn set_viewport(&mut self, viewport: Viewport) {
+        let mut x = viewport.x;
+        let mut y = viewport.y;
+        if let Some(((min_x, min_y), (max_x, max_y))) = self.translate_extent {
+            x = x.clamp(min_x, max_x);
+            y = y.clamp(min_y, max_y);
+        }
         self.viewport = Viewport {
-            x: viewport.x,
-            y: viewport.y,
+            x,
+            y,
             zoom: viewport.zoom.clamp(self.min_zoom, self.max_zoom),
         };
+    }
+
+    /// Clamp a flow-space point to `node_extent` when configured.
+    pub fn clamp_node_position(&self, x: f32, y: f32) -> FlowPoint {
+        if let Some(((min_x, min_y), (max_x, max_y))) = self.node_extent {
+            FlowPoint::new(x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+        } else {
+            FlowPoint::new(x, y)
+        }
+    }
+
+    /// Clamp the current viewport pan offset to `translate_extent` when configured.
+    pub fn clamp_viewport_extent(&mut self) {
+        if let Some(((min_x, min_y), (max_x, max_y))) = self.translate_extent {
+            self.viewport.x = self.viewport.x.clamp(min_x, max_x);
+            self.viewport.y = self.viewport.y.clamp(min_y, max_y);
+        }
     }
 
     /// Register a resolved handle position (called during layout).
