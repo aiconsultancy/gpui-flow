@@ -593,3 +593,12 @@ pub enum FocusedElement {
     Node(NodeId),
     Edge(EdgeId),
 }
+
+/// Active smooth viewport pan/zoom transition (cubic ease-out).
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportTransition {
+    pub from: Viewport,
+    pub to: Viewport,
+    pub started_at: std::time::Instant,
+    pub duration_ms: u64,
+}

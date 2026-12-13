@@ -41,6 +41,8 @@ pub struct FlowState {
     pub context_menu: Option<ContextMenuState>,
     /// Currently keyboard-focused node or edge (Tab / Shift+Tab cycling).
     pub focused_element: Option<FocusedElement>,
+    /// Active smooth viewport transition (cubic ease-out).
+    pub viewport_transition: Option<ViewportTransition>,
     /// Optional radius (in flow pixels) for Proximity Auto-Connect while dragging.
     pub proximity_connect_radius: Option<f32>,
     /// Active `(source, target)` preview edge computed while dragging near a neighbor.
@@ -108,6 +110,7 @@ impl FlowState {
             helper_lines: HelperLines::default(),
             context_menu: None,
             focused_element: None,
+            viewport_transition: None,
             proximity_connect_radius: None,
             proximity_preview: None,
             undo_stack: Vec::new(),
@@ -1515,6 +1518,128 @@ impl FlowState {
     /// Clear active keyboard focus ring (`Escape`).
     pub fn clear_focus(&mut self) -> bool {
         self.focused_element.take().is_some()
+    }
+
+    /// Start a smooth cubic ease-out viewport transition toward `target`.
+    pub fn animate_viewport_to(&mut self, target: Viewport, duration_ms: u64) {
+        if duration_ms == 0 {
+            self.viewport_transition = None;
+            self.set_viewport(target);
+            return;
+        }
+        self.viewport_transition = Some(ViewportTransition {
+            from: self.viewport,
+            to: Viewport {
+                x: target.x,
+                y: target.y,
+                zoom: target.zoom.clamp(self.min_zoom, self.max_zoom),
+            },
+            started_at: std::time::Instant::now(),
+            duration_ms,
+        });
+    }
+
+    /// Advance any active viewport transition using cubic ease-out.
+    /// Returns `true` while the transition is still in progress.
+    pub fn step_viewport_transition(&mut self, now: std::time::Instant) -> bool {
+        let Some(tr) = self.viewport_transition else {
+            return false;
+        };
+        let elapsed_ms = now.saturating_duration_since(tr.started_at).as_secs_f32() * 1000.0;
+        let t = (elapsed_ms / (tr.duration_ms.max(1) as f32)).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let vp = Viewport {
+            x: tr.from.x + (tr.to.x - tr.from.x) * ease,
+            y: tr.from.y + (tr.to.y - tr.from.y) * ease,
+            zoom: tr.from.zoom + (tr.to.zoom - tr.from.zoom) * ease,
+        };
+        self.set_viewport(vp);
+        if t >= 1.0 {
+            self.viewport_transition = None;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Smoothly animate `fit_view` over `duration_ms` milliseconds.
+    pub fn fit_view_animated(
+        &mut self,
+        padding: f32,
+        container_width: f32,
+        container_height: f32,
+        duration_ms: u64,
+    ) {
+        let start = self.viewport;
+        self.fit_view(padding, container_width, container_height);
+        let target = self.viewport;
+        self.viewport = start;
+        self.animate_viewport_to(target, duration_ms);
+    }
+
+    /// Smoothly animate `fit_selection` over `duration_ms` milliseconds.
+    pub fn fit_selection_animated(
+        &mut self,
+        padding: f32,
+        container_width: f32,
+        container_height: f32,
+        duration_ms: u64,
+    ) -> bool {
+        let start = self.viewport;
+        if !self.fit_selection(padding, container_width, container_height) {
+            return false;
+        }
+        let target = self.viewport;
+        self.viewport = start;
+        self.animate_viewport_to(target, duration_ms);
+        true
+    }
+
+    /// Smoothly animate `focus_node` over `duration_ms` milliseconds.
+    pub fn focus_node_animated(
+        &mut self,
+        node_id: &NodeId,
+        target_zoom: f32,
+        container_width: f32,
+        container_height: f32,
+        duration_ms: u64,
+    ) -> bool {
+        let start = self.viewport;
+        if !self.focus_node(node_id, target_zoom, container_width, container_height) {
+            return false;
+        }
+        let target = self.viewport;
+        self.viewport = start;
+        self.animate_viewport_to(target, duration_ms);
+        true
+    }
+
+    /// Smoothly animate `zoom_in` over `duration_ms` milliseconds.
+    pub fn zoom_in_animated(
+        &mut self,
+        container_width: f32,
+        container_height: f32,
+        duration_ms: u64,
+    ) {
+        let start = self.viewport;
+        self.zoom_in(container_width, container_height);
+        let target = self.viewport;
+        self.viewport = start;
+        self.animate_viewport_to(target, duration_ms);
+    }
+
+    /// Smoothly animate `zoom_out` over `duration_ms` milliseconds.
+    pub fn zoom_out_animated(
+        &mut self,
+        container_width: f32,
+        container_height: f32,
+        duration_ms: u64,
+    ) {
+        let start = self.viewport;
+        self.zoom_out(container_width, container_height);
+        let target = self.viewport;
+        self.viewport = start;
+        self.animate_viewport_to(target, duration_ms);
     }
 }
 

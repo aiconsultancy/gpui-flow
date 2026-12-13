@@ -79,16 +79,18 @@ impl Render for Controls {
             .shadow_sm()
             .child(control_button("+", text, hover, false, active, {
                 move |_, _, cx| {
-                    state_zoom_in.update(cx, |state, _| {
-                        state.zoom_in(cw, ch);
+                    state_zoom_in.update(cx, |state, cx| {
+                        state.zoom_in_animated(cw, ch, 220);
+                        cx.notify();
                     });
                     cx.notify(entity_id);
                 }
             }))
             .child(control_button("\u{2212}", text, hover, false, active, {
                 move |_, _, cx| {
-                    state_zoom_out.update(cx, |state, _| {
-                        state.zoom_out(cw, ch);
+                    state_zoom_out.update(cx, |state, cx| {
+                        state.zoom_out_animated(cw, ch, 220);
+                        cx.notify();
                     });
                     cx.notify(entity_id);
                 }
@@ -96,8 +98,9 @@ impl Render for Controls {
             .child(div().h(px(1.0)).bg(gpui::rgb(border)).mx_1())
             .child(control_button("\u{2922}", text, hover, false, active, {
                 move |_, _, cx| {
-                    state_fit.update(cx, |state, _| {
-                        state.fit_view(40.0, cw, ch);
+                    state_fit.update(cx, |state, cx| {
+                        state.fit_view_animated(40.0, cw, ch, 260);
+                        cx.notify();
                     });
                     cx.notify(entity_id);
                 }

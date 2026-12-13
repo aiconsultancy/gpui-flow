@@ -928,6 +928,22 @@ impl Render for FlowGraph {
             cx.notify(); // triggers one immediate re-render
         }
 
+        // Advance any active smooth viewport pan/zoom transition at ~60fps
+        if self.state.read(cx).viewport_transition.is_some() {
+            let still_animating = self
+                .state
+                .update(cx, |s, _| s.step_viewport_transition(Instant::now()));
+            if still_animating {
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(16))
+                        .await;
+                    let _ = weak.update(cx, |_, cx| cx.notify());
+                })
+                .detach();
+            }
+        }
+
         let entity_id = cx.entity_id();
         let window_size = window.viewport_size();
         let win_w = window_size.width.as_f32();
