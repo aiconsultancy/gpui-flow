@@ -1340,6 +1340,125 @@ impl FlowState {
         out
     }
 
+    /// Rasterize the current visible graph into a standalone PNG image (RGB,
+    /// zero external dependencies) suitable for saving or sharing.
+    pub fn export_png(&self, dark_theme: bool) -> Vec<u8> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for node in &self.nodes {
+            if node.hidden {
+                continue;
+            }
+            let w = node
+                .width
+                .or_else(|| node.measured_width.map(|p| p.as_f32()))
+                .unwrap_or(160.0);
+            let h = node
+                .height
+                .or_else(|| node.measured_height.map(|p| p.as_f32()))
+                .unwrap_or(56.0);
+            min_x = min_x.min(node.position.x);
+            min_y = min_y.min(node.position.y);
+            max_x = max_x.max(node.position.x + w);
+            max_y = max_y.max(node.position.y + h);
+        }
+        if !min_x.is_finite() {
+            min_x = 0.0;
+            min_y = 0.0;
+            max_x = 400.0;
+            max_y = 240.0;
+        }
+        let pad = 36.0;
+        let ox = min_x - pad;
+        let oy = min_y - pad;
+        let width = ((max_x - min_x + pad * 2.0).ceil() as usize).clamp(120, 1600);
+        let height = ((max_y - min_y + pad * 2.0).ceil() as usize).clamp(80, 1200);
+        let scale_x = width as f32 / (max_x - min_x + pad * 2.0).max(1.0);
+        let scale_y = height as f32 / (max_y - min_y + pad * 2.0).max(1.0);
+        let scale = scale_x.min(scale_y).min(1.0);
+
+        let bg: [u8; 3] = if dark_theme { [0x16, 0x18, 0x1d] } else { [0xf8, 0xfa, 0xfc] };
+        let card_bg: [u8; 3] = if dark_theme { [0x22, 0x26, 0x2f] } else { [0xff, 0xff, 0xff] };
+        let card_border: [u8; 3] = if dark_theme { [0x47, 0x55, 0x69] } else { [0xcb, 0xd5, 0xe1] };
+        let default_edge: [u8; 3] = if dark_theme { [0x94, 0xa3, 0xb8] } else { [0x64, 0x74, 0x8b] };
+
+        let mut pixels = vec![0u8; width * height * 3];
+        for chunk in pixels.chunks_exact_mut(3) {
+            chunk.copy_from_slice(&bg);
+        }
+
+        let set_px = |buf: &mut [u8], x: i32, y: i32, rgb: [u8; 3]| {
+            if x >= 0 && y >= 0 && (x as usize) < width && (y as usize) < height {
+                let idx = ((y as usize) * width + (x as usize)) * 3;
+                buf[idx..idx + 3].copy_from_slice(&rgb);
+            }
+        };
+
+        // Draw edges
+        for edge in &self.edges {
+            if edge.hidden {
+                continue;
+            }
+            let (Some(src), Some(dst)) = (self.get_node(&edge.source), self.get_node(&edge.target))
+            else {
+                continue;
+            };
+            let sw = src.width.or_else(|| src.measured_width.map(|p| p.as_f32())).unwrap_or(160.0);
+            let sh = src.height.or_else(|| src.measured_height.map(|p| p.as_f32())).unwrap_or(56.0);
+            let dh = dst.height.or_else(|| dst.measured_height.map(|p| p.as_f32())).unwrap_or(56.0);
+            let x0 = ((src.position.x + sw - ox) * scale) as i32;
+            let y0 = ((src.position.y + sh * 0.5 - oy) * scale) as i32;
+            let x1 = ((dst.position.x - ox) * scale) as i32;
+            let y1 = ((dst.position.y + dh * 0.5 - oy) * scale) as i32;
+            let rgb = edge
+                .color
+                .map(|c| [((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8])
+                .unwrap_or(default_edge);
+
+            let steps = ((x1 - x0).abs().max((y1 - y0).abs())).max(1);
+            for i in 0..=steps {
+                let t = i as f32 / steps as f32;
+                let px_x = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
+                let px_y = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
+                for dy in 0..=1 {
+                    for dx in 0..=1 {
+                        set_px(&mut pixels, px_x + dx, px_y + dy, rgb);
+                    }
+                }
+            }
+        }
+
+        // Draw nodes
+        for node in &self.nodes {
+            if node.hidden {
+                continue;
+            }
+            let w = node.width.or_else(|| node.measured_width.map(|p| p.as_f32())).unwrap_or(160.0);
+            let h = node.height.or_else(|| node.measured_height.map(|p| p.as_f32())).unwrap_or(56.0);
+            let x0 = ((node.position.x - ox) * scale).round() as i32;
+            let y0 = ((node.position.y - oy) * scale).round() as i32;
+            let x1 = ((node.position.x + w - ox) * scale).round() as i32;
+            let y1 = ((node.position.y + h - oy) * scale).round() as i32;
+            let border = if node.selected {
+                [0x3b, 0x82, 0xf6]
+            } else {
+                node.stroke_color
+                    .map(|c| [((c >> 16) & 0xff) as u8, ((c >> 8) & 0xff) as u8, (c & 0xff) as u8])
+                    .unwrap_or(card_border)
+            };
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    let is_edge = x <= x0 + 1 || x >= x1 - 1 || y <= y0 + 1 || y >= y1 - 1;
+                    set_px(&mut pixels, x, y, if is_edge { border } else { card_bg });
+                }
+            }
+        }
+
+        encode_rgb_png(width as u32, height as u32, &pixels)
+    }
+
     /// Pan and zoom the viewport to frame only the currently selected visible
     /// nodes. Returns `false` if no visible nodes are selected.
     pub fn fit_selection(
@@ -1747,4 +1866,78 @@ fn escape_svg_text(input: &str) -> String {
         .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + b as u32) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((width as usize * 3 + 1) * height as usize);
+    let row_bytes = width as usize * 3;
+    for y in 0..height as usize {
+        raw.push(0u8); // filter type: None
+        raw.extend_from_slice(&rgb[y * row_bytes..(y + 1) * row_bytes]);
+    }
+
+    // Wrap raw scanlines in valid uncompressed zlib stored blocks
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut offset = 0usize;
+    while offset < raw.len() {
+        let len = (raw.len() - offset).min(65535);
+        let is_last = offset + len >= raw.len();
+        zlib.push(if is_last { 0x01 } else { 0x00 });
+        zlib.extend_from_slice(&(len as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(len as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw[offset..offset + len]);
+        offset += len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8); // bit depth
+    ihdr.push(2); // color type: truecolor RGB
+    ihdr.push(0); // compression
+    ihdr.push(0); // filter
+    ihdr.push(0); // interlace
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
 }
