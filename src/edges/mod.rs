@@ -176,16 +176,24 @@ pub fn paint_edges(
         };
 
         match edge.edge_type {
-            EdgeType::Bezier { curvature } => {
-                let bezier = get_bezier_path(
-                    sx,
-                    sy,
-                    source_handle_pos,
-                    tx,
-                    ty,
-                    target_handle_pos,
-                    curvature,
-                );
+            EdgeType::Bezier { .. } | EdgeType::SimpleBezier => {
+                let bezier = if matches!(edge.edge_type, EdgeType::SimpleBezier) {
+                    simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos)
+                } else {
+                    let curvature = match edge.edge_type {
+                        EdgeType::Bezier { curvature } => curvature,
+                        _ => 0.25,
+                    };
+                    get_bezier_path(
+                        sx,
+                        sy,
+                        source_handle_pos,
+                        tx,
+                        ty,
+                        target_handle_pos,
+                        curvature,
+                    )
+                };
 
                 if let Some(halo) = halo_color {
                     let mut halo_builder = PathBuilder::stroke(px(stroke + 6.0));
@@ -304,10 +312,11 @@ pub fn paint_edges(
                     color,
                 );
             }
-            EdgeType::SmoothStep {
-                border_radius,
-                offset,
-            } => {
+            EdgeType::SmoothStep { offset, .. } | EdgeType::Step { offset } => {
+                let border_radius = match edge.edge_type {
+                    EdgeType::SmoothStep { border_radius, .. } => border_radius,
+                    _ => 0.0,
+                };
                 let step = get_smooth_step_path(
                     sx,
                     sy,
@@ -708,7 +717,11 @@ pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option
             let bezier = get_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos, curvature);
             Some((bezier.label_x, bezier.label_y))
         }
-        EdgeType::Straight | EdgeType::SmoothStep { .. } => {
+        EdgeType::SimpleBezier => {
+            let bezier = simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos);
+            Some((bezier.label_x, bezier.label_y))
+        }
+        EdgeType::Straight | EdgeType::SmoothStep { .. } | EdgeType::Step { .. } => {
             let straight = get_straight_path(sx, sy, tx, ty);
             Some((straight.label_x, straight.label_y))
         }
@@ -748,7 +761,18 @@ pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Op
                     20,
                 )
             }
-            EdgeType::Straight | EdgeType::SmoothStep { .. } => {
+            EdgeType::SimpleBezier => {
+                let bezier = simple_bezier_path(sx, sy, source_handle_pos, tx, ty, target_handle_pos);
+                point_to_cubic_bezier_distance(
+                    mx, my,
+                    bezier.source.0, bezier.source.1,
+                    bezier.source_control.0, bezier.source_control.1,
+                    bezier.target_control.0, bezier.target_control.1,
+                    bezier.target.0, bezier.target.1,
+                    20,
+                )
+            }
+            EdgeType::Straight | EdgeType::SmoothStep { .. } | EdgeType::Step { .. } => {
                 point_to_segment_distance(mx, my, sx, sy, tx, ty)
             }
         };
@@ -773,6 +797,35 @@ fn point_to_segment_distance(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f3
     let proj_x = x1 + t * dx;
     let proj_y = y1 + t * dy;
     ((px - proj_x).powi(2) + (py - proj_y).powi(2)).sqrt()
+}
+
+/// Compute React Flow's `SimpleBezier` control points using axis midpoints.
+fn simple_bezier_path(
+    sx: f32,
+    sy: f32,
+    source_pos: HandlePosition,
+    tx: f32,
+    ty: f32,
+    target_pos: HandlePosition,
+) -> bezier::BezierPath {
+    let mid_x = (sx + tx) * 0.5;
+    let mid_y = (sy + ty) * 0.5;
+    let sc = match source_pos {
+        HandlePosition::Left | HandlePosition::Right => (mid_x, sy),
+        HandlePosition::Top | HandlePosition::Bottom => (sx, mid_y),
+    };
+    let tc = match target_pos {
+        HandlePosition::Left | HandlePosition::Right => (mid_x, ty),
+        HandlePosition::Top | HandlePosition::Bottom => (tx, mid_y),
+    };
+    bezier::BezierPath {
+        source: (sx, sy),
+        source_control: sc,
+        target_control: tc,
+        target: (tx, ty),
+        label_x: mid_x,
+        label_y: mid_y,
+    }
 }
 
 /// Approximate distance from point to cubic bezier by sampling.

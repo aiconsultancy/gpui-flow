@@ -43,6 +43,8 @@ pub struct HandleDef {
     pub position: HandlePosition,
     /// Whether this handle can accept/start connections. Default: true.
     pub is_connectable: bool,
+    /// Optional maximum number of edges allowed on this handle (React Flow Connection Limit).
+    pub max_connections: Option<usize>,
 }
 
 impl HandleDef {
@@ -52,6 +54,7 @@ impl HandleDef {
             handle_type: HandleType::Source,
             position,
             is_connectable: true,
+            max_connections: None,
         }
     }
 
@@ -61,6 +64,7 @@ impl HandleDef {
             handle_type: HandleType::Target,
             position,
             is_connectable: true,
+            max_connections: None,
         }
     }
 
@@ -73,6 +77,19 @@ impl HandleDef {
         self.id = Some(id.into());
         self
     }
+
+    pub fn max_connections(mut self, limit: usize) -> Self {
+        self.max_connections = Some(limit);
+        self
+    }
+}
+
+/// Controls whether handles only connect Source↔Target (`Strict`) or any-to-any (`Loose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConnectionMode {
+    #[default]
+    Strict,
+    Loose,
 }
 
 /// Background grid pattern style.
@@ -93,7 +110,11 @@ impl Default for BackgroundPattern {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EdgeType {
     Bezier { curvature: f32 },
+    /// Simplified cubic bezier using midpoint control points along the handle axis.
+    SimpleBezier,
     SmoothStep { border_radius: f32, offset: f32 },
+    /// Sharp 90° orthogonal step path (border radius = 0).
+    Step { offset: f32 },
     Straight,
 }
 

@@ -65,6 +65,8 @@ pub struct FlowState {
     pub highlight_connected_edges: bool,
     /// When true, dropping a reconnecting edge onto empty canvas deletes that edge (React Flow Delete Edge on Drop).
     pub delete_edge_on_drop: bool,
+    /// `Strict` requires Source↔Target; `Loose` allows connecting any handle types.
+    pub connection_mode: ConnectionMode,
 }
 
 impl FlowState {
@@ -104,6 +106,7 @@ impl FlowState {
             interactive: true,
             highlight_connected_edges: true,
             delete_edge_on_drop: true,
+            connection_mode: ConnectionMode::Strict,
         }
     }
 
@@ -434,6 +437,33 @@ impl FlowState {
             .collect()
     }
 
+    /// Count how many existing edges are attached to `(node_id, handle_id)`.
+    pub fn handle_connection_count(
+        &self,
+        node_id: &NodeId,
+        handle_id: &Option<SharedString>,
+    ) -> usize {
+        self.edges
+            .iter()
+            .filter(|e| {
+                (e.source == *node_id && e.source_handle == *handle_id)
+                    || (e.target == *node_id && e.target_handle == *handle_id)
+            })
+            .count()
+    }
+
+    /// Returns true if the specified handle on `node_id` has room for another edge.
+    fn handle_under_limit(&self, node_id: &NodeId, handle_id: &Option<SharedString>) -> bool {
+        let Some(node) = self.get_node(node_id) else {
+            return true;
+        };
+        let handle = node.handles.iter().find(|h| h.id == *handle_id);
+        let Some(limit) = handle.and_then(|h| h.max_connections) else {
+            return true;
+        };
+        self.handle_connection_count(node_id, handle_id) < limit
+    }
+
     /// Find the nearest valid handle to snap to during connection dragging.
     pub fn find_snap_target(
         &self,
@@ -454,12 +484,20 @@ impl FlowState {
             }
 
             for handle in &node.handles {
-                // Source→Target or Target→Source only
-                if handle.handle_type == draft.from_type {
+                // In Strict mode: Source→Target or Target→Source only.
+                if self.connection_mode == ConnectionMode::Strict
+                    && handle.handle_type == draft.from_type
+                {
                     continue;
                 }
                 // Check per-handle connectable flag
                 if !handle.is_connectable {
+                    continue;
+                }
+                // Check per-handle connection limit
+                if let Some(limit) = handle.max_connections
+                    && self.handle_connection_count(&node.id, &handle.id) >= limit
+                {
                     continue;
                 }
 
@@ -504,6 +542,13 @@ impl FlowState {
                 && e.target_handle == connection.target_handle
         });
         if duplicate {
+            return false;
+        }
+
+        // Respect per-handle connection limits on both source and target
+        if !self.handle_under_limit(&connection.source, &connection.source_handle)
+            || !self.handle_under_limit(&connection.target, &connection.target_handle)
+        {
             return false;
         }
 
