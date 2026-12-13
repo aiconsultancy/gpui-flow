@@ -174,6 +174,9 @@ pub struct FlowNode {
     pub max_height: Option<f32>,
     /// When true, Node Resizer preserves the node's initial aspect ratio.
     pub keep_aspect_ratio: bool,
+    /// Optional top header grip height (in screen pixels) that restricts dragging
+    /// to the top strip of the node (React Flow `dragHandle`).
+    pub drag_handle_height: Option<f32>,
     pub measured_width: Option<Pixels>,
     pub measured_height: Option<Pixels>,
 }
@@ -206,6 +209,7 @@ impl FlowNode {
             max_width: None,
             max_height: None,
             keep_aspect_ratio: false,
+            drag_handle_height: None,
             measured_width: None,
             measured_height: None,
         }
@@ -279,6 +283,17 @@ impl FlowNode {
     pub fn keep_aspect_ratio(mut self, keep: bool) -> Self {
         self.keep_aspect_ratio = keep;
         self
+    }
+
+    pub fn drag_handle_height(mut self, height: f32) -> Self {
+        self.drag_handle_height = Some(height);
+        self
+    }
+
+    /// Returns `true` if a pointer press at `local_y` pixels from the top of
+    /// this node is allowed to initiate dragging.
+    pub fn can_start_drag_at(&self, local_y: f32) -> bool {
+        self.draggable && self.drag_handle_height.is_none_or(|h| local_y >= 0.0 && local_y <= h)
     }
 }
 

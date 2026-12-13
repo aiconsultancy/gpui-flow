@@ -447,7 +447,9 @@ impl FlowGraph {
                         // Start drag — collect all selected nodes and their transitive Subflow descendants
                         let mut drag_ids: Vec<NodeId> = Vec::new();
                         if let Some(n) = state.get_node(&node_id) {
-                            if n.selected && n.draggable {
+                            let (_, node_screen_y) = state.viewport.flow_to_screen(n.position);
+                            let local_y = mouse_pos.y.as_f32() - node_screen_y;
+                            if n.selected && n.can_start_drag_at(local_y) {
                                 for node in &state.nodes {
                                     if node.selected && node.draggable {
                                         drag_ids.push(node.id.clone());
