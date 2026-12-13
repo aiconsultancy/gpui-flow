@@ -108,6 +108,13 @@ pub fn paint_edges(
         .as_ref()
         .and_then(|draft| draft.reconnecting_edge.as_ref());
 
+    let any_edge_selected = state.edges.iter().any(|e| !e.hidden && e.selected);
+    let any_node_selected = state
+        .nodes
+        .iter()
+        .any(|n| !n.hidden && n.z_index >= 0 && n.selected);
+    let highlight_mode = state.highlight_connected_edges && any_node_selected && !any_edge_selected;
+
     for edge in &state.edges {
         if edge.hidden {
             continue;
@@ -133,19 +140,37 @@ pub fn paint_edges(
             continue;
         }
 
+        let is_connected_to_selected = highlight_mode
+            && (state.get_node(&edge.source).is_some_and(|n| n.selected)
+                || state.get_node(&edge.target).is_some_and(|n| n.selected));
+        let is_dimmed = highlight_mode && !is_connected_to_selected && !edge.selected;
+
         let color_rgb = if edge.selected {
             selected_edge_color
         } else {
             edge.color.unwrap_or(default_edge_color)
         };
-        let color: Background = gpui::rgb(color_rgb).into();
-        let stroke = edge.stroke_width.unwrap_or(2.0) + if edge.selected { 1.0 } else { 0.0 };
+        let color: Background = if is_dimmed {
+            gpui::rgba((color_rgb << 8) | 0x4d).into()
+        } else {
+            gpui::rgb(color_rgb).into()
+        };
+        let stroke = edge.stroke_width.unwrap_or(2.0)
+            + if edge.selected {
+                1.0
+            } else if is_connected_to_selected {
+                0.8
+            } else {
+                0.0
+            };
         let is_dashed = edge.animated || edge.dashed;
         let phase = if edge.animated { anim_phase } else { 0.0 };
 
-        // Optional selection halo behind selected edges
+        // Optional selection halo behind selected or connected-path edges
         let halo_color: Option<Background> = if edge.selected {
             Some(gpui::rgba((color_rgb << 8) | 0x38).into())
+        } else if is_connected_to_selected {
+            Some(gpui::rgba((color_rgb << 8) | 0x2c).into())
         } else {
             None
         };

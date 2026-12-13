@@ -61,6 +61,8 @@ pub struct FlowState {
     pub connection_radius: f32,
     /// When false (locked via Controls), node dragging and new connections are disabled.
     pub interactive: bool,
+    /// When true, selecting node(s) highlights connected edges and subtly dims unrelated edges.
+    pub highlight_connected_edges: bool,
 }
 
 impl FlowState {
@@ -98,6 +100,7 @@ impl FlowState {
             snap_helper_lines: true,
             connection_radius: 20.0,
             interactive: true,
+            highlight_connected_edges: true,
         }
     }
 
