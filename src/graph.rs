@@ -396,6 +396,7 @@ impl FlowGraph {
                         if state.connecting.is_some()
                             || state.resize_state.is_some()
                             || !state.interactive
+                            || !state.nodes_draggable
                         {
                             return;
                         }
@@ -535,7 +536,7 @@ impl FlowGraph {
                             let (ox, oy) = origin.get();
                             let mouse_pos = Point::new(event.position.x - px(ox), event.position.y - px(oy));
                             state.update(cx, |state, _| {
-                                if !state.interactive {
+                                if !state.interactive || !state.nodes_connectable {
                                     return;
                                 }
                                 // Find handle center for the from_point
@@ -1294,6 +1295,9 @@ impl Render for FlowGraph {
                         let mx = mouse_pos.x.as_f32();
                         let my = mouse_pos.y.as_f32();
                         if let Some(edge_id) = edges::hit_test_edges(state, mx, my, 9.0) {
+                            if !state.elements_selectable {
+                                return;
+                            }
                             if !event.modifiers.platform {
                                 for n in &mut state.nodes {
                                     n.selected = false;
@@ -1308,8 +1312,10 @@ impl Render for FlowGraph {
                             return;
                         }
 
-                        // Shift+drag → start box selection
-                        if event.modifiers.shift {
+                        // Shift+drag (or plain drag when selection_on_drag is true) → start box selection
+                        if (event.modifiers.shift || state.selection_on_drag)
+                            && state.elements_selectable
+                        {
                             if !event.modifiers.platform {
                                 for n in &mut state.nodes {
                                     n.selected = false;
@@ -1473,8 +1479,9 @@ impl Render for FlowGraph {
                                     new_y = (new_y / gy).round() * gy;
                                 }
 
+                                let clamped = state.clamp_node_position(new_x, new_y);
                                 if let Some(node) = state.get_node_mut(node_id) {
-                                    node.position = FlowPoint::new(new_x, new_y);
+                                    node.position = clamped;
                                 }
                             }
                             if let Some(radius) = state.proximity_connect_radius {
@@ -1490,6 +1497,7 @@ impl Render for FlowGraph {
                         else if let Some(pan) = state.pan_drag {
                             state.viewport.x = pan.start_viewport.0 + (mx - pan.start_mouse.0);
                             state.viewport.y = pan.start_viewport.1 + (my - pan.start_mouse.1);
+                            state.clamp_viewport_extent();
                             changed = true;
                         }
                     });
@@ -1719,7 +1727,8 @@ impl Render for FlowGraph {
                         }
                     }
 
-                    if (key == "backspace" || key == "delete") && graph_focused {
+                    let is_delete_key = state_for_key.read(cx).delete_key_codes.iter().any(|k| k.as_ref() == key);
+                    if is_delete_key && graph_focused {
                         state_for_key.update(cx, |state, _| {
                             state.push_undo();
                             // Collect IDs of selected deletable nodes
@@ -1756,10 +1765,14 @@ impl Render for FlowGraph {
                     let (ox, oy) = origin.get();
                     let mouse_pos = Point::new(event.position.x - px(ox), event.position.y - px(oy));
 
-                    if event.modifiers.platform || event.modifiers.control {
-                        // Zoom towards mouse
-                        let zoom_delta = -delta.y.as_f32() * 0.01;
-                        state_for_scroll.update(cx, |state, _| {
+                    state_for_scroll.update(cx, |state, _| {
+                        let wants_zoom = if state.pan_on_scroll {
+                            event.modifiers.platform || event.modifiers.control
+                        } else {
+                            true
+                        };
+                        if wants_zoom && state.zoom_on_scroll {
+                            let zoom_delta = -delta.y.as_f32() * 0.01;
                             let old_zoom = state.viewport.zoom;
                             let new_zoom =
                                 (old_zoom + zoom_delta).clamp(state.min_zoom, state.max_zoom);
@@ -1770,14 +1783,13 @@ impl Render for FlowGraph {
                             state.viewport.y =
                                 my - (my - state.viewport.y) * (new_zoom / old_zoom);
                             state.viewport.zoom = new_zoom;
-                        });
-                    } else {
-                        // Pan
-                        state_for_scroll.update(cx, |state, _| {
+                            state.clamp_viewport_extent();
+                        } else if state.pan_on_scroll {
                             state.viewport.x += delta.x.as_f32();
                             state.viewport.y += delta.y.as_f32();
-                        });
-                    }
+                            state.clamp_viewport_extent();
+                        }
+                    });
 
                     cx.notify(entity_id);
                 }
