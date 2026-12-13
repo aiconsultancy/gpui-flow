@@ -126,6 +126,26 @@ impl FlowState {
         }
     }
 
+    /// Returns true if at least one undo entry is available.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns true if at least one redo entry is available.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Number of recorded undo history steps.
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// Number of recorded redo history steps.
+    pub fn redo_depth(&self) -> usize {
+        self.redo_stack.len()
+    }
+
     /// Undo the last operation. Returns true if undo was performed.
     pub fn undo(&mut self) -> bool {
         if let Some(entry) = self.undo_stack.pop() {
