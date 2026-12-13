@@ -12,6 +12,7 @@ use crate::types::*;
 
 type NodeRendererFn = Box<dyn Fn(&FlowNode, &mut Window, &mut App) -> AnyElement>;
 type NodeToolbarFn = Box<dyn Fn(&FlowNode, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
+type EdgeToolbarFn = Box<dyn Fn(&FlowEdge, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 type ContextMenuFn =
     Box<dyn Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 
@@ -25,6 +26,8 @@ pub struct FlowGraph {
     default_renderer: Option<NodeRendererFn>,
     /// Optional floating toolbar rendered above a single selected node (React Flow NodeToolbar).
     node_toolbar_renderer: Option<NodeToolbarFn>,
+    /// Optional floating toolbar rendered above a single selected edge midpoint (React Flow EdgeToolbar).
+    edge_toolbar_renderer: Option<EdgeToolbarFn>,
     /// Optional right-click context menu renderer for nodes and canvas background.
     context_menu_renderer: Option<ContextMenuFn>,
     /// Called when a new connection is completed.
@@ -61,6 +64,7 @@ impl FlowGraph {
             node_renderers: HashMap::new(),
             default_renderer: None,
             node_toolbar_renderer: None,
+            edge_toolbar_renderer: None,
             context_menu_renderer: None,
             on_connect: None,
             on_connect_end_on_pane: None,
@@ -103,6 +107,15 @@ impl FlowGraph {
         renderer: impl Fn(&FlowNode, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         self.node_toolbar_renderer = Some(Box::new(renderer));
+        self
+    }
+
+    /// Register a floating toolbar rendered above a single selected edge midpoint.
+    pub fn edge_toolbar(
+        mut self,
+        renderer: impl Fn(&FlowEdge, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement + 'static,
+    ) -> Self {
+        self.edge_toolbar_renderer = Some(Box::new(renderer));
         self
     }
 
@@ -1072,6 +1085,33 @@ impl Render for FlowGraph {
                                 .into_any_element(),
                         );
                     }
+                }
+            }
+        }
+
+        // Optional floating EdgeToolbar above a single selected edge midpoint
+        if !is_connecting {
+            if let Some(ref edge_toolbar_fn) = self.edge_toolbar_renderer {
+                let selected_edge_with_pos: Option<(FlowEdge, (f32, f32))> = {
+                    let state = self.state.read(cx);
+                    let mut selected = state.edges.iter().filter(|e| e.selected && !e.hidden);
+                    if let (Some(edge), None) = (selected.next(), selected.next()) {
+                        edges::compute_edge_label_position(state, edge)
+                            .map(|pos| (edge.clone(), pos))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((edge, (lx, ly))) = selected_edge_with_pos {
+                    let toolbar_content = edge_toolbar_fn(&edge, &self.state, window, cx);
+                    toolbar_elements.push(
+                        div()
+                            .absolute()
+                            .left(px(lx - 76.0))
+                            .top(px(ly - 42.0))
+                            .child(toolbar_content)
+                            .into_any_element(),
+                    );
                 }
             }
         }
