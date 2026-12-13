@@ -1525,8 +1525,18 @@ impl Render for FlowGraph {
                                             .into();
                                     state.add_edge_from_connection(&connection, edge_id);
                                 }
+                            } else if state.delete_edge_on_drop {
+                                if let Some(existing_id) = draft.reconnecting_edge {
+                                    let deletable = state
+                                        .edges
+                                        .iter()
+                                        .any(|e| e.id == existing_id && e.deletable);
+                                    if deletable {
+                                        state.push_undo();
+                                        state.edges.retain(|e| e.id != existing_id);
+                                    }
+                                }
                             }
-                            // else: connection cancelled (no snap target)
                             changed = true;
                         }
                         if state.resize_state.is_some() {

@@ -63,6 +63,8 @@ pub struct FlowState {
     pub interactive: bool,
     /// When true, selecting node(s) highlights connected edges and subtly dims unrelated edges.
     pub highlight_connected_edges: bool,
+    /// When true, dropping a reconnecting edge onto empty canvas deletes that edge (React Flow Delete Edge on Drop).
+    pub delete_edge_on_drop: bool,
 }
 
 impl FlowState {
@@ -101,6 +103,7 @@ impl FlowState {
             connection_radius: 20.0,
             interactive: true,
             highlight_connected_edges: true,
+            delete_edge_on_drop: true,
         }
     }
 
