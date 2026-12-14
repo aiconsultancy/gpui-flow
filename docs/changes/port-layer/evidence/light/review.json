@@ -1,0 +1,11 @@
+{
+  "title": "Webhook Trigger · light · 6×",
+  "panels": [
+    {
+      "image": "before.png"
+    },
+    {
+      "image": "after.png"
+    }
+  ]
+}
