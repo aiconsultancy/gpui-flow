@@ -788,6 +788,51 @@ mod remediation_tests {
             assert!(state.drag_state.is_none());
         }
     }
+
+    #[test]
+    fn alignment_zoom_edge_setters_and_intersections_preserve_invariants() {
+        let mut s = FlowState::new(
+            vec![
+                FlowNode::new("a", 50.0, 40.0).size(100.0, 50.0),
+                FlowNode::new("b", 120.0, 60.0).size(100.0, 50.0),
+                FlowNode::new("c", 400.0, 400.0).size(100.0, 50.0),
+            ],
+            vec![FlowEdge::new("e1", "a", "b")],
+        );
+        assert_eq!(s.get_intersecting_nodes(&"a".into()), vec!["b"]);
+        assert!(s.get_intersecting_nodes(&"c".into()).is_empty());
+
+        s.nodes[0].selected = true;
+        s.nodes[1].selected = true;
+        assert_eq!(s.align_selected_left(), 2);
+        assert_eq!(s.nodes[1].position.x, 50.0);
+        assert_eq!(s.align_selected_top(), 2);
+        assert_eq!(s.nodes[1].position.y, 40.0);
+        assert!(s.undo());
+        assert_eq!(s.nodes[1].position.y, 60.0);
+        assert!(s.redo());
+        assert_eq!(s.nodes[1].position.y, 40.0);
+
+        let before_zoom = s.viewport.zoom;
+        s.zoom_in(800.0, 600.0);
+        assert!(s.viewport.zoom > before_zoom);
+        s.zoom_out(800.0, 600.0);
+        assert!((s.viewport.zoom - before_zoom).abs() < 1e-4);
+
+        assert!(s.fit_selection_animated(24.0, 800.0, 600.0, 120));
+        assert!(s.viewport_transition.is_some());
+        assert!(s.focus_node_animated(&"c".into(), 1.2, 800.0, 600.0, 120));
+        assert!(s.viewport_transition.is_some());
+
+        assert!(s.set_edge_animated(&"e1".into(), true));
+        assert!(s.set_edge_particle(&"e1".into(), true));
+        assert!(s.set_edge_color(&"e1".into(), Some(0xff0000)));
+        assert!(s.set_edge_label(&"e1".into(), Some("hi".into())));
+        assert!(!s.set_edge_animated(&"missing".into(), true));
+        assert!(s.edges[0].animated && s.edges[0].particle);
+        assert_eq!(s.edges[0].color, Some(0xff0000));
+        assert_eq!(s.edges[0].label.as_deref(), Some("hi"));
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -965,17 +1010,20 @@ impl FlowState {
         }
     }
 
-    /// Push the current state onto the undo stack. Call before destructive operations.
-    pub fn push_undo(&mut self) {
-        self.end_gesture();
+    fn push_history(&mut self, entry: HistoryEntry) {
         self.history_cue = None;
-        self.undo_stack.push(self.snapshot());
-        // Clear redo stack on new action
+        self.undo_stack.push(entry);
         self.redo_stack.clear();
-        // Limit history size
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
         }
+    }
+
+    /// Push the current state onto the undo stack. Call before destructive operations.
+    pub fn push_undo(&mut self) {
+        self.end_gesture();
+        let snapshot = self.snapshot();
+        self.push_history(snapshot);
     }
 
     /// Record a document replacement, including the viewport in both directions.
@@ -1111,6 +1159,28 @@ impl FlowState {
         self.gesture_snapshot = None;
     }
 
+    fn clear_selection(&mut self) {
+        for node in &mut self.nodes {
+            node.selected = false;
+        }
+        for edge in &mut self.edges {
+            edge.selected = false;
+        }
+    }
+
+    fn expand_subflow_children(&self, ids: &mut Vec<NodeId>) {
+        let mut cursor = 0;
+        while cursor < ids.len() {
+            let parent = ids[cursor].clone();
+            cursor += 1;
+            for child in &self.nodes {
+                if child.parent_id.as_ref() == Some(&parent) && !ids.contains(&child.id) {
+                    ids.push(child.id.clone());
+                }
+            }
+        }
+    }
+
     pub(crate) fn start_node_drag(&mut self, id: &NodeId, multi: bool, mouse: (f32, f32)) {
         if !self.interactive || self.connecting.is_some() || self.resize_state.is_some() {
             return;
@@ -1123,12 +1193,7 @@ impl FlowState {
         let already_selected = node.selected;
         if selectable {
             if !multi && !already_selected {
-                for node in &mut self.nodes {
-                    node.selected = false;
-                }
-                for edge in &mut self.edges {
-                    edge.selected = false;
-                }
+                self.clear_selection();
             }
             let max_z = self
                 .nodes
@@ -1164,16 +1229,7 @@ impl FlowState {
         } else {
             vec![id.clone()]
         };
-        let mut cursor = 0;
-        while cursor < ids.len() {
-            let parent = ids[cursor].clone();
-            for child in &self.nodes {
-                if child.parent_id.as_ref() == Some(&parent) && !ids.contains(&child.id) {
-                    ids.push(child.id.clone());
-                }
-            }
-            cursor += 1;
-        }
+        self.expand_subflow_children(&mut ids);
         // Keep the grabbed node first, independent of document storage order.
         ids.retain(|candidate| candidate != id);
         ids.insert(0, id.clone());
@@ -1225,12 +1281,7 @@ impl FlowState {
                             || before.target_handle != after.target_handle
                     });
             if changed {
-                self.history_cue = None;
-                self.undo_stack.push(snapshot);
-                self.redo_stack.clear();
-                if self.undo_stack.len() > 100 {
-                    self.undo_stack.remove(0);
-                }
+                self.push_history(snapshot);
             }
         }
         self.gesture_active = false;
@@ -1387,38 +1438,38 @@ impl FlowState {
         self.redo_stack.len()
     }
 
+    fn step_history(&mut self, is_undo: bool) -> bool {
+        self.end_gesture();
+        let entry = if is_undo {
+            self.undo_stack.pop()
+        } else {
+            self.redo_stack.pop()
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        let label = if is_undo { "Undo" } else { "Redo" };
+        let cue = crate::history_cue::HistoryCue::between(self, &entry.nodes, &entry.edges, label);
+        let mut snapshot = self.snapshot();
+        snapshot.viewport = entry.viewport.map(|_| self.viewport);
+        if is_undo {
+            self.redo_stack.push(snapshot);
+        } else {
+            self.undo_stack.push(snapshot);
+        }
+        self.restore(entry);
+        self.history_cue = cue;
+        true
+    }
+
     /// Undo the last operation. Returns true if undo was performed.
     pub fn undo(&mut self) -> bool {
-        self.end_gesture();
-        if let Some(entry) = self.undo_stack.pop() {
-            let cue =
-                crate::history_cue::HistoryCue::between(self, &entry.nodes, &entry.edges, "Undo");
-            let mut snapshot = self.snapshot();
-            snapshot.viewport = entry.viewport.map(|_| self.viewport);
-            self.redo_stack.push(snapshot);
-            self.restore(entry);
-            self.history_cue = cue;
-            true
-        } else {
-            false
-        }
+        self.step_history(true)
     }
 
     /// Redo the last undone operation. Returns true if redo was performed.
     pub fn redo(&mut self) -> bool {
-        self.end_gesture();
-        if let Some(entry) = self.redo_stack.pop() {
-            let cue =
-                crate::history_cue::HistoryCue::between(self, &entry.nodes, &entry.edges, "Redo");
-            let mut snapshot = self.snapshot();
-            snapshot.viewport = entry.viewport.map(|_| self.viewport);
-            self.undo_stack.push(snapshot);
-            self.restore(entry);
-            self.history_cue = cue;
-            true
-        } else {
-            false
-        }
+        self.step_history(false)
     }
 
     /// Get a node by ID.
@@ -1644,9 +1695,7 @@ impl FlowState {
             (container_height - content_height * zoom) / 2.0 - (min_y - padding) * zoom;
     }
 
-    /// Zoom in by a step, centered on the container center.
-    pub fn zoom_in(&mut self, container_width: f32, container_height: f32) {
-        let factor = 1.2;
+    fn zoom_by(&mut self, factor: f32, container_width: f32, container_height: f32) {
         let cx = container_width / 2.0;
         let cy = container_height / 2.0;
         let old_zoom = self.viewport.zoom;
@@ -1656,16 +1705,14 @@ impl FlowState {
         self.viewport.zoom = new_zoom;
     }
 
+    /// Zoom in by a step, centered on the container center.
+    pub fn zoom_in(&mut self, container_width: f32, container_height: f32) {
+        self.zoom_by(1.2, container_width, container_height);
+    }
+
     /// Zoom out by a step, centered on the container center.
     pub fn zoom_out(&mut self, container_width: f32, container_height: f32) {
-        let factor = 1.0 / 1.2;
-        let cx = container_width / 2.0;
-        let cy = container_height / 2.0;
-        let old_zoom = self.viewport.zoom;
-        let new_zoom = (old_zoom * factor).clamp(self.min_zoom, self.max_zoom);
-        self.viewport.x = cx - (cx - self.viewport.x) * (new_zoom / old_zoom);
-        self.viewport.y = cy - (cy - self.viewport.y) * (new_zoom / old_zoom);
-        self.viewport.zoom = new_zoom;
+        self.zoom_by(1.0 / 1.2, container_width, container_height);
     }
 
     /// Center the viewport on a specific flow coordinate.
@@ -1894,7 +1941,7 @@ impl FlowState {
             }
 
             for handle in &node.handles {
-                let target = SnapTarget {
+                let mut target = SnapTarget {
                     node_id: node.id.clone(),
                     handle_id: handle.id.clone(),
                     handle_type: handle.handle_type,
@@ -1902,16 +1949,6 @@ impl FlowState {
                     point: (0.0, 0.0),
                 };
                 if !self.interactive_endpoints_valid(draft, &target) {
-                    continue;
-                }
-                // In Strict mode: Source→Target or Target→Source only.
-                if self.connection_mode == ConnectionMode::Strict
-                    && handle.handle_type == draft.from_type
-                {
-                    continue;
-                }
-                // Check per-handle connectable flag
-                if !handle.is_connectable {
                     continue;
                 }
                 let connection = if draft.from_type == HandleType::Source {
@@ -1936,24 +1973,15 @@ impl FlowState {
                 if let Some((hx, hy)) =
                     self.find_handle_center(&node.id, &handle.id, handle.position)
                 {
-                    let dx = mouse_x - hx;
-                    let dy = mouse_y - hy;
-                    let dist = (dx * dx + dy * dy).sqrt();
-
+                    let dist = (mouse_x - hx).hypot(mouse_y - hy);
                     // In easy_connect mode, hovering anywhere inside the target node's screen rect qualifies
                     let inside_node = if self.easy_connect {
                         let (nx, ny) = self.viewport.flow_to_screen(node.position);
-                        let nw = node
-                            .width
-                            .or_else(|| node.measured_width.map(|p| p.as_f32()))
-                            .unwrap_or(160.0)
-                            * self.viewport.zoom;
-                        let nh = node
-                            .height
-                            .or_else(|| node.measured_height.map(|p| p.as_f32()))
-                            .unwrap_or(56.0)
-                            * self.viewport.zoom;
-                        mouse_x >= nx && mouse_x <= nx + nw && mouse_y >= ny && mouse_y <= ny + nh
+                        let (w, h) = node.dimensions();
+                        mouse_x >= nx
+                            && mouse_x <= nx + w * self.viewport.zoom
+                            && mouse_y >= ny
+                            && mouse_y <= ny + h * self.viewport.zoom
                     } else {
                         false
                     };
@@ -1961,16 +1989,8 @@ impl FlowState {
                     if (dist <= radius || inside_node)
                         && best.as_ref().is_none_or(|(distance, _)| dist < *distance)
                     {
-                        best = Some((
-                            dist,
-                            SnapTarget {
-                                node_id: node.id.clone(),
-                                handle_id: handle.id.clone(),
-                                handle_type: handle.handle_type,
-                                position: handle.position,
-                                point: (hx, hy),
-                            },
-                        ));
+                        target.point = (hx, hy);
+                        best = Some((dist, target));
                     }
                 }
             }
@@ -2190,40 +2210,32 @@ impl FlowState {
         self.edges.iter_mut().find(|edge| edge.id == *id)
     }
 
-    /// Toggle marching-ant animation on an edge by id. Returns `true` if found.
-    pub fn set_edge_animated(&mut self, id: &EdgeId, animated: bool) -> bool {
+    fn edit_edge(&mut self, id: &EdgeId, edit: impl FnOnce(&mut FlowEdge)) -> bool {
         let Some(edge) = self.get_edge_mut(id) else {
             return false;
         };
-        edge.animated = animated;
+        edit(edge);
         true
+    }
+
+    /// Toggle marching-ant animation on an edge by id. Returns `true` if found.
+    pub fn set_edge_animated(&mut self, id: &EdgeId, animated: bool) -> bool {
+        self.edit_edge(id, |edge| edge.animated = animated)
     }
 
     /// Toggle animated pulse particle on an edge by id. Returns `true` if found.
     pub fn set_edge_particle(&mut self, id: &EdgeId, particle: bool) -> bool {
-        let Some(edge) = self.get_edge_mut(id) else {
-            return false;
-        };
-        edge.particle = particle;
-        true
+        self.edit_edge(id, |edge| edge.particle = particle)
     }
 
     /// Set the stroke color (or reset to theme default with `None`) on an edge by id.
     pub fn set_edge_color(&mut self, id: &EdgeId, color: Option<u32>) -> bool {
-        let Some(edge) = self.get_edge_mut(id) else {
-            return false;
-        };
-        edge.color = color;
-        true
+        self.edit_edge(id, |edge| edge.color = color)
     }
 
     /// Update the midpoint label of an edge by id.
     pub fn set_edge_label(&mut self, id: &EdgeId, label: Option<SharedString>) -> bool {
-        let Some(edge) = self.get_edge_mut(id) else {
-            return false;
-        };
-        edge.label = label;
-        true
+        self.edit_edge(id, |edge| edge.label = label)
     }
 
     /// Nudge all selected draggable nodes (and their transitive Subflow
@@ -2241,18 +2253,7 @@ impl FlowState {
         if moving_ids.is_empty() {
             return false;
         }
-
-        // Expand transitively to include descendants of any selected group node.
-        let mut cursor = 0;
-        while cursor < moving_ids.len() {
-            let parent = moving_ids[cursor].clone();
-            cursor += 1;
-            for node in &self.nodes {
-                if node.parent_id.as_ref() == Some(&parent) && !moving_ids.contains(&node.id) {
-                    moving_ids.push(node.id.clone());
-                }
-            }
-        }
+        self.expand_subflow_children(&mut moving_ids);
 
         let changes: Vec<(NodeId, FlowPoint)> = moving_ids
             .into_iter()
@@ -2313,12 +2314,7 @@ impl FlowState {
         let offset = 36.0 * (self.paste_count as f32);
 
         self.push_undo();
-        for node in &mut self.nodes {
-            node.selected = false;
-        }
-        for edge in &mut self.edges {
-            edge.selected = false;
-        }
+        self.clear_selection();
 
         let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
         let mut new_nodes: Vec<FlowNode> = Vec::with_capacity(self.clipboard_nodes.len());
@@ -2389,101 +2385,52 @@ impl FlowState {
         let Some(primary) = self.get_node(primary_id) else {
             return (proposed_x, proposed_y, HelperLines::default());
         };
-        let pw = primary
-            .width
-            .or_else(|| primary.measured_width.map(|p| p.as_f32()))
-            .unwrap_or(150.0);
-        let ph = primary
-            .height
-            .or_else(|| primary.measured_height.map(|p| p.as_f32()))
-            .unwrap_or(54.0);
-
-        let mut best_dx = f32::INFINITY;
-        let mut snap_x = proposed_x;
-        let mut guide_x: Option<f32> = None;
-        let mut retained_x = false;
-
-        let mut best_dy = f32::INFINITY;
-        let mut snap_y = proposed_y;
-        let mut guide_y: Option<f32> = None;
-        let mut retained_y = false;
-
-        for other in &self.nodes {
-            if other.hidden || other.z_index < 0 || dragged_ids.contains(&other.id) {
-                continue;
-            }
-            let ow = other
-                .width
-                .or_else(|| other.measured_width.map(|p| p.as_f32()))
-                .unwrap_or(150.0);
-            let oh = other
-                .height
-                .or_else(|| other.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(54.0);
-
-            // Vertical alignment candidates: left-left, center-center, right-right
-            let x_pairs = [
-                (proposed_x, other.position.x, other.position.x),
-                (
-                    proposed_x + pw * 0.5,
-                    other.position.x + ow * 0.5,
-                    other.position.x + ow * 0.5 - pw * 0.5,
-                ),
-                (
-                    proposed_x + pw,
-                    other.position.x + ow,
-                    other.position.x + ow - pw,
-                ),
-            ];
-            for (p_edge, o_edge, target_x) in x_pairs {
-                let dist = (p_edge - o_edge).abs();
-                let retained = self.helper_lines.vertical == Some(o_edge);
-                let radius = if retained { threshold * 1.5 } else { threshold };
-                if dist <= radius
-                    && ((retained && !retained_x) || (retained == retained_x && dist < best_dx))
-                {
-                    best_dx = dist;
-                    snap_x = target_x;
-                    guide_x = Some(o_edge);
-                    retained_x = retained;
-                }
-            }
-
-            // Horizontal alignment candidates: top-top, center-center, bottom-bottom
-            let y_pairs = [
-                (proposed_y, other.position.y, other.position.y),
-                (
-                    proposed_y + ph * 0.5,
-                    other.position.y + oh * 0.5,
-                    other.position.y + oh * 0.5 - ph * 0.5,
-                ),
-                (
-                    proposed_y + ph,
-                    other.position.y + oh,
-                    other.position.y + oh - ph,
-                ),
-            ];
-            for (p_edge, o_edge, target_y) in y_pairs {
-                let dist = (p_edge - o_edge).abs();
-                let retained = self.helper_lines.horizontal == Some(o_edge);
-                let radius = if retained { threshold * 1.5 } else { threshold };
-                if dist <= radius
-                    && ((retained && !retained_y) || (retained == retained_y && dist < best_dy))
-                {
-                    best_dy = dist;
-                    snap_y = target_y;
-                    guide_y = Some(o_edge);
-                    retained_y = retained;
-                }
-            }
-        }
-
-        let mut spacing = [None; 4];
+        let (pw, ph) = primary.dimensions_or(150.0, 54.0);
         let others: Vec<_> = self
             .nodes
             .iter()
             .filter(|node| !node.hidden && node.z_index >= 0 && !dragged_ids.contains(&node.id))
             .collect();
+
+        let snap_axis = |proposed: f32,
+                         size: f32,
+                         previous: Option<f32>,
+                         extract: fn(&FlowNode) -> (f32, f32)| {
+            let mut best_dist = f32::INFINITY;
+            let mut snapped = proposed;
+            let mut guide = None;
+            let mut retained_hit = false;
+            for other in &others {
+                let (o_pos, o_size) = extract(other);
+                for frac in [0.0, 0.5, 1.0] {
+                    let o_edge = o_pos + o_size * frac;
+                    let dist = (proposed + size * frac - o_edge).abs();
+                    let retained = previous == Some(o_edge);
+                    let radius = threshold * if retained { 1.5 } else { 1.0 };
+                    if dist <= radius
+                        && ((retained && !retained_hit)
+                            || (retained == retained_hit && dist < best_dist))
+                    {
+                        best_dist = dist;
+                        snapped = o_edge - size * frac;
+                        guide = Some(o_edge);
+                        retained_hit = retained;
+                    }
+                }
+            }
+            (best_dist, snapped, guide, retained_hit)
+        };
+
+        let (best_dx, mut snap_x, mut guide_x, retained_x) =
+            snap_axis(proposed_x, pw, self.helper_lines.vertical, |n| {
+                (n.position.x, n.dimensions_or(150.0, 54.0).0)
+            });
+        let (best_dy, mut snap_y, mut guide_y, retained_y) =
+            snap_axis(proposed_y, ph, self.helper_lines.horizontal, |n| {
+                (n.position.y, n.dimensions_or(150.0, 54.0).1)
+            });
+
+        let mut spacing = [None; 4];
         for horizontal in [true, false] {
             let (p, size, cross, cross_size, index) = if horizontal {
                 (proposed_x, pw, proposed_y, ph, 0)
@@ -2680,14 +2627,7 @@ impl FlowState {
         radius: f32,
     ) -> Option<(NodeId, NodeId)> {
         let dragged = self.get_node(dragged_id)?;
-        let dw = dragged
-            .width
-            .or_else(|| dragged.measured_width.map(|p| p.as_f32()))
-            .unwrap_or(150.0);
-        let dh = dragged
-            .height
-            .or_else(|| dragged.measured_height.map(|p| p.as_f32()))
-            .unwrap_or(54.0);
+        let (dw, dh) = dragged.dimensions_or(150.0, 54.0);
         let dcx = dragged.position.x + dw * 0.5;
         let dcy = dragged.position.y + dh * 0.5;
 
@@ -2703,14 +2643,7 @@ impl FlowState {
             if already_connected {
                 continue;
             }
-            let ow = other
-                .width
-                .or_else(|| other.measured_width.map(|p| p.as_f32()))
-                .unwrap_or(150.0);
-            let oh = other
-                .height
-                .or_else(|| other.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(54.0);
+            let (ow, oh) = other.dimensions_or(150.0, 54.0);
             let ocx = other.position.x + ow * 0.5;
             let ocy = other.position.y + oh * 0.5;
 
@@ -2745,14 +2678,7 @@ impl FlowState {
         let Some(node) = self.get_node(node_id) else {
             return false;
         };
-        let w = node
-            .width
-            .or_else(|| node.measured_width.map(|p| p.as_f32()))
-            .unwrap_or(150.0);
-        let h = node
-            .height
-            .or_else(|| node.measured_height.map(|p| p.as_f32()))
-            .unwrap_or(54.0);
+        let (w, h) = node.dimensions_or(150.0, 54.0);
         let cx_flow = node.position.x + w * 0.5;
         let cy_flow = node.position.y + h * 0.5;
 
@@ -2767,72 +2693,58 @@ impl FlowState {
         true
     }
 
-    /// Align all selected draggable foreground nodes to their minimum X coordinate.
-    pub fn align_selected_left(&mut self) -> usize {
+    fn is_alignable(node: &FlowNode) -> bool {
+        node.selected && node.draggable && !node.hidden && node.z_index >= 0
+    }
+
+    fn align_selected_axis(&mut self, horizontal: bool) -> usize {
         if !self.interactive || !self.nodes_draggable {
             return 0;
         }
-        let min_x = self
+        let coord = |n: &FlowNode| {
+            if horizontal {
+                n.position.x
+            } else {
+                n.position.y
+            }
+        };
+        let min_val = self
             .nodes
             .iter()
-            .filter(|n| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
-            .map(|n| n.position.x)
+            .filter(|n| Self::is_alignable(n))
+            .map(coord)
             .fold(f32::INFINITY, f32::min);
-        if !min_x.is_finite() {
-            return 0;
-        }
-        if !self.nodes.iter().any(|node| {
-            node.selected
-                && node.draggable
-                && !node.hidden
-                && node.z_index >= 0
-                && node.position.x != min_x
-        }) {
+        if !min_val.is_finite()
+            || !self
+                .nodes
+                .iter()
+                .any(|n| Self::is_alignable(n) && coord(n) != min_val)
+        {
             return 0;
         }
         self.push_undo();
         let mut count = 0;
         for node in &mut self.nodes {
-            if node.selected && node.draggable && !node.hidden && node.z_index >= 0 {
-                node.position.x = min_x;
+            if Self::is_alignable(node) {
+                if horizontal {
+                    node.position.x = min_val;
+                } else {
+                    node.position.y = min_val;
+                }
                 count += 1;
             }
         }
         count
     }
 
+    /// Align all selected draggable foreground nodes to their minimum X coordinate.
+    pub fn align_selected_left(&mut self) -> usize {
+        self.align_selected_axis(true)
+    }
+
     /// Align all selected draggable foreground nodes to their minimum Y coordinate.
     pub fn align_selected_top(&mut self) -> usize {
-        if !self.interactive || !self.nodes_draggable {
-            return 0;
-        }
-        let min_y = self
-            .nodes
-            .iter()
-            .filter(|n| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
-            .map(|n| n.position.y)
-            .fold(f32::INFINITY, f32::min);
-        if !min_y.is_finite() {
-            return 0;
-        }
-        if !self.nodes.iter().any(|node| {
-            node.selected
-                && node.draggable
-                && !node.hidden
-                && node.z_index >= 0
-                && node.position.y != min_y
-        }) {
-            return 0;
-        }
-        self.push_undo();
-        let mut count = 0;
-        for node in &mut self.nodes {
-            if node.selected && node.draggable && !node.hidden && node.z_index >= 0 {
-                node.position.y = min_y;
-                count += 1;
-            }
-        }
-        count
+        self.align_selected_axis(false)
     }
 
     /// Align the selection and equalize gaps in one undoable edit. Expand
@@ -2931,14 +2843,7 @@ impl FlowState {
             if !node.selected || node.hidden {
                 continue;
             }
-            let w = node
-                .width
-                .or_else(|| node.measured_width.map(|p| p.as_f32()))
-                .unwrap_or(160.0);
-            let h = node
-                .height
-                .or_else(|| node.measured_height.map(|p| p.as_f32()))
-                .unwrap_or(56.0);
+            let (w, h) = node.dimensions();
             min_x = min_x.min(node.position.x);
             min_y = min_y.min(node.position.y);
             max_x = max_x.max(node.position.x + w);
@@ -3165,6 +3070,21 @@ impl FlowState {
         }
     }
 
+    fn animate_viewport_change(
+        &mut self,
+        duration_ms: u64,
+        apply: impl FnOnce(&mut Self) -> bool,
+    ) -> bool {
+        let start = self.viewport;
+        if !apply(self) {
+            return false;
+        }
+        let target = self.viewport;
+        self.viewport = start;
+        self.animate_viewport_to(target, duration_ms);
+        true
+    }
+
     /// Smoothly animate `fit_view` over `duration_ms` milliseconds.
     pub fn fit_view_animated(
         &mut self,
@@ -3173,11 +3093,10 @@ impl FlowState {
         container_height: f32,
         duration_ms: u64,
     ) {
-        let start = self.viewport;
-        self.fit_view(padding, container_width, container_height);
-        let target = self.viewport;
-        self.viewport = start;
-        self.animate_viewport_to(target, duration_ms);
+        self.animate_viewport_change(duration_ms, |s| {
+            s.fit_view(padding, container_width, container_height);
+            true
+        });
     }
 
     /// Smoothly animate `fit_selection` over `duration_ms` milliseconds.
@@ -3188,14 +3107,9 @@ impl FlowState {
         container_height: f32,
         duration_ms: u64,
     ) -> bool {
-        let start = self.viewport;
-        if !self.fit_selection(padding, container_width, container_height) {
-            return false;
-        }
-        let target = self.viewport;
-        self.viewport = start;
-        self.animate_viewport_to(target, duration_ms);
-        true
+        self.animate_viewport_change(duration_ms, |s| {
+            s.fit_selection(padding, container_width, container_height)
+        })
     }
 
     /// Smoothly animate `focus_node` over `duration_ms` milliseconds.
@@ -3207,14 +3121,9 @@ impl FlowState {
         container_height: f32,
         duration_ms: u64,
     ) -> bool {
-        let start = self.viewport;
-        if !self.focus_node(node_id, container_width, container_height, target_zoom) {
-            return false;
-        }
-        let target = self.viewport;
-        self.viewport = start;
-        self.animate_viewport_to(target, duration_ms);
-        true
+        self.animate_viewport_change(duration_ms, |s| {
+            s.focus_node(node_id, container_width, container_height, target_zoom)
+        })
     }
 
     /// Smoothly animate `zoom_in` over `duration_ms` milliseconds.
@@ -3224,11 +3133,10 @@ impl FlowState {
         container_height: f32,
         duration_ms: u64,
     ) {
-        let start = self.viewport;
-        self.zoom_in(container_width, container_height);
-        let target = self.viewport;
-        self.viewport = start;
-        self.animate_viewport_to(target, duration_ms);
+        self.animate_viewport_change(duration_ms, |s| {
+            s.zoom_in(container_width, container_height);
+            true
+        });
     }
 
     /// Smoothly animate `zoom_out` over `duration_ms` milliseconds.
@@ -3238,11 +3146,10 @@ impl FlowState {
         container_height: f32,
         duration_ms: u64,
     ) {
-        let start = self.viewport;
-        self.zoom_out(container_width, container_height);
-        let target = self.viewport;
-        self.viewport = start;
-        self.animate_viewport_to(target, duration_ms);
+        self.animate_viewport_change(duration_ms, |s| {
+            s.zoom_out(container_width, container_height);
+            true
+        });
     }
 
     /// Append an editable bend waypoint (in flow coordinates) to an edge.
@@ -3286,39 +3193,9 @@ impl FlowState {
         let Some(target) = self.get_node(node_id) else {
             return Vec::new();
         };
-        let tw = target
-            .width
-            .or_else(|| target.measured_width.map(|p| p.as_f32()))
-            .unwrap_or(160.0);
-        let th = target
-            .height
-            .or_else(|| target.measured_height.map(|p| p.as_f32()))
-            .unwrap_or(56.0);
-        let tx1 = target.position.x;
-        let ty1 = target.position.y;
-        let tx2 = tx1 + tw;
-        let ty2 = ty1 + th;
-
         self.nodes
             .iter()
-            .filter(|n| {
-                if n.hidden || n.z_index < 0 || n.id == *node_id {
-                    return false;
-                }
-                let nw = n
-                    .width
-                    .or_else(|| n.measured_width.map(|p| p.as_f32()))
-                    .unwrap_or(160.0);
-                let nh = n
-                    .height
-                    .or_else(|| n.measured_height.map(|p| p.as_f32()))
-                    .unwrap_or(56.0);
-                let nx1 = n.position.x;
-                let ny1 = n.position.y;
-                let nx2 = nx1 + nw;
-                let ny2 = ny1 + nh;
-                tx1 < nx2 && tx2 > nx1 && ty1 < ny2 && ty2 > ny1
-            })
+            .filter(|n| !n.hidden && n.z_index >= 0 && n.id != *node_id && target.intersects(n))
             .map(|n| n.id.clone())
             .collect()
     }
