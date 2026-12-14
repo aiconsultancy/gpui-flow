@@ -20,6 +20,35 @@ type ContextMenuFn =
     Box<dyn Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 type ViewportPortalFn = Box<dyn Fn(&Viewport, &mut Window, &mut App) -> AnyElement>;
 
+fn local_point(origin: &Cell<(f32, f32)>, pos: Point<gpui::Pixels>) -> (f32, f32) {
+    let (ox, oy) = origin.get();
+    (pos.x.as_f32() - ox, pos.y.as_f32() - oy)
+}
+
+#[allow(clippy::type_complexity)]
+fn finish_connection(
+    state: &mut FlowState,
+    draft: &ConnectionDraft,
+    target: &SnapTarget,
+    validator: Option<&(dyn Fn(&Connection, &FlowState) -> bool + 'static)>,
+    observer: Option<&(dyn Fn(&Connection, &FlowState) + 'static)>,
+    on_connect: Option<&dyn Fn(&Connection, &EdgeId, &mut FlowState)>,
+) -> bool {
+    if state.connection_eligibility(draft, target, None).is_err() {
+        return false;
+    }
+    let connection = crate::connection_preview::connection_for(draft, target);
+    if let Some(observer) = observer {
+        observer(&connection, state);
+    }
+    state.complete_connection(
+        &connection,
+        draft.reconnecting_edge.as_ref(),
+        validator,
+        on_connect,
+    )
+}
+
 fn settle(element: Div, id: SharedString, reduced: bool) -> AnyElement {
     if reduced {
         return element.into_any_element();
@@ -327,7 +356,6 @@ impl FlowGraph {
         viewport: &Viewport,
         is_connecting: bool,
         is_intersecting: bool,
-        snap_node_id: Option<&NodeId>,
         entity_id: EntityId,
         window: &mut Window,
         cx: &mut App,
@@ -373,7 +401,6 @@ impl FlowGraph {
                 node_h * viewport.zoom,
                 &state,
                 is_connecting,
-                snap_node_id,
                 node_bg,
                 node_border,
                 entity_id,
@@ -458,9 +485,7 @@ impl FlowGraph {
                     .justify_center()
                     .cursor(CursorStyle::ResizeUpLeftDownRight)
                     .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
-                        let (ox, oy) = origin_resize.get();
-                        let mx = event.position.x.as_f32() - ox;
-                        let my = event.position.y.as_f32() - oy;
+                        let origin_mouse = local_point(&origin_resize, event.position);
                         state_resize.update(cx, |state, _| {
                             if !state.interactive {
                                 return;
@@ -470,7 +495,7 @@ impl FlowGraph {
                             state.pan_drag = None;
                             state.resize_state = Some(ResizeState {
                                 node_id: nid_resize.clone(),
-                                origin_mouse: (mx, my),
+                                origin_mouse,
                                 origin_size: (cur_w, cur_h),
                             });
                         });
@@ -573,9 +598,7 @@ impl FlowGraph {
                 let state = state.clone();
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
-                    let (ox, oy) = origin.get();
-                    let mx = event.position.x.as_f32() - ox;
-                    let my = event.position.y.as_f32() - oy;
+                    let screen_pos = local_point(&origin, event.position);
                     state.update(cx, |state, _| {
                         if !state.elements_selectable {
                             return;
@@ -587,7 +610,7 @@ impl FlowGraph {
                             e.selected = false;
                         }
                         state.context_menu = Some(ContextMenuState {
-                            screen_pos: (mx, my),
+                            screen_pos,
                             node_id: Some(node_id.clone()),
                         });
                     });
@@ -600,17 +623,9 @@ impl FlowGraph {
                 let state = state.clone();
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
-                    let multi = event.modifiers.platform;
-                    let (ox, oy) = origin.get();
-                    let mouse_pos =
-                        Point::new(event.position.x - px(ox), event.position.y - px(oy));
-
+                    let pos = local_point(&origin, event.position);
                     state.update(cx, |state, _| {
-                        state.start_node_drag(
-                            &node_id,
-                            multi,
-                            (mouse_pos.x.as_f32(), mouse_pos.y.as_f32()),
-                        );
+                        state.start_node_drag(&node_id, event.modifiers.platform, pos);
                     });
                 }
             })
@@ -641,7 +656,6 @@ impl FlowGraph {
         node_h: f32,
         state: &Entity<FlowState>,
         is_connecting: bool,
-        _snap_node_id: Option<&NodeId>,
         default_bg: u32,
         default_border: u32,
         entity_id: EntityId,
@@ -732,16 +746,16 @@ impl FlowGraph {
                     .cursor(CursorStyle::Crosshair)
                     .flex_shrink_0();
 
+                let type_label = match handle_type {
+                    HandleType::Source => "Output",
+                    HandleType::Target => "Input",
+                };
                 let container = div()
                     .id(ElementId::Integer(i as u64))
                     .group(SharedString::from(format!("port-{}-{i}", node_id)))
                     .role(gpui::Role::Button)
                     .aria_label(SharedString::from(format!(
-                        "{} {}",
-                        match handle_type {
-                            HandleType::Source => "Output",
-                            HandleType::Target => "Input",
-                        },
+                        "{type_label} {}",
                         handle_id.as_ref().map_or("port", |id| id.as_ref()),
                     )))
                     .absolute()
@@ -756,17 +770,14 @@ impl FlowGraph {
                         let origin = self.canvas_origin.clone();
                         move |event, _window, cx| {
                             cx.stop_propagation();
-                            let (ox, oy) = origin.get();
-                            let mouse_pos =
-                                Point::new(event.position.x - px(ox), event.position.y - px(oy));
+                            let to_point = local_point(&origin, event.position);
                             state.update(cx, |state, _| {
                                 if !state.can_start_connection(&node_id, &handle_id, handle_type) {
                                     return;
                                 }
-                                // Find handle center for the from_point
                                 let from_point = state
                                     .find_handle_center(&node_id, &handle_id, handle_position)
-                                    .unwrap_or((mouse_pos.x.as_f32(), mouse_pos.y.as_f32()));
+                                    .unwrap_or(to_point);
 
                                 state.connecting = Some(ConnectionDraft {
                                     from_node: node_id.clone(),
@@ -774,7 +785,7 @@ impl FlowGraph {
                                     from_type: handle_type,
                                     from_position: handle_position,
                                     from_point,
-                                    to_point: (mouse_pos.x.as_f32(), mouse_pos.y.as_f32()),
+                                    to_point,
                                     snap_target: None,
                                     reconnecting_edge: None,
                                 });
@@ -806,20 +817,12 @@ impl FlowGraph {
                                         position: handle_position,
                                         point: (0.0, 0.0),
                                     };
-                                    if state.connection_eligibility(&draft, &target, None).is_err()
-                                    {
-                                        return;
-                                    }
-                                    let connection =
-                                        crate::connection_preview::connection_for(&draft, &target);
-                                    if let Some(observer) = &observer {
-                                        observer(&connection, state);
-                                    }
-
-                                    if state.complete_connection(
-                                        &connection,
-                                        draft.reconnecting_edge.as_ref(),
+                                    if finish_connection(
+                                        state,
+                                        &draft,
+                                        &target,
                                         validator.as_deref(),
+                                        observer.as_deref(),
                                         on_connect.as_deref(),
                                     ) {
                                         state_cx.notify();
@@ -842,13 +845,9 @@ impl FlowGraph {
                     }
                 };
 
-                let label = handle_id.as_ref().map_or_else(
-                    || match handle_type {
-                        HandleType::Source => "Output".to_string(),
-                        HandleType::Target => "Input".to_string(),
-                    },
-                    |id| id.to_string(),
-                );
+                let label = handle_id
+                    .as_ref()
+                    .map_or_else(|| type_label.to_string(), |id| id.to_string());
                 let port_label = div()
                     .absolute()
                     .when(handle_position == HandlePosition::Left, |el| {
@@ -1138,7 +1137,6 @@ impl Render for FlowGraph {
             viewport,
             is_panning,
             is_connecting,
-            snap_node_id,
             connecting_draft,
             selection_box,
             visible_nodes,
@@ -1152,11 +1150,6 @@ impl Render for FlowGraph {
             let viewport = state.viewport;
             let is_panning = state.pan_drag.is_some();
             let is_connecting = state.connecting.is_some();
-            let snap_node_id = state
-                .connecting
-                .as_ref()
-                .and_then(|d| d.snap_target.as_ref())
-                .map(|t| t.node_id.clone());
             let connecting_draft = state.connecting.clone();
             let selection_box = state.selection_box;
 
@@ -1353,7 +1346,6 @@ impl Render for FlowGraph {
                 viewport,
                 is_panning,
                 is_connecting,
-                snap_node_id,
                 connecting_draft,
                 selection_box,
                 visible_nodes,
@@ -1497,7 +1489,6 @@ impl Render for FlowGraph {
                 &viewport,
                 is_connecting,
                 intersecting_nodes.contains(&node.id),
-                snap_node_id.as_ref(),
                 entity_id,
                 window,
                 cx,
@@ -1629,9 +1620,7 @@ impl Render for FlowGraph {
                     .justify_center()
                     .cursor(CursorStyle::Crosshair)
                     .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
-                        let (ox, oy) = origin_ref.get();
-                        let mx = event.position.x.as_f32() - ox;
-                        let my = event.position.y.as_f32() - oy;
+                        let to_point = local_point(&origin_ref, event.position);
                         state_ref.update(cx, |state, _| {
                             if !state.interactive || !state.nodes_connectable {
                                 return;
@@ -1642,7 +1631,7 @@ impl Render for FlowGraph {
                                 from_type: fixed_type,
                                 from_position: fixed_pos,
                                 from_point: fixed_pt,
-                                to_point: (mx, my),
+                                to_point,
                                 snap_target: None,
                                 reconnecting_edge: Some(edge_id.clone()),
                             });
@@ -1880,12 +1869,10 @@ impl Render for FlowGraph {
             .on_mouse_down(MouseButton::Right, {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
-                    let (ox, oy) = origin.get();
-                    let mx = event.position.x.as_f32() - ox;
-                    let my = event.position.y.as_f32() - oy;
+                    let screen_pos = local_point(&origin, event.position);
                     state_for_right_click.update(cx, |state, _| {
                         state.context_menu = Some(ContextMenuState {
-                            screen_pos: (mx, my),
+                            screen_pos,
                             node_id: None,
                         });
                     });
@@ -1906,9 +1893,7 @@ impl Render for FlowGraph {
             .on_mouse_down(MouseButton::Left, {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
-                    let (ox, oy) = origin.get();
-                    let mouse_pos =
-                        Point::new(event.position.x - px(ox), event.position.y - px(oy));
+                    let (mx, my) = local_point(&origin, event.position);
                     state_for_mouse_down.update(cx, |state, _| {
                         state.viewport_transition = None;
                         state.context_menu = None;
@@ -1921,8 +1906,6 @@ impl Render for FlowGraph {
                         }
 
                         // Try edge hit testing (generous 9px click tolerance)
-                        let mx = mouse_pos.x.as_f32();
-                        let my = mouse_pos.y.as_f32();
                         if let Some(edge_id) = edges::hit_test_edges(state, mx, my, 9.0) {
                             if !state.elements_selectable {
                                 return;
@@ -1962,9 +1945,7 @@ impl Render for FlowGraph {
                 let origin = self.canvas_origin.clone();
                 let hovered_edge = self.hovered_edge.clone();
                 move |event, _window, cx| {
-                    let (ox, oy) = origin.get();
-                    let mx = event.position.x.as_f32() - ox;
-                    let my = event.position.y.as_f32() - oy;
+                    let (mx, my) = local_point(&origin, event.position);
 
                     let mut changed = false;
 
@@ -2105,53 +2086,37 @@ impl Render for FlowGraph {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
                     let mut changed = false;
-                    let (ox, oy) = origin.get();
-                    let (mx, my) = (
-                        event.position.x.as_f32() - ox,
-                        event.position.y.as_f32() - oy,
-                    );
+                    let (mx, my) = local_point(&origin, event.position);
 
                     state_for_mouse_up.update(cx, |state, state_cx| {
                         let mut topology_changed = false;
-                        if state.selection_box.is_some() {
-                            state.selection_box = None;
-                            changed = true;
-                        }
+                        changed |= state.selection_box.take().is_some();
                         if let Some(mut draft) = state.connecting.take() {
                             draft.to_point = (mx, my);
                             draft.snap_target = state.connection_candidate(&draft, mx, my);
                             let on_pane = !state.connection_target_at_screen_point(mx, my);
                             if let Some(ref snap) = draft.snap_target {
-                                let eligible =
-                                    state.connection_eligibility(&draft, snap, None).is_ok();
-                                let connection =
-                                    crate::connection_preview::connection_for(&draft, snap);
-                                if eligible && let Some(observer) = &observer {
-                                    observer(&connection, state);
-                                }
-
-                                topology_changed |= eligible
-                                    && state.complete_connection(
-                                        &connection,
-                                        draft.reconnecting_edge.as_ref(),
-                                        validator.as_deref(),
-                                        on_connect.as_deref(),
-                                    );
+                                topology_changed |= finish_connection(
+                                    state,
+                                    &draft,
+                                    snap,
+                                    validator.as_deref(),
+                                    observer.as_deref(),
+                                    on_connect.as_deref(),
+                                );
                             } else if let Some(existing_id) = draft.reconnecting_edge {
                                 if on_pane
                                     && state.interactive
                                     && state.nodes_connectable
                                     && state.delete_edge_on_drop
-                                {
-                                    let deletable = state
+                                    && state
                                         .edges
                                         .iter()
-                                        .any(|e| e.id == existing_id && e.deletable);
-                                    if deletable {
-                                        state.push_undo();
-                                        state.edges.retain(|e| e.id != existing_id);
-                                        topology_changed = true;
-                                    }
+                                        .any(|e| e.id == existing_id && e.deletable)
+                                {
+                                    state.push_undo();
+                                    state.edges.retain(|e| e.id != existing_id);
+                                    topology_changed = true;
                                 }
                             } else if on_pane
                                 && state.can_start_connection(
@@ -2160,34 +2125,26 @@ impl Render for FlowGraph {
                                     draft.from_type,
                                 )
                                 && let Some(cb) = &on_connect_end_on_pane
+                                && (draft.to_point.0 - draft.from_point.0)
+                                    .hypot(draft.to_point.1 - draft.from_point.1)
+                                    >= 12.0
                             {
-                                let dist = (draft.to_point.0 - draft.from_point.0)
-                                    .hypot(draft.to_point.1 - draft.from_point.1);
-                                if dist >= 12.0 {
-                                    let drop_info = ConnectionDrop {
-                                        from_node: draft.from_node.clone(),
-                                        from_handle: draft.from_handle.clone(),
-                                        from_type: draft.from_type,
-                                        flow_position: state
-                                            .viewport
-                                            .screen_to_flow(draft.to_point.0, draft.to_point.1),
-                                    };
-                                    cb(&drop_info, state);
-                                    topology_changed = true;
-                                }
+                                let drop_info = ConnectionDrop {
+                                    from_node: draft.from_node.clone(),
+                                    from_handle: draft.from_handle.clone(),
+                                    from_type: draft.from_type,
+                                    flow_position: state
+                                        .viewport
+                                        .screen_to_flow(draft.to_point.0, draft.to_point.1),
+                                };
+                                cb(&drop_info, state);
+                                topology_changed = true;
                             }
                             changed = true;
                         }
-                        if state.waypoint_drag.is_some() {
-                            state.waypoint_drag = None;
-                            changed = true;
-                        }
-                        if state.resize_state.is_some() {
-                            state.resize_state = None;
-                            changed = true;
-                        }
-                        if state.drag_state.is_some() {
-                            state.drag_state = None;
+                        changed |= state.waypoint_drag.take().is_some();
+                        changed |= state.resize_state.take().is_some();
+                        if state.drag_state.take().is_some() {
                             state.helper_lines = HelperLines::default();
                             if let Some((src, dst)) = state.proximity_preview.take()
                                 && let Some(connection) = state.connection_between(&src, &dst)
@@ -2204,10 +2161,7 @@ impl Render for FlowGraph {
                             }
                             changed = true;
                         }
-                        if state.pan_drag.is_some() {
-                            state.pan_drag = None;
-                            changed = true;
-                        }
+                        changed |= state.pan_drag.take().is_some();
                         state.end_gesture();
                         if topology_changed {
                             state_cx.notify();
@@ -2303,17 +2257,9 @@ impl Render for FlowGraph {
                                 cx.stop_propagation();
                             }
                         }
-                        (true, false, "z") => {
+                        (true, redo, "z") => {
                             state_for_key.update(cx, |s, scx| {
-                                if s.undo() {
-                                    scx.notify();
-                                }
-                            });
-                            cx.notify(entity_id);
-                        }
-                        (true, true, "z") => {
-                            state_for_key.update(cx, |s, scx| {
-                                if s.redo() {
+                                if if redo { s.redo() } else { s.undo() } {
                                     scx.notify();
                                 }
                             });
@@ -2379,11 +2325,7 @@ impl Render for FlowGraph {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
                     let delta = event.delta.pixel_delta(px(20.0));
-                    let (ox, oy) = origin.get();
-                    let anchor = (
-                        event.position.x.as_f32() - ox,
-                        event.position.y.as_f32() - oy,
-                    );
+                    let anchor = local_point(&origin, event.position);
 
                     state_for_scroll.update(cx, |state, _| {
                         let wants_zoom = !state.pan_on_scroll
@@ -2408,11 +2350,7 @@ impl Render for FlowGraph {
             .on_pinch({
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
-                    let (ox, oy) = origin.get();
-                    let anchor = (
-                        event.position.x.as_f32() - ox,
-                        event.position.y.as_f32() - oy,
-                    );
+                    let anchor = local_point(&origin, event.position);
                     let zoom_delta = event.delta;
                     state_for_pinch.update(cx, |state, _| {
                         state.viewport_transition = None;

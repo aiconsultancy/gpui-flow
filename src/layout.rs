@@ -122,10 +122,8 @@ impl FlowState {
             };
             let dx = fx[i] * scale;
             let dy = fy[i] * scale;
-            self.nodes[i].position = FlowPoint::new(
-                self.nodes[i].position.x + dx,
-                self.nodes[i].position.y + dy,
-            );
+            self.nodes[i].position =
+                FlowPoint::new(self.nodes[i].position.x + dx, self.nodes[i].position.y + dy);
             let disp = (dx * dx + dy * dy).sqrt();
             if disp > max_disp {
                 max_disp = disp;
@@ -145,6 +143,13 @@ impl FlowState {
         let n = self.nodes.len();
         let mut moved = false;
 
+        let box_of = |node: &crate::types::FlowNode| {
+            (
+                node.measured_width.map_or(150.0, |p| p.as_f32()) + padding,
+                node.measured_height.map_or(56.0, |p| p.as_f32()) + padding,
+            )
+        };
+
         for i in 0..n {
             if self.nodes[i].hidden || self.nodes[i].z_index < 0 {
                 continue;
@@ -153,10 +158,8 @@ impl FlowState {
                 if self.nodes[j].hidden || self.nodes[j].z_index < 0 {
                     continue;
                 }
-                let wi = self.nodes[i].measured_width.map(|p| p.as_f32()).unwrap_or(150.0) + padding;
-                let hi = self.nodes[i].measured_height.map(|p| p.as_f32()).unwrap_or(56.0) + padding;
-                let wj = self.nodes[j].measured_width.map(|p| p.as_f32()).unwrap_or(150.0) + padding;
-                let hj = self.nodes[j].measured_height.map(|p| p.as_f32()).unwrap_or(56.0) + padding;
+                let (wi, hi) = box_of(&self.nodes[i]);
+                let (wj, hj) = box_of(&self.nodes[j]);
 
                 let cxi = self.nodes[i].position.x + wi * 0.5;
                 let cyi = self.nodes[i].position.y + hi * 0.5;
@@ -196,5 +199,39 @@ impl FlowState {
         }
 
         moved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{FlowEdge, FlowNode};
+
+    #[test]
+    fn force_step_separates_nodes_and_respects_pinned_dragging_nodes() {
+        let mut a = FlowNode::new("a", 100.0, 100.0);
+        a.dragging = true;
+        let b = FlowNode::new("b", 120.0, 105.0);
+        let mut hidden = FlowNode::new("h", 100.0, 100.0);
+        hidden.hidden = true;
+        let mut state = FlowState::new(vec![a, b, hidden], vec![FlowEdge::new("e", "a", "b")]);
+
+        let disp = state.apply_force_step(&ForceLayoutConfig::default());
+        assert!(disp > 0.0);
+        assert_eq!(state.nodes[0].position, FlowPoint::new(100.0, 100.0));
+        assert_ne!(state.nodes[1].position, FlowPoint::new(120.0, 105.0));
+        assert_eq!(state.nodes[2].position, FlowPoint::new(100.0, 100.0));
+    }
+
+    #[test]
+    fn resolve_collisions_separates_overlapping_nodes() {
+        let mut state = FlowState::new(
+            vec![FlowNode::new("a", 0.0, 0.0), FlowNode::new("b", 10.0, 5.0)],
+            vec![],
+        );
+        assert!(state.resolve_collisions(20.0));
+        let dist = (state.nodes[1].position.x - state.nodes[0].position.x)
+            .hypot(state.nodes[1].position.y - state.nodes[0].position.y);
+        assert!(dist > 12.0);
     }
 }

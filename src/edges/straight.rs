@@ -20,3 +20,16 @@ pub fn get_straight_path(
         label_y: (source_y + target_y) / 2.0,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn straight_path_computes_endpoints_and_midpoint() {
+        let path = get_straight_path(10.0, 20.0, 50.0, 100.0);
+        assert_eq!(path.source, (10.0, 20.0));
+        assert_eq!(path.target, (50.0, 100.0));
+        assert_eq!((path.label_x, path.label_y), (30.0, 60.0));
+    }
+}

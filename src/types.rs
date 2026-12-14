@@ -201,7 +201,7 @@ impl FlowNode {
         self.dimensions_or(160.0, 56.0)
     }
 
-    pub(crate) fn dimensions_or(&self, default_w: f32, default_h: f32) -> (f32, f32) {
+    pub fn dimensions_or(&self, default_w: f32, default_h: f32) -> (f32, f32) {
         (
             self.width
                 .or_else(|| self.measured_width.map(|value| value.as_f32()))
