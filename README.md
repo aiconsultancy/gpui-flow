@@ -12,6 +12,7 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 ## Features
 
 - **Node rendering** with custom renderers per type — plug in any GPUI element
+- **Card styling** — use `FlowGraph::card_nodes()` and return `node.card_style.render(fill, border, accent, body)` from your renderer. Set `FlowNode::card_style` to choose an inset rail, flush stripe, outline or no accent. Width, gaps, vertical inset and radii use logical pixels. `CornerCurve::Continuous` eases into straight edges with cubic curves. Focus and selection follow the card contour.
 - **Edge types** — Bezier, SimpleBezier, Straight, Step, and SmoothStep, with per-edge color and stroke width
 - **Edge labels** at midpoints
 - **Pan & zoom** — scroll, drag, pinch-to-zoom with zoom-toward-cursor

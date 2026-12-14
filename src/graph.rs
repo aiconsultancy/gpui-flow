@@ -34,6 +34,13 @@ fn settle(element: Div, id: SharedString, reduced: bool) -> AnyElement {
         .into_any_element()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chrome {
+    Standard,
+    Card,
+    Custom,
+}
+
 /// The top-level flow graph component.
 ///
 /// Renders nodes as positioned divs and edges via a canvas paint layer.
@@ -58,7 +65,7 @@ pub struct FlowGraph {
     is_valid_connection: Option<Rc<dyn Fn(&Connection, &FlowState) -> bool>>,
     on_connection_attempt: Option<Rc<dyn Fn(&Connection, &FlowState)>>,
     /// Whether to show the default node wrapper chrome (bg, border, shadow, padding).
-    show_node_chrome: bool,
+    chrome: Chrome,
     /// Background color for the canvas (default: 0xf8f8f8).
     bg_color: u32,
     /// Dot grid color (default: 0xd4d4d4).
@@ -104,7 +111,7 @@ impl FlowGraph {
             on_connect_end_on_pane: None,
             is_valid_connection: None,
             on_connection_attempt: None,
-            show_node_chrome: true,
+            chrome: Chrome::Standard,
             bg_color: 0xf8f8f8,
             grid_color: 0xd4d4d4,
             bg_pattern: BackgroundPattern::Dots,
@@ -206,7 +213,14 @@ impl FlowGraph {
 
     /// Hide the default node wrapper chrome (bg, border, shadow, padding).
     pub fn no_node_chrome(mut self) -> Self {
-        self.show_node_chrome = false;
+        self.chrome = Chrome::Custom;
+        self
+    }
+
+    /// Let `CardStyle::render` fill the node and follow its contour for
+    /// selection and focus. Ports remain above all card layers.
+    pub fn card_nodes(mut self) -> Self {
+        self.chrome = Chrome::Card;
         self
     }
 
@@ -311,7 +325,8 @@ impl FlowGraph {
             Some(FocusedElement::Node(id)) if *id == node.id
         );
         let dragging = node.dragging;
-        let show_chrome = self.show_node_chrome;
+        let show_chrome = self.chrome == Chrome::Standard;
+        let card = self.chrome == Chrome::Card;
         let node_bg = self.node_bg_color;
         let node_border = self.node_border_color;
         let element_id: ElementId = ElementId::Name(node.id.clone());
@@ -500,7 +515,7 @@ impl FlowGraph {
             } else {
                 CursorStyle::OpenHand
             })
-            .when(selected, |el: Stateful<Div>| {
+            .when(selected && !card, |el: Stateful<Div>| {
                 // Do not change the content box on selection: even a one-pixel
                 // border change can rewrap a title and move the grab point.
                 let ring = div().absolute().inset(px(-1.));
@@ -517,7 +532,7 @@ impl FlowGraph {
                     cx.reduce_motion() || !window.is_window_active(),
                 ))
             })
-            .when(is_kbd_focused, |el: Stateful<Div>| {
+            .when(is_kbd_focused && !card, |el: Stateful<Div>| {
                 el.child(
                     div()
                         .absolute()
@@ -575,6 +590,16 @@ impl FlowGraph {
                 }
             })
             .child(content)
+            .when(card && selected, |el| {
+                el.child(settle(
+                    node.card_style.ring(3., 2., 0x3b82f6),
+                    "selection-ring".into(),
+                    cx.reduce_motion() || !window.is_window_active(),
+                ))
+            })
+            .when(card && is_kbd_focused, |el| {
+                el.child(node.card_style.ring(6., 2., 0xf59e0b))
+            })
             .child(measure_canvas)
             .children(handle_elements)
             .children(resizer_elements)
