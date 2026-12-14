@@ -391,7 +391,7 @@ pub enum MarkerType {
 }
 
 /// An edge connecting two nodes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowEdge {
     pub id: EdgeId,
     pub source: NodeId,
@@ -690,6 +690,15 @@ pub struct HelperLines {
     pub horizontal: Option<f32>,
     /// Vertical guide X coordinate in flow space.
     pub vertical: Option<f32>,
+    /// Equal-spacing brackets in flow coordinates, with measured world-unit gaps.
+    pub spacing: [Option<SpacingGuide>; 4],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SpacingGuide {
+    pub start: FlowPoint,
+    pub end: FlowPoint,
+    pub gap: f32,
 }
 
 /// Active right-click context menu state anchored at canvas-local screen coordinates.
