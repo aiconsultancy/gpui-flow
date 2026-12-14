@@ -15,6 +15,13 @@ const ARROW_SIZE: f32 = 6.0;
 const DASH_LEN: f32 = 7.0;
 const GAP_LEN: f32 = 5.0;
 
+fn node_screen_center(node: &FlowNode, viewport: &Viewport) -> ((f32, f32), (f32, f32)) {
+    let (x, y) = viewport.flow_to_screen(node.position);
+    let (w, h) = node.dimensions();
+    let (w, h) = (w * viewport.zoom, h * viewport.zoom);
+    ((x + w * 0.5, y + h * 0.5), (w * 0.5, h * 0.5))
+}
+
 /// Compute the intersection point of a ray from `from_node`'s center toward
 /// `to_node`'s center with `from_node`'s bounding box perimeter, plus the
 /// corresponding `HandlePosition` side.
@@ -23,22 +30,10 @@ fn floating_perimeter_point(
     to_node: &FlowNode,
     viewport: &Viewport,
 ) -> ((f32, f32), HandlePosition) {
-    let (fx, fy) = viewport.flow_to_screen(from_node.position);
-    let (fw, fh) = from_node.dimensions();
-    let (fw, fh) = (fw * viewport.zoom, fh * viewport.zoom);
-    let fcx = fx + fw * 0.5;
-    let fcy = fy + fh * 0.5;
-
-    let (tx, ty) = viewport.flow_to_screen(to_node.position);
-    let (tw, th) = to_node.dimensions();
-    let (tw, th) = (tw * viewport.zoom, th * viewport.zoom);
-    let tcx = tx + tw * 0.5;
-    let tcy = ty + th * 0.5;
-
-    let dx = tcx - fcx;
-    let dy = tcy - fcy;
-    let hw = (fw * 0.5).max(1.0);
-    let hh = (fh * 0.5).max(1.0);
+    let ((fcx, fcy), (hw, hh)) = node_screen_center(from_node, viewport);
+    let ((tcx, tcy), _) = node_screen_center(to_node, viewport);
+    let (dx, dy) = (tcx - fcx, tcy - fcy);
+    let (hw, hh) = (hw.max(1.0), hh.max(1.0));
 
     if dx.abs() < 0.001 && dy.abs() < 0.001 {
         return ((fcx + hw, fcy), HandlePosition::Right);
@@ -584,36 +579,37 @@ fn paint_edge_particle(
         acc += seg_len;
     }
 
-    // Outer translucent glow halo
-    let halo_r = 7.5;
-    window.paint_quad(gpui::PaintQuad {
-        bounds: gpui::Bounds::new(
-            Point::new(px(pos.0 - halo_r), px(pos.1 - halo_r)),
-            gpui::Size::new(px(halo_r * 2.0), px(halo_r * 2.0)),
-        ),
-        corner_radii: gpui::Corners::all(px(halo_r)),
-        background: gpui::rgba((color_rgb << 8) | 0x4c).into(),
-        border_widths: gpui::Edges::default(),
-        border_color: gpui::transparent_black(),
-        border_style: gpui::BorderStyle::default(),
-    });
-
-    // Bright inner particle core
-    let core_r = 3.8;
-    window.paint_quad(gpui::PaintQuad {
-        bounds: gpui::Bounds::new(
-            Point::new(px(pos.0 - core_r), px(pos.1 - core_r)),
-            gpui::Size::new(px(core_r * 2.0), px(core_r * 2.0)),
-        ),
-        corner_radii: gpui::Corners::all(px(core_r)),
-        background: gpui::rgb(0xffffff).into(),
-        border_widths: gpui::Edges::all(px(1.5)),
-        border_color: gpui::rgb(color_rgb).into(),
-        border_style: gpui::BorderStyle::default(),
-    });
+    let paint_circle =
+        |r: f32, bg: Background, border_w: f32, border: gpui::Hsla, w: &mut Window| {
+            w.paint_quad(gpui::PaintQuad {
+                bounds: gpui::Bounds::new(
+                    Point::new(px(pos.0 - r), px(pos.1 - r)),
+                    gpui::Size::new(px(r * 2.0), px(r * 2.0)),
+                ),
+                corner_radii: gpui::Corners::all(px(r)),
+                background: bg,
+                border_widths: gpui::Edges::all(px(border_w)),
+                border_color: border,
+                border_style: gpui::BorderStyle::default(),
+            });
+        };
+    paint_circle(
+        7.5,
+        gpui::rgba((color_rgb << 8) | 0x4c).into(),
+        0.0,
+        gpui::transparent_black(),
+        window,
+    );
+    paint_circle(
+        3.8,
+        gpui::rgb(0xffffff).into(),
+        1.5,
+        gpui::rgb(color_rgb).into(),
+        window,
+    );
 }
 
-fn sample_cubic_bezier(
+pub(crate) fn sample_cubic_bezier(
     p0: (f32, f32),
     p1: (f32, f32),
     p2: (f32, f32),
@@ -696,7 +692,7 @@ fn paint_solid_polyline(
 }
 
 /// Paint a dashed polyline with optional marching-ants `phase` flowing from start toward end.
-fn paint_dashed_polyline(
+pub(crate) fn paint_dashed_polyline(
     points: &[(f32, f32)],
     stroke: f32,
     phase: f32,
@@ -813,60 +809,47 @@ fn paint_marker(
     let size = ARROW_SIZE + stroke * 1.1;
     let half_w = size * 0.55;
 
+    let paint_poly = |mut builder: PathBuilder, pts: &[(f32, f32)], w: &mut Window| {
+        builder.move_to(Point::new(px(pts[0].0), px(pts[0].1)));
+        for &(x, y) in &pts[1..] {
+            builder.line_to(Point::new(px(x), px(y)));
+        }
+        if let Ok(path) = builder.build() {
+            w.paint_path(path, color);
+        }
+    };
+
     match marker {
         MarkerType::None => {}
-        MarkerType::ArrowClosed => {
-            let base_x = tip_x - ux * size;
-            let base_y = tip_y - uy * size;
-            let p1 = (base_x + perp_x * half_w, base_y + perp_y * half_w);
-            let p2 = (base_x - perp_x * half_w, base_y - perp_y * half_w);
-
-            let mut builder = PathBuilder::fill();
-            builder.move_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
-            builder.line_to(Point::new(gpui::px(p1.0), gpui::px(p1.1)));
-            builder.line_to(Point::new(gpui::px(p2.0), gpui::px(p2.1)));
-            builder.line_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        }
-        MarkerType::ArrowOpen => {
-            let base_x = tip_x - ux * size;
-            let base_y = tip_y - uy * size;
-            let p1 = (base_x + perp_x * half_w, base_y + perp_y * half_w);
-            let p2 = (base_x - perp_x * half_w, base_y - perp_y * half_w);
-
-            let mut builder = PathBuilder::stroke(gpui::px(stroke.max(1.75)));
-            builder.move_to(Point::new(gpui::px(p1.0), gpui::px(p1.1)));
-            builder.line_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
-            builder.line_to(Point::new(gpui::px(p2.0), gpui::px(p2.1)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
+        MarkerType::ArrowClosed | MarkerType::ArrowOpen => {
+            let (bx, by) = (tip_x - ux * size, tip_y - uy * size);
+            let p1 = (bx + perp_x * half_w, by + perp_y * half_w);
+            let p2 = (bx - perp_x * half_w, by - perp_y * half_w);
+            if marker == MarkerType::ArrowClosed {
+                paint_poly(
+                    PathBuilder::fill(),
+                    &[(tip_x, tip_y), p1, p2, (tip_x, tip_y)],
+                    window,
+                );
+            } else {
+                paint_poly(
+                    PathBuilder::stroke(px(stroke.max(1.75))),
+                    &[p1, (tip_x, tip_y), p2],
+                    window,
+                );
             }
         }
         MarkerType::Diamond => {
-            let mid_x = tip_x - ux * (size * 0.6);
-            let mid_y = tip_y - uy * (size * 0.6);
-            let back_x = tip_x - ux * (size * 1.2);
-            let back_y = tip_y - uy * (size * 1.2);
-            let left = (
-                mid_x + perp_x * (half_w * 0.85),
-                mid_y + perp_y * (half_w * 0.85),
+            let (mx, my) = (tip_x - ux * (size * 0.6), tip_y - uy * (size * 0.6));
+            let back = (tip_x - ux * (size * 1.2), tip_y - uy * (size * 1.2));
+            let w = half_w * 0.85;
+            let left = (mx + perp_x * w, my + perp_y * w);
+            let right = (mx - perp_x * w, my - perp_y * w);
+            paint_poly(
+                PathBuilder::fill(),
+                &[(tip_x, tip_y), left, back, right, (tip_x, tip_y)],
+                window,
             );
-            let right = (
-                mid_x - perp_x * (half_w * 0.85),
-                mid_y - perp_y * (half_w * 0.85),
-            );
-
-            let mut builder = PathBuilder::fill();
-            builder.move_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
-            builder.line_to(Point::new(gpui::px(left.0), gpui::px(left.1)));
-            builder.line_to(Point::new(gpui::px(back_x), gpui::px(back_y)));
-            builder.line_to(Point::new(gpui::px(right.0), gpui::px(right.1)));
-            builder.line_to(Point::new(gpui::px(tip_x), gpui::px(tip_y)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
         }
     }
 }
