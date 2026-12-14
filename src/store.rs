@@ -1134,6 +1134,15 @@ impl FlowState {
         true
     }
 
+    pub(crate) fn delete_edge(&mut self, id: &EdgeId) -> bool {
+        if !self.interactive || !self.edges.iter().any(|e| e.id == *id && e.deletable) {
+            return false;
+        }
+        self.push_undo();
+        self.edges.retain(|e| e.id != *id);
+        true
+    }
+
     fn remove_node_topology(&mut self, id: &NodeId) {
         self.nodes.retain(|node| node.id != *id);
         self.edges
@@ -1327,9 +1336,9 @@ impl FlowState {
         let mut y = primary_origin.y + screen_dy / zoom;
         let grid = self.snap_to_grid && !suspend;
         if grid {
-            let (gx, gy) = self.snap_grid;
-            x = (x / gx).round() * gx;
-            y = (y / gy).round() * gy;
+            let snapped = self.snap_point(FlowPoint::new(x, y));
+            x = snapped.x;
+            y = snapped.y;
         }
         let mut guides = HelperLines::default();
         if self.snap_helper_lines && !suspend {
@@ -1354,28 +1363,23 @@ impl FlowState {
         let mut dy = y - primary_origin.y;
         // Constrain the shared delta, not each member independently.
         if let Some(((min_x, min_y), (max_x, max_y))) = self.node_extent {
-            let lower_x = origins
-                .iter()
-                .map(|(_, p)| min_x - p.x)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let upper_x = origins
-                .iter()
-                .map(|(_, p)| max_x - p.x)
-                .fold(f32::INFINITY, f32::min);
-            let lower_y = origins
-                .iter()
-                .map(|(_, p)| min_y - p.y)
-                .fold(f32::NEG_INFINITY, f32::max);
-            let upper_y = origins
-                .iter()
-                .map(|(_, p)| max_y - p.y)
-                .fold(f32::INFINITY, f32::min);
-            if lower_x <= upper_x {
-                dx = dx.clamp(lower_x, upper_x);
-            }
-            if lower_y <= upper_y {
-                dy = dy.clamp(lower_y, upper_y);
-            }
+            let clamp_axis = |delta: f32, min: f32, max: f32, coord: fn(&FlowPoint) -> f32| {
+                let lower = origins
+                    .iter()
+                    .map(|(_, p)| min - coord(p))
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let upper = origins
+                    .iter()
+                    .map(|(_, p)| max - coord(p))
+                    .fold(f32::INFINITY, f32::min);
+                if lower <= upper {
+                    delta.clamp(lower, upper)
+                } else {
+                    delta
+                }
+            };
+            dx = clamp_axis(dx, min_x, max_x, |p| p.x);
+            dy = clamp_axis(dy, min_y, max_y, |p| p.y);
         }
         if origins.iter().any(|(id, origin)| {
             self.get_node(id)
@@ -1572,17 +1576,25 @@ impl FlowState {
 
     /// Set the viewport, clamping zoom to min/max and pan to `translate_extent`.
     pub fn set_viewport(&mut self, viewport: Viewport) {
-        let mut x = viewport.x;
-        let mut y = viewport.y;
-        if let Some(((min_x, min_y), (max_x, max_y))) = self.translate_extent {
-            x = x.clamp(min_x, max_x);
-            y = y.clamp(min_y, max_y);
-        }
         self.viewport = Viewport {
-            x,
-            y,
+            x: viewport.x,
+            y: viewport.y,
             zoom: viewport.zoom.clamp(self.min_zoom, self.max_zoom),
         };
+        self.clamp_viewport_extent();
+    }
+
+    pub(crate) fn snap_point(&self, point: FlowPoint) -> FlowPoint {
+        let (gx, gy) = self.snap_grid;
+        FlowPoint::new((point.x / gx).round() * gx, (point.y / gy).round() * gy)
+    }
+
+    pub(crate) fn handle_slot_fraction(count: usize, slot_idx: usize) -> f32 {
+        if count <= 1 {
+            0.5
+        } else {
+            0.14 + 0.72 * (slot_idx as f32 / (count - 1) as f32)
+        }
     }
 
     /// Clamp a flow-space point to `node_extent` when configured.
@@ -1628,20 +1640,15 @@ impl FlowState {
             .iter()
             .filter(|hd| hd.position == handle_position)
             .collect();
-        let count = same_side.len();
-        let slot_idx = if let Some(target_id) = handle_id {
-            same_side
-                .iter()
-                .position(|hd| hd.id.as_ref() == Some(target_id))
-                .unwrap_or(0)
-        } else {
-            0
-        };
-        let frac = if count <= 1 {
-            0.5
-        } else {
-            0.14 + 0.72 * (slot_idx as f32 / (count - 1) as f32)
-        };
+        let slot_idx = handle_id
+            .as_ref()
+            .and_then(|target_id| {
+                same_side
+                    .iter()
+                    .position(|hd| hd.id.as_ref() == Some(target_id))
+            })
+            .unwrap_or(0);
+        let frac = Self::handle_slot_fraction(same_side.len(), slot_idx);
 
         let (cx, cy) = match handle_position {
             HandlePosition::Top => (sx + w * frac, sy),
@@ -1652,19 +1659,14 @@ impl FlowState {
         Some((cx, cy))
     }
 
-    /// Fit the viewport to show all nodes with padding.
-    pub fn fit_view(&mut self, padding: f32, container_width: f32, container_height: f32) {
-        if self.nodes.is_empty() {
-            return;
-        }
-
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-
+    fn visible_nodes_bounds(&self, selected_only: bool) -> Option<(f32, f32, f32, f32)> {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut any = false;
         for node in &self.nodes {
-            if node.hidden {
+            if node.hidden || (selected_only && !node.selected) {
                 continue;
             }
             let (w, h) = node.dimensions();
@@ -1672,11 +1674,18 @@ impl FlowState {
             min_y = min_y.min(node.position.y);
             max_x = max_x.max(node.position.x + w);
             max_y = max_y.max(node.position.y + h);
+            any = true;
         }
+        any.then_some((min_x, min_y, max_x, max_y))
+    }
 
+    /// Fit the viewport to show all nodes with padding.
+    pub fn fit_view(&mut self, padding: f32, container_width: f32, container_height: f32) {
+        let Some((min_x, min_y, max_x, max_y)) = self.visible_nodes_bounds(false) else {
+            return;
+        };
         let content_width = max_x - min_x + padding * 2.0;
         let content_height = max_y - min_y + padding * 2.0;
-
         if !content_width.is_finite()
             || !content_height.is_finite()
             || content_width <= 0.0
@@ -1684,11 +1693,9 @@ impl FlowState {
         {
             return;
         }
-
-        let zoom_x = container_width / content_width;
-        let zoom_y = container_height / content_height;
-        let zoom = zoom_x.min(zoom_y).clamp(self.min_zoom, self.max_zoom);
-
+        let zoom = (container_width / content_width)
+            .min(container_height / content_height)
+            .clamp(self.min_zoom, self.max_zoom);
         self.viewport.zoom = zoom;
         self.viewport.x = (container_width - content_width * zoom) / 2.0 - (min_x - padding) * zoom;
         self.viewport.y =
@@ -1845,18 +1852,19 @@ impl FlowState {
             .count()
     }
 
+    fn node_contains_screen_point(&self, node: &FlowNode, x: f32, y: f32) -> bool {
+        let (left, top) = self.viewport.flow_to_screen(node.position);
+        let (width, height) = node.dimensions();
+        x >= left
+            && x <= left + width * self.viewport.zoom
+            && y >= top
+            && y <= top + height * self.viewport.zoom
+    }
+
     pub(crate) fn node_at_screen_point(&self, x: f32, y: f32) -> bool {
-        self.nodes.iter().any(|node| {
-            if node.hidden {
-                return false;
-            }
-            let (left, top) = self.viewport.flow_to_screen(node.position);
-            let (width, height) = node.dimensions();
-            x >= left
-                && x <= left + width * self.viewport.zoom
-                && y >= top
-                && y <= top + height * self.viewport.zoom
-        })
+        self.nodes
+            .iter()
+            .any(|node| !node.hidden && self.node_contains_screen_point(node, x, y))
     }
 
     /// Includes invalid/full handles so a rejected drop is never mistaken for empty pane.
@@ -1870,6 +1878,41 @@ impl FlowState {
                         })
                 })
             })
+    }
+
+    fn endpoint_available(
+        &self,
+        node_id: &NodeId,
+        handle_id: &Option<SharedString>,
+        role: HandleType,
+        position: Option<HandlePosition>,
+        allow_loose: bool,
+        replacing: Option<&EdgeId>,
+    ) -> bool {
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if node.hidden || !node.connectable {
+            return false;
+        }
+        if node.handles.is_empty() {
+            return handle_id.is_none();
+        }
+        node.handles.iter().any(|handle| {
+            handle.id == *handle_id
+                && (allow_loose && self.connection_mode == ConnectionMode::Loose
+                    || handle.handle_type == role)
+                && position.is_none_or(|pos| handle.position == pos)
+                && handle.is_connectable
+                && handle.max_connections.is_none_or(|limit| {
+                    self.connection_count_excluding(
+                        node_id,
+                        handle_id,
+                        handle.handle_type,
+                        replacing,
+                    ) < limit
+                })
+        })
     }
 
     pub(crate) fn interactive_endpoints_valid(
@@ -1900,29 +1943,14 @@ impl FlowState {
         ]
         .into_iter()
         .all(|(node_id, handle_id, role, position)| {
-            let Some(node) = self.get_node(node_id) else {
-                return false;
-            };
-            if node.hidden || !node.connectable {
-                return false;
-            }
-            if node.handles.is_empty() {
-                return handle_id.is_none();
-            }
-            node.handles.iter().any(|handle| {
-                handle.id == *handle_id
-                    && handle.handle_type == role
-                    && handle.position == position
-                    && handle.is_connectable
-                    && handle.max_connections.is_none_or(|limit| {
-                        self.connection_count_excluding(
-                            node_id,
-                            handle_id,
-                            role,
-                            draft.reconnecting_edge.as_ref(),
-                        ) < limit
-                    })
-            })
+            self.endpoint_available(
+                node_id,
+                handle_id,
+                role,
+                Some(position),
+                false,
+                draft.reconnecting_edge.as_ref(),
+            )
         })
     }
 
@@ -1980,16 +2008,8 @@ impl FlowState {
                 {
                     let dist = (mouse_x - hx).hypot(mouse_y - hy);
                     // In easy_connect mode, hovering anywhere inside the target node's screen rect qualifies
-                    let inside_node = if self.easy_connect {
-                        let (nx, ny) = self.viewport.flow_to_screen(node.position);
-                        let (w, h) = node.dimensions();
-                        mouse_x >= nx
-                            && mouse_x <= nx + w * self.viewport.zoom
-                            && mouse_y >= ny
-                            && mouse_y <= ny + h * self.viewport.zoom
-                    } else {
-                        false
-                    };
+                    let inside_node = self.easy_connect
+                        && self.node_contains_screen_point(node, mouse_x, mouse_y);
 
                     if (dist <= radius || inside_node)
                         && best.as_ref().is_none_or(|(distance, _)| dist < *distance)
@@ -2033,7 +2053,7 @@ impl FlowState {
             return false;
         }
 
-        for (node_id, handle_id, role) in [
+        [
             (
                 &connection.source,
                 &connection.source_handle,
@@ -2044,36 +2064,11 @@ impl FlowState {
                 &connection.target_handle,
                 HandleType::Target,
             ),
-        ] {
-            let Some(node) = self.get_node(node_id) else {
-                return false;
-            };
-            if node.hidden || !node.connectable {
-                return false;
-            }
-            // Programmatic edges may use an implicit endpoint on handleless nodes.
-            if node.handles.is_empty() && handle_id.is_none() {
-                continue;
-            }
-            let available = node.handles.iter().any(|handle| {
-                handle.id == *handle_id
-                    && (self.connection_mode == ConnectionMode::Loose || handle.handle_type == role)
-                    && handle.is_connectable
-                    && handle.max_connections.is_none_or(|limit| {
-                        self.connection_count_excluding(
-                            node_id,
-                            handle_id,
-                            handle.handle_type,
-                            replacing,
-                        ) < limit
-                    })
-            });
-            if !available {
-                return false;
-            }
-        }
-
-        true
+        ]
+        .into_iter()
+        .all(|(node_id, handle_id, role)| {
+            self.endpoint_available(node_id, handle_id, role, None, true, replacing)
+        })
     }
 
     /// Add an edge from a completed connection.
@@ -2687,11 +2682,9 @@ impl FlowState {
         let cx_flow = node.position.x + w * 0.5;
         let cy_flow = node.position.y + h * 0.5;
 
-        for n in &mut self.nodes {
-            n.selected = n.id == *node_id;
-        }
-        for e in &mut self.edges {
-            e.selected = false;
+        self.clear_selection();
+        if let Some(node) = self.get_node_mut(node_id) {
+            node.selected = true;
         }
         self.viewport.zoom = target_zoom.clamp(self.min_zoom, self.max_zoom);
         self.set_center(cx_flow, cy_flow, container_width, container_height);
@@ -2762,7 +2755,7 @@ impl FlowState {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
+            .filter(|(_, n)| Self::is_alignable(n))
             .map(|(i, n)| (i, n.position, n.dimensions().0))
             .collect();
         if row.len() < 2 {
@@ -2802,7 +2795,7 @@ impl FlowState {
             .nodes
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
+            .filter(|(_, n)| Self::is_alignable(n))
             .map(|(i, _)| i)
             .collect();
         if indices.len() < 3 {
@@ -2838,28 +2831,9 @@ impl FlowState {
         container_width: f32,
         container_height: f32,
     ) -> bool {
-        let mut min_x = f32::INFINITY;
-        let mut min_y = f32::INFINITY;
-        let mut max_x = f32::NEG_INFINITY;
-        let mut max_y = f32::NEG_INFINITY;
-        let mut count = 0usize;
-
-        for node in &self.nodes {
-            if !node.selected || node.hidden {
-                continue;
-            }
-            let (w, h) = node.dimensions();
-            min_x = min_x.min(node.position.x);
-            min_y = min_y.min(node.position.y);
-            max_x = max_x.max(node.position.x + w);
-            max_y = max_y.max(node.position.y + h);
-            count += 1;
-        }
-
-        if count == 0 {
+        let Some((min_x, min_y, max_x, max_y)) = self.visible_nodes_bounds(true) else {
             return false;
-        }
-
+        };
         let bounds_w = (max_x - min_x).max(1.0);
         let bounds_h = (max_y - min_y).max(1.0);
         let avail_w = (container_width - padding * 2.0).max(1.0);

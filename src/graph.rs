@@ -49,8 +49,8 @@ fn finish_connection(
     )
 }
 
-fn settle(element: Div, id: SharedString, reduced: bool) -> AnyElement {
-    if reduced {
+fn settle(element: Div, id: SharedString, window: &Window, cx: &App) -> AnyElement {
+    if cx.reduce_motion() || !window.is_window_active() {
         return element.into_any_element();
     }
     element
@@ -91,7 +91,8 @@ fn place_floating_toolbar(
     settle(
         div().absolute().left(px(x)).top(px(y)).child(content),
         id,
-        cx.reduce_motion() || !window.is_window_active(),
+        window,
+        cx,
     )
 }
 
@@ -438,8 +439,6 @@ impl FlowGraph {
         let explicit_w = node.width;
         let explicit_h = node.height;
         let is_resizable = node.resizable;
-        let measured_w_f = node.measured_width.map(|p| p.as_f32()).unwrap_or(160.0);
-        let measured_h_f = node.measured_height.map(|p| p.as_f32()).unwrap_or(60.0);
 
         let mut resizer_elements: Vec<AnyElement> = Vec::new();
         if is_resizable && selected {
@@ -470,8 +469,7 @@ impl FlowGraph {
             let state_resize = state.clone();
             let nid_resize = node_id.clone();
             let origin_resize = self.canvas_origin.clone();
-            let cur_w = explicit_w.unwrap_or(measured_w_f);
-            let cur_h = explicit_h.unwrap_or(measured_h_f);
+            let origin_size = node.dimensions_or(160.0, 60.0);
             resizer_elements.push(
                 div()
                     .id(SharedString::from(format!("resize-br-{}", node_id)))
@@ -496,7 +494,7 @@ impl FlowGraph {
                             state.resize_state = Some(ResizeState {
                                 node_id: nid_resize.clone(),
                                 origin_mouse,
-                                origin_size: (cur_w, cur_h),
+                                origin_size,
                             });
                         });
                     })
@@ -576,11 +574,7 @@ impl FlowGraph {
                         .border_color(gpui::rgb(0x3b82f6))
                         .when(show_chrome, |ring| ring.rounded_lg())
                 };
-                el.child(settle(
-                    ring,
-                    "selection-ring".into(),
-                    cx.reduce_motion() || !window.is_window_active(),
-                ))
+                el.child(settle(ring, "selection-ring".into(), window, cx))
             })
             .when(is_kbd_focused && !card, |el: Stateful<Div>| {
                 el.child(
@@ -634,7 +628,8 @@ impl FlowGraph {
                 el.child(settle(
                     node.card_style.ring(3., 2., 0x3b82f6),
                     "selection-ring".into(),
-                    cx.reduce_motion() || !window.is_window_active(),
+                    window,
+                    cx,
                 ))
             })
             .when(card && is_kbd_focused, |el| {
@@ -690,11 +685,7 @@ impl FlowGraph {
                     .iter()
                     .filter(|h| h.position == handle_position)
                     .count();
-                let frac = if same_side_count <= 1 {
-                    0.5
-                } else {
-                    0.14 + 0.72 * (slot_idx as f32 / (same_side_count - 1) as f32)
-                };
+                let frac = FlowState::handle_slot_fraction(same_side_count, slot_idx);
 
                 let candidate = SnapTarget {
                     node_id: node_id.clone(),
@@ -913,17 +904,9 @@ impl FlowGraph {
                     return;
                 }
                 state.update(cx, |state, cx| {
-                    if !state.interactive
-                        || !state
-                            .edges
-                            .iter()
-                            .any(|edge| edge.id == id && edge.deletable)
-                    {
-                        return;
+                    if state.delete_edge(&id) {
+                        cx.notify();
                     }
-                    state.push_undo();
-                    state.edges.retain(|edge| edge.id != id);
-                    cx.notify();
                 });
                 cx.stop_propagation();
             })
@@ -2005,9 +1988,7 @@ impl Render for FlowGraph {
                         else if let Some(ref wp_drag) = state.waypoint_drag {
                             let mut pt = state.viewport.screen_to_flow(mx, my);
                             if state.snap_to_grid {
-                                let (gx, gy) = state.snap_grid;
-                                pt.x = (pt.x / gx).round() * gx;
-                                pt.y = (pt.y / gy).round() * gy;
+                                pt = state.snap_point(pt);
                             }
                             let eid = wp_drag.edge_id.clone();
                             let widx = wp_drag.index;
@@ -2106,16 +2087,10 @@ impl Render for FlowGraph {
                                 );
                             } else if let Some(existing_id) = draft.reconnecting_edge {
                                 if on_pane
-                                    && state.interactive
                                     && state.nodes_connectable
                                     && state.delete_edge_on_drop
-                                    && state
-                                        .edges
-                                        .iter()
-                                        .any(|e| e.id == existing_id && e.deletable)
+                                    && state.delete_edge(&existing_id)
                                 {
-                                    state.push_undo();
-                                    state.edges.retain(|e| e.id != existing_id);
                                     topology_changed = true;
                                 }
                             } else if on_pane
