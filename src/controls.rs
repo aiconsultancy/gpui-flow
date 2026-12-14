@@ -60,21 +60,30 @@ impl Render for Controls {
         if self.subscription.is_none() {
             self.subscription = Some(cx.observe(&self.state, |_, _, cx| cx.notify()));
         }
-        let state_zoom_in = self.state.clone();
-        let state_zoom_out = self.state.clone();
-        let state_fit = self.state.clone();
-        let state_lock = self.state.clone();
         let is_locked = !self.state.read(cx).interactive;
         let fallback = self.container_size;
         let entity_id = cx.entity_id();
-
-        let bg = self.bg_color;
-        let border = self.border_color;
-        let text = self.text_color;
-        let hover = self.hover_color;
-        let active = self.active_color;
+        let (bg, border, text, hover, active) = (
+            self.bg_color,
+            self.border_color,
+            self.text_color,
+            self.hover_color,
+            self.active_color,
+        );
         let initial_fit = self.initial_fit.clone();
         let state_for_measure = self.state.clone();
+        let make_btn = |glyph, label, latched, act: fn(&mut FlowState, (f32, f32))| {
+            let state = self.state.clone();
+            control_button(glyph, label, text, hover, latched, active, move |_, cx| {
+                state.update(cx, |s, cx| {
+                    let size = s.canvas_size.unwrap_or(fallback);
+                    act(s, size);
+                    cx.notify();
+                });
+                cx.notify(entity_id);
+            })
+        };
+        let sep = || div().w(px(1.0)).h(px(16.0)).bg(gpui::rgb(border)).mx_1();
 
         div()
             .relative()
@@ -86,82 +95,39 @@ impl Render for Controls {
             .border_1()
             .border_color(gpui::rgb(border))
             .shadow_sm()
-            .child(control_button(
+            .child(make_btn(
                 ControlGlyph::ZoomIn,
                 "Zoom in",
-                text,
-                hover,
                 false,
-                active,
-                {
-                    move |_, cx| {
-                        state_zoom_in.update(cx, |state, cx| {
-                            let (cw, ch) = state.canvas_size.unwrap_or(fallback);
-                            state.zoom_in_animated(cw, ch, 220);
-                            cx.notify();
-                        });
-                        cx.notify(entity_id);
-                    }
+                |s, (w, h)| {
+                    s.zoom_in_animated(w, h, 220);
                 },
             ))
-            .child(control_button(
+            .child(make_btn(
                 ControlGlyph::ZoomOut,
                 "Zoom out",
-                text,
-                hover,
                 false,
-                active,
-                {
-                    move |_, cx| {
-                        state_zoom_out.update(cx, |state, cx| {
-                            let (cw, ch) = state.canvas_size.unwrap_or(fallback);
-                            state.zoom_out_animated(cw, ch, 220);
-                            cx.notify();
-                        });
-                        cx.notify(entity_id);
-                    }
-                },
+                |s, (w, h)| s.zoom_out_animated(w, h, 220),
             ))
-            .child(div().w(px(1.0)).h(px(16.0)).bg(gpui::rgb(border)).mx_1())
-            .child(control_button(
+            .child(sep())
+            .child(make_btn(
                 ControlGlyph::Fit,
                 "Fit graph",
-                text,
-                hover,
                 false,
-                active,
-                {
-                    move |_, cx| {
-                        state_fit.update(cx, |state, cx| {
-                            let (cw, ch) = state.canvas_size.unwrap_or(fallback);
-                            state.fit_view_animated(40.0, cw, ch, 260);
-                            cx.notify();
-                        });
-                        cx.notify(entity_id);
-                    }
+                |s, (w, h)| {
+                    s.fit_view_animated(40.0, w, h, 260);
                 },
             ))
-            .child(div().w(px(1.0)).h(px(16.0)).bg(gpui::rgb(border)).mx_1())
-            .child(control_button(
+            .child(sep())
+            .child(make_btn(
                 ControlGlyph::Lock(is_locked),
                 if is_locked {
                     "Unlock canvas · currently locked"
                 } else {
                     "Lock canvas · currently unlocked"
                 },
-                text,
-                hover,
                 is_locked,
-                active,
-                {
-                    move |_, cx| {
-                        state_lock.update(cx, |state, cx| {
-                            state.interactive = !state.interactive;
-                            cx.notify();
-                        });
-                        cx.notify(entity_id);
-                    }
-                },
+                |s, _| s.interactive = !s.interactive,
             ))
             .child(
                 canvas(

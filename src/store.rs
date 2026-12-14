@@ -1159,7 +1159,7 @@ impl FlowState {
         self.gesture_snapshot = None;
     }
 
-    fn clear_selection(&mut self) {
+    pub(crate) fn clear_selection(&mut self) {
         for node in &mut self.nodes {
             node.selected = false;
         }
@@ -1695,14 +1695,19 @@ impl FlowState {
             (container_height - content_height * zoom) / 2.0 - (min_y - padding) * zoom;
     }
 
-    fn zoom_by(&mut self, factor: f32, container_width: f32, container_height: f32) {
-        let cx = container_width / 2.0;
-        let cy = container_height / 2.0;
+    pub(crate) fn zoom_at(&mut self, new_zoom: f32, (ax, ay): (f32, f32)) {
         let old_zoom = self.viewport.zoom;
-        let new_zoom = (old_zoom * factor).clamp(self.min_zoom, self.max_zoom);
-        self.viewport.x = cx - (cx - self.viewport.x) * (new_zoom / old_zoom);
-        self.viewport.y = cy - (cy - self.viewport.y) * (new_zoom / old_zoom);
+        let new_zoom = new_zoom.clamp(self.min_zoom, self.max_zoom);
+        self.viewport.x = ax - (ax - self.viewport.x) * (new_zoom / old_zoom);
+        self.viewport.y = ay - (ay - self.viewport.y) * (new_zoom / old_zoom);
         self.viewport.zoom = new_zoom;
+    }
+
+    fn zoom_by(&mut self, factor: f32, container_width: f32, container_height: f32) {
+        self.zoom_at(
+            self.viewport.zoom * factor,
+            (container_width * 0.5, container_height * 0.5),
+        );
     }
 
     /// Zoom in by a step, centered on the container center.

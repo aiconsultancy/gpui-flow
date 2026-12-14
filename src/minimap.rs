@@ -198,16 +198,11 @@ impl Render for Minimap {
                     let zoom_delta = -delta.y.as_f32() * 0.01;
                     state.update(cx, |state, cx| {
                         let container = state.canvas_size.unwrap_or(container);
-                        let old_zoom = state.viewport.zoom;
-                        let new_zoom =
-                            (old_zoom + zoom_delta).clamp(state.min_zoom, state.max_zoom);
-                        let cx_pos = container.0 / 2.0;
-                        let cy_pos = container.1 / 2.0;
-                        state.set_viewport(crate::Viewport {
-                            x: cx_pos - (cx_pos - state.viewport.x) * (new_zoom / old_zoom),
-                            y: cy_pos - (cy_pos - state.viewport.y) * (new_zoom / old_zoom),
-                            zoom: new_zoom,
-                        });
+                        state.zoom_at(
+                            state.viewport.zoom + zoom_delta,
+                            (container.0 * 0.5, container.1 * 0.5),
+                        );
+                        state.clamp_viewport_extent();
                         cx.notify();
                     });
                     cx.notify(entity_id);
@@ -240,6 +235,15 @@ fn graph_fits_view(state: &FlowState, container: (f32, f32)) -> bool {
     })
 }
 
+fn minimap_transform(graph_bounds: (f32, f32, f32, f32)) -> (f32, f32, f32) {
+    let inner_w = MINIMAP_WIDTH - MINIMAP_PADDING * 2.0;
+    let inner_h = MINIMAP_HEIGHT - MINIMAP_PADDING * 2.0;
+    let scale = (inner_w / graph_bounds.2).min(inner_h / graph_bounds.3);
+    let offset_x = (inner_w - graph_bounds.2 * scale) / 2.0 + MINIMAP_PADDING;
+    let offset_y = (inner_h - graph_bounds.3 * scale) / 2.0 + MINIMAP_PADDING;
+    (scale, offset_x, offset_y)
+}
+
 /// Pan the viewport so the center of the visible area aligns with the clicked minimap point.
 fn pan_to_minimap_point(
     state: &Entity<FlowState>,
@@ -254,19 +258,9 @@ fn pan_to_minimap_point(
         if graph_bounds.2 <= 0.0 || graph_bounds.3 <= 0.0 {
             return;
         }
-
-        let inner_w = MINIMAP_WIDTH - MINIMAP_PADDING * 2.0;
-        let inner_h = MINIMAP_HEIGHT - MINIMAP_PADDING * 2.0;
-        let scale_x = inner_w / graph_bounds.2;
-        let scale_y = inner_h / graph_bounds.3;
-        let scale = scale_x.min(scale_y);
-
-        let offset_x = (inner_w - graph_bounds.2 * scale) / 2.0 + MINIMAP_PADDING;
-        let offset_y = (inner_h - graph_bounds.3 * scale) / 2.0 + MINIMAP_PADDING;
-
+        let (scale, offset_x, offset_y) = minimap_transform(graph_bounds);
         let flow_x = (mx - offset_x) / scale + graph_bounds.0;
         let flow_y = (my - offset_y) / scale + graph_bounds.1;
-
         state.set_center(flow_x, flow_y, container.0, container.1);
         state.clamp_viewport_extent();
         cx.notify();
@@ -286,18 +280,9 @@ fn paint_minimap(
         return;
     }
 
-    let bx = bounds.origin.x.as_f32();
-    let by = bounds.origin.y.as_f32();
-
-    // Scale graph to fit minimap with padding
-    let inner_w = MINIMAP_WIDTH - MINIMAP_PADDING * 2.0;
-    let inner_h = MINIMAP_HEIGHT - MINIMAP_PADDING * 2.0;
-    let scale_x = inner_w / graph_bounds.2;
-    let scale_y = inner_h / graph_bounds.3;
-    let scale = scale_x.min(scale_y);
-
-    let offset_x = bx + (inner_w - graph_bounds.2 * scale) / 2.0 + MINIMAP_PADDING;
-    let offset_y = by + (inner_h - graph_bounds.3 * scale) / 2.0 + MINIMAP_PADDING;
+    let (scale, ox, oy) = minimap_transform(graph_bounds);
+    let offset_x = bounds.origin.x.as_f32() + ox;
+    let offset_y = bounds.origin.y.as_f32() + oy;
 
     // Paint nodes as small rectangles
     let node_color = gpui::rgba((ink << 8) | 0x88);
@@ -369,49 +354,14 @@ fn paint_minimap(
     let vw = vp_width * scale;
     let vh = vp_height * scale;
 
-    let vp_bounds = Bounds::new(
-        Point::new(px(vx), px(vy)),
-        Size {
-            width: px(vw),
-            height: px(vh),
-        },
-    );
-    window.paint_quad(fill(vp_bounds, gpui::rgba(0x3b82f620)));
-
-    // Viewport border
-    let border_color: Background = gpui::rgba(0x3b82f6aa).into();
-    let top = Bounds::new(
-        Point::new(px(vx), px(vy)),
-        Size {
-            width: px(vw),
-            height: px(1.0),
-        },
-    );
-    window.paint_quad(fill(top, border_color));
-    let bottom = Bounds::new(
-        Point::new(px(vx), px(vy + vh)),
-        Size {
-            width: px(vw),
-            height: px(1.0),
-        },
-    );
-    window.paint_quad(fill(bottom, border_color));
-    let left = Bounds::new(
-        Point::new(px(vx), px(vy)),
-        Size {
-            width: px(1.0),
-            height: px(vh),
-        },
-    );
-    window.paint_quad(fill(left, border_color));
-    let right = Bounds::new(
-        Point::new(px(vx + vw), px(vy)),
-        Size {
-            width: px(1.0),
-            height: px(vh),
-        },
-    );
-    window.paint_quad(fill(right, border_color));
+    window.paint_quad(PaintQuad {
+        bounds: Bounds::new(Point::new(px(vx), px(vy)), Size::new(px(vw), px(vh))),
+        corner_radii: Corners::default(),
+        background: gpui::rgba(0x3b82f620).into(),
+        border_widths: Edges::all(px(1.0)),
+        border_color: gpui::rgba(0x3b82f6aa).into(),
+        border_style: BorderStyle::default(),
+    });
 }
 
 /// Compute the bounding box of all nodes in flow coordinates.

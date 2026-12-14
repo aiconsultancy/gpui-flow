@@ -34,6 +34,38 @@ fn settle(element: Div, id: SharedString, reduced: bool) -> AnyElement {
         .into_any_element()
 }
 
+fn place_floating_toolbar(
+    id: SharedString,
+    anchor: crate::overlay::Rect,
+    viewport_size: (f32, f32),
+    obstacles: &[crate::overlay::Rect],
+    window: &mut Window,
+    cx: &mut App,
+    build: impl Fn(&mut Window, &mut App) -> AnyElement,
+) -> AnyElement {
+    let mut content = build(window, cx);
+    let size = content.layout_as_root(
+        Size {
+            width: AvailableSpace::MaxContent,
+            height: AvailableSpace::MaxContent,
+        },
+        window,
+        cx,
+    );
+    let content = build(window, cx);
+    let (x, y) = crate::overlay::toolbar_position(
+        anchor,
+        (size.width.as_f32(), size.height.as_f32()),
+        viewport_size,
+        obstacles,
+    );
+    settle(
+        div().absolute().left(px(x)).top(px(y)).child(content),
+        id,
+        cx.reduce_motion() || !window.is_window_active(),
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Chrome {
     Standard,
@@ -332,20 +364,13 @@ impl FlowGraph {
         let element_id: ElementId = ElementId::Name(node.id.clone());
 
         // Build handle dot elements (skip if not connecting to reduce overhead)
-        let node_w_for_handles = node
-            .width
-            .or_else(|| node.measured_width.map(|p| p.as_f32()))
-            .unwrap_or(160.0);
-        let node_h_for_handles = node
-            .height
-            .or_else(|| node.measured_height.map(|p| p.as_f32()))
-            .unwrap_or(56.0);
+        let (node_w, node_h) = node.dimensions();
         let handle_elements = if !node.handles.is_empty() {
             self.render_handles(
                 &node.handles,
                 &node.id,
-                node_w_for_handles * viewport.zoom,
-                node_h_for_handles * viewport.zoom,
+                node_w * viewport.zoom,
+                node_h * viewport.zoom,
                 &state,
                 is_connecting,
                 snap_node_id,
@@ -805,28 +830,15 @@ impl FlowGraph {
                         }
                     });
 
-                let container = {
-                    match handle.position {
-                        HandlePosition::Top => container
-                            .top(px(-half))
-                            .left(px(node_w * frac - half))
-                            .w(px(handle_size))
-                            .h(px(handle_size)),
-                        HandlePosition::Bottom => container
-                            .bottom(px(-half))
-                            .left(px(node_w * frac - half))
-                            .w(px(handle_size))
-                            .h(px(handle_size)),
-                        HandlePosition::Left => container
-                            .left(px(-half))
-                            .top(px(node_h * frac - half))
-                            .w(px(handle_size))
-                            .h(px(handle_size)),
-                        HandlePosition::Right => container
-                            .right(px(-half))
-                            .top(px(node_h * frac - half))
-                            .w(px(handle_size))
-                            .h(px(handle_size)),
+                let container = container.w(px(handle_size)).h(px(handle_size));
+                let container = match handle.position {
+                    HandlePosition::Top => container.top(px(-half)).left(px(node_w * frac - half)),
+                    HandlePosition::Bottom => {
+                        container.bottom(px(-half)).left(px(node_w * frac - half))
+                    }
+                    HandlePosition::Left => container.left(px(-half)).top(px(node_h * frac - half)),
+                    HandlePosition::Right => {
+                        container.right(px(-half)).top(px(node_h * frac - half))
                     }
                 };
 
@@ -984,48 +996,31 @@ impl FlowGraph {
                     x += spacing;
                 }
             }
-            BackgroundPattern::Lines => {
+            BackgroundPattern::Lines | BackgroundPattern::Cross => {
                 let line_w = px(0.5);
                 let mut x = start_x;
                 while x < bw {
-                    let line = Bounds::new(
-                        Point::new(ox + px(x), oy),
-                        Size {
-                            width: line_w,
-                            height: bounds.size.height,
-                        },
-                    );
-                    window.paint_quad(gpui::fill(line, color));
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            Point::new(ox + px(x), oy),
+                            Size::new(line_w, bounds.size.height),
+                        ),
+                        color,
+                    ));
                     x += spacing;
                 }
-            }
-            BackgroundPattern::Cross => {
-                let line_w = px(0.5);
-                // Vertical lines
-                let mut x = start_x;
-                while x < bw {
-                    let line = Bounds::new(
-                        Point::new(ox + px(x), oy),
-                        Size {
-                            width: line_w,
-                            height: bounds.size.height,
-                        },
-                    );
-                    window.paint_quad(gpui::fill(line, color));
-                    x += spacing;
-                }
-                // Horizontal lines
-                let mut y = start_y;
-                while y < bh {
-                    let line = Bounds::new(
-                        Point::new(ox, oy + px(y)),
-                        Size {
-                            width: bounds.size.width,
-                            height: line_w,
-                        },
-                    );
-                    window.paint_quad(gpui::fill(line, color));
-                    y += spacing;
+                if pattern == BackgroundPattern::Cross {
+                    let mut y = start_y;
+                    while y < bh {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                Point::new(ox, oy + px(y)),
+                                Size::new(bounds.size.width, line_w),
+                            ),
+                            color,
+                        ));
+                        y += spacing;
+                    }
                 }
             }
         }
@@ -1038,60 +1033,17 @@ impl FlowGraph {
         let y = sel.start.1.min(sel.current.1) + oy;
         let w = (sel.start.0 - sel.current.0).abs();
         let h = (sel.start.1 - sel.current.1).abs();
-
         if w < 1.0 || h < 1.0 {
             return;
         }
-
-        let bounds = Bounds::new(
-            Point::new(px(x), px(y)),
-            Size {
-                width: px(w),
-                height: px(h),
-            },
-        );
-
-        // Semi-transparent blue fill
-        window.paint_quad(fill(bounds, gpui::rgba(0x3b82f618)));
-
-        // Blue border
-        let border_color: Background = gpui::rgb(0x3b82f6).into();
-        // Top
-        let top = Bounds::new(
-            Point::new(px(x), px(y)),
-            Size {
-                width: px(w),
-                height: px(1.0),
-            },
-        );
-        window.paint_quad(fill(top, border_color));
-        // Bottom
-        let bottom = Bounds::new(
-            Point::new(px(x), px(y + h - 1.0)),
-            Size {
-                width: px(w),
-                height: px(1.0),
-            },
-        );
-        window.paint_quad(fill(bottom, border_color));
-        // Left
-        let left = Bounds::new(
-            Point::new(px(x), px(y)),
-            Size {
-                width: px(1.0),
-                height: px(h),
-            },
-        );
-        window.paint_quad(fill(left, border_color));
-        // Right
-        let right = Bounds::new(
-            Point::new(px(x + w - 1.0), px(y)),
-            Size {
-                width: px(1.0),
-                height: px(h),
-            },
-        );
-        window.paint_quad(fill(right, border_color));
+        window.paint_quad(PaintQuad {
+            bounds: Bounds::new(Point::new(px(x), px(y)), Size::new(px(w), px(h))),
+            corner_radii: Corners::default(),
+            background: gpui::rgba(0x3b82f618).into(),
+            border_widths: Edges::all(px(1.0)),
+            border_color: gpui::rgb(0x3b82f6).into(),
+            border_style: BorderStyle::default(),
+        });
     }
 
     /// Paint a live animated marching-ant connection line from handle to cursor,
@@ -1122,7 +1074,6 @@ impl FlowGraph {
             HandlePosition::Top => (sx, sy - dx, tx, ty + dx),
         };
 
-        // Soft halo behind live draft curve
         let mut halo_builder = PathBuilder::stroke(px(6.0));
         halo_builder.move_to(Point::new(px(sx), px(sy)));
         halo_builder.cubic_bezier_to(
@@ -1134,89 +1085,8 @@ impl FlowGraph {
             window.paint_path(path, halo);
         }
 
-        // Animated marching-ant dashed curve
-        let steps = 28usize;
-        let mut pts = Vec::with_capacity(steps + 1);
-        for i in 0..=steps {
-            let t = i as f32 / steps as f32;
-            let mt = 1.0 - t;
-            let x = mt * mt * mt * sx
-                + 3.0 * mt * mt * t * cx1
-                + 3.0 * mt * t * t * cx2
-                + t * t * t * tx;
-            let y = mt * mt * mt * sy
-                + 3.0 * mt * mt * t * cy1
-                + 3.0 * mt * t * t * cy2
-                + t * t * t * ty;
-            pts.push((x, y));
-        }
-
-        let dash_len = 7.0f32;
-        let gap_len = 5.0f32;
-        let period = dash_len + gap_len;
-        let cycle = (period - (anim_phase % period)) % period;
-        let mut in_dash = cycle < dash_len;
-        let mut remaining = if in_dash {
-            dash_len - cycle
-        } else {
-            period - cycle
-        };
-        let mut run: Vec<(f32, f32)> = Vec::new();
-        if in_dash {
-            run.push(pts[0]);
-        }
-
-        for seg in pts.windows(2) {
-            let mut p0 = seg[0];
-            let p1 = seg[1];
-            let sdx = p1.0 - p0.0;
-            let sdy = p1.1 - p0.1;
-            let mut seg_len = (sdx * sdx + sdy * sdy).sqrt();
-            if seg_len < 0.001 {
-                continue;
-            }
-            let ux = sdx / seg_len;
-            let uy = sdy / seg_len;
-            while seg_len >= remaining {
-                let next_pt = (p0.0 + ux * remaining, p0.1 + uy * remaining);
-                if in_dash {
-                    run.push(next_pt);
-                    if run.len() >= 2 {
-                        let mut b = PathBuilder::stroke(px(2.5));
-                        b.move_to(Point::new(px(run[0].0), px(run[0].1)));
-                        for &(rx, ry) in &run[1..] {
-                            b.line_to(Point::new(px(rx), px(ry)));
-                        }
-                        if let Ok(path) = b.build() {
-                            window.paint_path(path, color);
-                        }
-                    }
-                    run.clear();
-                } else {
-                    run.push(next_pt);
-                }
-                p0 = next_pt;
-                seg_len -= remaining;
-                in_dash = !in_dash;
-                remaining = if in_dash { dash_len } else { gap_len };
-            }
-            if seg_len > 0.001 {
-                if in_dash {
-                    run.push(p1);
-                }
-                remaining -= seg_len;
-            }
-        }
-        if in_dash && run.len() >= 2 {
-            let mut b = PathBuilder::stroke(px(2.5));
-            b.move_to(Point::new(px(run[0].0), px(run[0].1)));
-            for &(rx, ry) in &run[1..] {
-                b.line_to(Point::new(px(rx), px(ry)));
-            }
-            if let Ok(path) = b.build() {
-                window.paint_path(path, color);
-            }
-        }
+        let pts = edges::sample_cubic_bezier((sx, sy), (cx1, cy1), (cx2, cy2), (tx, ty), 28);
+        edges::paint_dashed_polyline(&pts, 2.5, anim_phase, &color, window);
     }
 }
 
@@ -1643,30 +1513,14 @@ impl Render for FlowGraph {
                     && !is_connecting
                     && let Some(ref toolbar_fn) = self.node_toolbar_renderer
                 {
-                    let mut toolbar_content = toolbar_fn(node, &self.state, window, cx);
-                    let size = toolbar_content.layout_as_root(
-                        Size {
-                            width: AvailableSpace::MaxContent,
-                            height: AvailableSpace::MaxContent,
-                        },
-                        window,
-                        cx,
-                    );
-                    let toolbar_content = toolbar_fn(node, &self.state, window, cx);
-                    let (sx, sy) = crate::overlay::toolbar_position(
+                    toolbar_elements.push(place_floating_toolbar(
+                        format!("node-actions-{}", node.id).into(),
                         crate::overlay::node_rect(node, &viewport, 0.0),
-                        (size.width.as_f32(), size.height.as_f32()),
                         (win_w, win_h),
                         &obstacles,
-                    );
-                    toolbar_elements.push(settle(
-                        div()
-                            .absolute()
-                            .left(px(sx))
-                            .top(px(sy))
-                            .child(toolbar_content),
-                        format!("node-actions-{}", node.id).into(),
-                        reduced || !window.is_window_active(),
+                        window,
+                        cx,
+                        |window, cx| toolbar_fn(node, &self.state, window, cx),
                     ));
                 }
             }
@@ -1693,35 +1547,17 @@ impl Render for FlowGraph {
                 && (0.0..=win_w).contains(&lx)
                 && (0.0..=win_h).contains(&ly)
             {
-                let content =
-                    |window: &mut Window, cx: &mut App| match self.edge_toolbar_renderer.as_ref() {
-                        Some(renderer) => renderer(&edge, &self.state, window, cx),
-                        None => self.render_edge_delete(&edge),
-                    };
-                let mut toolbar_content = content(window, cx);
-                let size = toolbar_content.layout_as_root(
-                    Size {
-                        width: AvailableSpace::MaxContent,
-                        height: AvailableSpace::MaxContent,
-                    },
-                    window,
-                    cx,
-                );
-                let toolbar_content = content(window, cx);
-                let (x, y) = crate::overlay::toolbar_position(
+                toolbar_elements.push(place_floating_toolbar(
+                    format!("edge-actions-{}", edge.id).into(),
                     crate::overlay::Rect::centered((lx, ly), (0.0, 24.0)),
-                    (size.width.as_f32(), size.height.as_f32()),
                     (win_w, win_h),
                     &obstacles,
-                );
-                toolbar_elements.push(settle(
-                    div()
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .child(toolbar_content),
-                    format!("edge-actions-{}", edge.id).into(),
-                    reduced || !window.is_window_active(),
+                    window,
+                    cx,
+                    |window, cx| match self.edge_toolbar_renderer.as_ref() {
+                        Some(renderer) => renderer(&edge, &self.state, window, cx),
+                        None => self.render_edge_delete(&edge),
+                    },
                 ));
             }
         }
@@ -2092,12 +1928,7 @@ impl Render for FlowGraph {
                                 return;
                             }
                             if !event.modifiers.platform {
-                                for n in &mut state.nodes {
-                                    n.selected = false;
-                                }
-                                for e in &mut state.edges {
-                                    e.selected = false;
-                                }
+                                state.clear_selection();
                             }
                             if let Some(edge) = state.edges.iter_mut().find(|e| e.id == edge_id) {
                                 edge.selected = true;
@@ -2105,33 +1936,19 @@ impl Render for FlowGraph {
                             return;
                         }
 
+                        if !event.modifiers.platform {
+                            state.clear_selection();
+                        }
+
                         // Shift+drag (or plain drag when selection_on_drag is true) → start box selection
                         if (event.modifiers.shift || state.selection_on_drag)
                             && state.elements_selectable
                         {
-                            if !event.modifiers.platform {
-                                for n in &mut state.nodes {
-                                    n.selected = false;
-                                }
-                                for e in &mut state.edges {
-                                    e.selected = false;
-                                }
-                            }
                             state.selection_box = Some(SelectionBox {
                                 start: (mx, my),
                                 current: (mx, my),
                             });
                             return;
-                        }
-
-                        // Deselect all nodes and edges
-                        if !event.modifiers.platform {
-                            for n in &mut state.nodes {
-                                n.selected = false;
-                            }
-                            for e in &mut state.edges {
-                                e.selected = false;
-                            }
                         }
 
                         // Start pan drag
@@ -2457,12 +2274,8 @@ impl Render for FlowGraph {
                     if key == "escape" {
                         pressed_edge_delete.borrow_mut().take();
                         let changed = state_for_key.update(cx, |state, _| {
-                            if state.cancel_active_gesture() {
-                                return true;
-                            }
-                            let menu = state.context_menu.take().is_some();
-                            let focus = state.clear_focus();
-                            menu || focus
+                            state.cancel_active_gesture()
+                                || (state.context_menu.take().is_some() | state.clear_focus())
                         });
                         if changed {
                             cx.notify(entity_id);
@@ -2471,145 +2284,93 @@ impl Render for FlowGraph {
                         return;
                     }
 
-                    // Tab / Shift+Tab cycles visible keyboard focus across nodes and edges
-                    if key == "tab" && graph_focused {
-                        let reverse = event.keystroke.modifiers.shift;
-                        let moved = state_for_key
-                            .update(cx, |state, _| state.focus_next_element(reverse).is_some());
-                        if moved {
-                            cx.notify(entity_id);
-                            cx.stop_propagation();
-                        }
+                    if !graph_focused {
                         return;
                     }
 
-                    // Enter / Space toggles selection on the keyboard-focused element
-                    if (key == "enter" || key == "space") && graph_focused {
-                        let toggled =
-                            state_for_key.update(cx, |state, _| state.toggle_focused_selection());
-                        if toggled {
-                            cx.notify(entity_id);
-                            cx.stop_propagation();
-                        }
-                        return;
-                    }
-
-                    // Undo: Cmd+Z (always allowed)
-                    if key == "z"
-                        && graph_focused
-                        && event.keystroke.modifiers.platform
-                        && !event.keystroke.modifiers.shift
-                    {
-                        state_for_key.update(cx, |state, state_cx| {
-                            if state.undo() {
-                                state_cx.notify();
+                    match (mods.platform, mods.shift, key) {
+                        (false, _, "tab") => {
+                            if state_for_key
+                                .update(cx, |s, _| s.focus_next_element(mods.shift).is_some())
+                            {
+                                cx.notify(entity_id);
+                                cx.stop_propagation();
                             }
-                        });
-                        cx.notify(entity_id);
-                        return;
-                    }
-                    // Redo: Cmd+Shift+Z
-                    if key == "z"
-                        && graph_focused
-                        && event.keystroke.modifiers.platform
-                        && event.keystroke.modifiers.shift
-                    {
-                        state_for_key.update(cx, |state, state_cx| {
-                            if state.redo() {
-                                state_cx.notify();
-                            }
-                        });
-                        cx.notify(entity_id);
-                        return;
-                    }
-
-                    // Select all: Cmd+A
-                    if key == "a" && event.keystroke.modifiers.platform && graph_focused {
-                        state_for_key.update(cx, |state, _| {
-                            state.select_all();
-                        });
-                        cx.notify(entity_id);
-                        return;
-                    }
-
-                    // Copy selected nodes & internal edges: Cmd+C
-                    if key == "c" && event.keystroke.modifiers.platform && graph_focused {
-                        state_for_key.update(cx, |state, _| {
-                            state.copy_selected();
-                        });
-                        return;
-                    }
-
-                    // Paste clipboard nodes & edges: Cmd+V
-                    if key == "v" && event.keystroke.modifiers.platform && graph_focused {
-                        let pasted = state_for_key.update(cx, |state, state_cx| {
-                            let pasted = state.paste_clipboard();
-                            if pasted > 0 {
-                                state_cx.notify();
-                            }
-                            pasted
-                        });
-                        if pasted > 0 {
-                            cx.notify(entity_id);
                         }
-                        return;
-                    }
-
-                    // Duplicate selected nodes: Cmd+D
-                    if key == "d" && event.keystroke.modifiers.platform && graph_focused {
-                        let pasted = state_for_key.update(cx, |state, state_cx| {
-                            if state.copy_selected() > 0 {
-                                let pasted = state.paste_clipboard();
-                                if pasted > 0 {
-                                    state_cx.notify();
+                        (false, _, "enter" | "space") => {
+                            if state_for_key.update(cx, |s, _| s.toggle_focused_selection()) {
+                                cx.notify(entity_id);
+                                cx.stop_propagation();
+                            }
+                        }
+                        (true, false, "z") => {
+                            state_for_key.update(cx, |s, scx| {
+                                if s.undo() {
+                                    scx.notify();
                                 }
-                                pasted
-                            } else {
-                                0
-                            }
-                        });
-                        if pasted > 0 {
+                            });
                             cx.notify(entity_id);
                         }
-                        return;
-                    }
-
-                    // Arrow-key nudging (8px, or 24px with Shift)
-                    if graph_focused && !event.keystroke.modifiers.platform {
-                        let step = if event.keystroke.modifiers.shift {
-                            24.0
-                        } else {
-                            8.0
-                        };
-                        let nudge = match key {
-                            "up" => Some((0.0, -step)),
-                            "down" => Some((0.0, step)),
-                            "left" => Some((-step, 0.0)),
-                            "right" => Some((step, 0.0)),
-                            _ => None,
-                        };
-                        if let Some((dx, dy)) = nudge {
-                            let moved = state_for_key
-                                .update(cx, |state, _| state.nudge_selected_nodes(dx, dy));
-                            if moved {
+                        (true, true, "z") => {
+                            state_for_key.update(cx, |s, scx| {
+                                if s.redo() {
+                                    scx.notify();
+                                }
+                            });
+                            cx.notify(entity_id);
+                        }
+                        (true, _, "a") => {
+                            state_for_key.update(cx, |s, _| s.select_all());
+                            cx.notify(entity_id);
+                        }
+                        (true, _, "c") => {
+                            state_for_key.update(cx, |s, _| {
+                                s.copy_selected();
+                            });
+                        }
+                        (true, _, "v" | "d") => {
+                            let duplicate = key == "d";
+                            let pasted = state_for_key.update(cx, |s, scx| {
+                                let count = if duplicate && s.copy_selected() == 0 {
+                                    0
+                                } else {
+                                    s.paste_clipboard()
+                                };
+                                if count > 0 {
+                                    scx.notify();
+                                }
+                                count
+                            });
+                            if pasted > 0 {
                                 cx.notify(entity_id);
                             }
-                            return;
                         }
-                    }
-
-                    let is_delete_key = state_for_key
-                        .read(cx)
-                        .delete_key_codes
-                        .iter()
-                        .any(|k| k.as_ref() == key);
-                    if is_delete_key && graph_focused {
-                        state_for_key.update(cx, |state, state_cx| {
-                            if state.delete_selected() {
-                                state_cx.notify();
+                        (false, _, "up" | "down" | "left" | "right") => {
+                            let step = if mods.shift { 24.0 } else { 8.0 };
+                            let (dx, dy) = match key {
+                                "up" => (0.0, -step),
+                                "down" => (0.0, step),
+                                "left" => (-step, 0.0),
+                                _ => (step, 0.0),
+                            };
+                            if state_for_key.update(cx, |s, _| s.nudge_selected_nodes(dx, dy)) {
+                                cx.notify(entity_id);
                             }
-                        });
-                        cx.notify(entity_id);
+                        }
+                        _ if state_for_key
+                            .read(cx)
+                            .delete_key_codes
+                            .iter()
+                            .any(|k| k.as_ref() == key) =>
+                        {
+                            state_for_key.update(cx, |s, scx| {
+                                if s.delete_selected() {
+                                    scx.notify();
+                                }
+                            });
+                            cx.notify(entity_id);
+                        }
+                        _ => {}
                     }
                 }
             })
@@ -2619,26 +2380,18 @@ impl Render for FlowGraph {
                 move |event, _window, cx| {
                     let delta = event.delta.pixel_delta(px(20.0));
                     let (ox, oy) = origin.get();
-                    let mouse_pos =
-                        Point::new(event.position.x - px(ox), event.position.y - px(oy));
+                    let anchor = (
+                        event.position.x.as_f32() - ox,
+                        event.position.y.as_f32() - oy,
+                    );
 
                     state_for_scroll.update(cx, |state, _| {
-                        let wants_zoom = if state.pan_on_scroll {
-                            event.modifiers.platform || event.modifiers.control
-                        } else {
-                            true
-                        };
+                        let wants_zoom = !state.pan_on_scroll
+                            || event.modifiers.platform
+                            || event.modifiers.control;
                         if wants_zoom && state.zoom_on_scroll {
                             state.viewport_transition = None;
-                            let zoom_delta = -delta.y.as_f32() * 0.01;
-                            let old_zoom = state.viewport.zoom;
-                            let new_zoom =
-                                (old_zoom + zoom_delta).clamp(state.min_zoom, state.max_zoom);
-                            let mx = mouse_pos.x.as_f32();
-                            let my = mouse_pos.y.as_f32();
-                            state.viewport.x = mx - (mx - state.viewport.x) * (new_zoom / old_zoom);
-                            state.viewport.y = my - (my - state.viewport.y) * (new_zoom / old_zoom);
-                            state.viewport.zoom = new_zoom;
+                            state.zoom_at(state.viewport.zoom - delta.y.as_f32() * 0.01, anchor);
                             state.clamp_viewport_extent();
                         } else if state.pan_on_scroll {
                             state.viewport_transition = None;
@@ -2656,19 +2409,14 @@ impl Render for FlowGraph {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
                     let (ox, oy) = origin.get();
-                    let mouse_pos =
-                        Point::new(event.position.x - px(ox), event.position.y - px(oy));
+                    let anchor = (
+                        event.position.x.as_f32() - ox,
+                        event.position.y.as_f32() - oy,
+                    );
                     let zoom_delta = event.delta;
                     state_for_pinch.update(cx, |state, _| {
                         state.viewport_transition = None;
-                        let old_zoom = state.viewport.zoom;
-                        let new_zoom =
-                            (old_zoom * (1.0 + zoom_delta)).clamp(state.min_zoom, state.max_zoom);
-                        let mx = mouse_pos.x.as_f32();
-                        let my = mouse_pos.y.as_f32();
-                        state.viewport.x = mx - (mx - state.viewport.x) * (new_zoom / old_zoom);
-                        state.viewport.y = my - (my - state.viewport.y) * (new_zoom / old_zoom);
-                        state.viewport.zoom = new_zoom;
+                        state.zoom_at(state.viewport.zoom * (1.0 + zoom_delta), anchor);
                     });
                     cx.notify(entity_id);
                 }
