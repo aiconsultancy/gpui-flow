@@ -15,7 +15,7 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 - **Edge types** — Bezier, SimpleBezier, Straight, Step, and SmoothStep, with per-edge color and stroke width
 - **Edge labels** at midpoints
 - **Pan & zoom** — scroll, drag, pinch-to-zoom with zoom-toward-cursor
-- **Node dragging** — single and multi-select drag with snap-to-grid
+- **Node dragging** — a 3 px drag threshold, group-preserving grid snaps and equal-spacing guides. Hold Option/Alt to move freely. Escape cancels a drag, resize, wire or bend without consuming undo history.
 - **Selection** — click, Cmd+click multi-select, Shift+drag box selection, Cmd+A select all
 - **Connect handles** — drag from source to target with snap-to-handle and visual feedback
 - **Connection validation** — no self-connections, no duplicates, per-handle `is_connectable`
@@ -24,7 +24,10 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 - **Delete** — Backspace/Delete removes selected nodes and cascades edge removal
 - **Undo/Redo** — Cmd+Z / Cmd+Shift+Z with 100-entry history
 - **Focus management** — child elements (inputs, buttons) properly capture keyboard focus
-- **Minimap** — bird's-eye view with viewport indicator and click-to-pan
+- **Dependency trace** — hold T on a selected or focused node. Left and Right follow the first incoming or outgoing link; add Shift for the last link. Release T to exit.
+- **Spatial history** — undo and redo keep the camera in place for graph edits. Click Reveal or press Shift+H to visit an offscreen change.
+- **Motion** — the graph respects GPUI's reduced-motion preference. Shift+M toggles it for the current GPUI session.
+- **Minimap** — compact when the graph fits, expandable for click-to-pan
 - **Controls panel** — zoom +/-, fit-view buttons
 - **Document images** — SVG and PNG preserve graph shapes, labels, and routes. They render the document rather than capturing custom GPUI widgets or animation.
 - **Background patterns** — Dots, Lines, Cross grid

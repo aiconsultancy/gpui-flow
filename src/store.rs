@@ -8,6 +8,214 @@ use crate::types::*;
 mod remediation_tests {
     use super::*;
 
+    #[test]
+    fn drag_deadzone_is_screen_space_and_anchors_grabbed_node() {
+        for zoom in [0.25, 2.0] {
+            let mut nodes = nodes();
+            nodes[0].selected = true;
+            nodes[1].selected = true;
+            let mut state = FlowState::new(nodes, vec![]);
+            state.viewport.zoom = zoom;
+            state.snap_to_grid = true;
+            state.proximity_connect_radius = Some(1000.0);
+            let mouse = state.viewport.flow_to_screen(state.nodes[1].position);
+            state.start_node_drag(&"b".into(), false, mouse);
+            assert!(!state.update_node_drag((mouse.0 + 2.0, mouse.1), false));
+            assert_eq!(state.nodes[1].position, FlowPoint::new(200.0, 20.0));
+            assert!(state.proximity_preview.is_none());
+            assert!(!state.nodes.iter().any(|node| node.dragging));
+            assert_eq!(
+                state.drag_state.as_ref().unwrap().node_origins[0]
+                    .0
+                    .as_ref(),
+                "b"
+            );
+            state.update_node_drag((mouse.0 + 31.0, mouse.1 + 11.0), false);
+            let offset = state.nodes[1].position.x - state.nodes[0].position.x;
+            assert_eq!(offset, 190.0);
+            state.end_gesture();
+            assert_eq!(state.undo_depth(), 1);
+            assert!(state.undo());
+            assert_eq!(state.nodes[0].position, FlowPoint::new(10.0, 20.0));
+        }
+    }
+
+    #[test]
+    fn cancelling_geometry_restores_redo_and_focus_without_history_mutation() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.push_undo();
+        state.nodes[0].position.x = 99.0;
+        state.undo();
+        state.focused_element = Some(FocusedElement::Node("a".into()));
+        state.start_node_drag(&"a".into(), false, (10.0, 20.0));
+        state.update_node_drag((70.0, 60.0), true);
+        assert_eq!((state.undo_depth(), state.redo_depth()), (0, 1));
+        assert!(state.cancel_active_gesture());
+        assert_eq!(state.nodes[0].position, FlowPoint::new(10.0, 20.0));
+        assert!(state.focused_element.is_some());
+        assert_eq!((state.undo_depth(), state.redo_depth()), (0, 1));
+        assert!(state.redo());
+        assert_eq!(state.nodes[0].position.x, 99.0);
+    }
+
+    #[test]
+    fn guide_acquisition_and_release_are_screen_space_and_alt_suspends_magnets() {
+        for zoom in [0.25, 2.0] {
+            let mut state = FlowState::new(
+                vec![
+                    FlowNode::new("a", 0.0, 0.0).size(10.0, 10.0),
+                    FlowNode::new("b", 200.0, 200.0).size(10.0, 10.0),
+                ],
+                vec![],
+            );
+            state.viewport.zoom = zoom;
+            state.start_node_drag(&"a".into(), false, (0.0, 0.0));
+            state.update_node_drag((200.0 * zoom - 7.0, 0.0), false);
+            assert_eq!(state.nodes[0].position.x, 200.0);
+            state.update_node_drag((200.0 * zoom - 10.0, 0.0), false);
+            assert_eq!(state.nodes[0].position.x, 200.0);
+            state.update_node_drag((200.0 * zoom - 10.0, 0.0), true);
+            assert_eq!(state.nodes[0].position.x, 200.0 - 10.0 / zoom);
+            assert!(state.helper_lines.vertical.is_none());
+        }
+    }
+
+    #[test]
+    fn equal_spacing_brackets_report_actual_gap_and_grid_keeps_guides_visible() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 150.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("left", 0.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("right", 400.0, 0.0).size(100.0, 50.0),
+            ],
+            vec![],
+        );
+        state.start_node_drag(&"a".into(), false, (150.0, 0.0));
+        state.update_node_drag((203.0, 0.0), false);
+        assert_eq!(state.nodes[0].position.x, 200.0);
+        assert_eq!(state.helper_lines.spacing[0].unwrap().gap, 100.0);
+        assert_eq!(state.helper_lines.spacing[1].unwrap().gap, 100.0);
+        state.snap_to_grid = true;
+        state.update_node_drag((203.0, 0.0), false);
+        assert_eq!(state.helper_lines.horizontal, Some(0.0));
+    }
+
+    #[test]
+    fn cancelled_wire_and_reconnect_leave_no_releasable_draft_or_history() {
+        for reconnect in [false, true] {
+            let mut state = FlowState::new(nodes(), vec![FlowEdge::new("edge", "a", "b")]);
+            state.connecting = Some(ConnectionDraft {
+                from_node: "a".into(),
+                from_handle: Some("out".into()),
+                from_type: HandleType::Source,
+                from_position: HandlePosition::Right,
+                from_point: (110.0, 45.0),
+                to_point: (400.0, 45.0),
+                snap_target: None,
+                reconnecting_edge: reconnect.then(|| "edge".into()),
+            });
+            assert!(state.cancel_active_gesture());
+            assert!(state.connecting.take().is_none());
+            assert_eq!(state.edges.len(), 1);
+            assert_eq!(state.edges[0].target.as_ref(), "b");
+            assert_eq!((state.undo_depth(), state.redo_depth()), (0, 0));
+        }
+    }
+
+    #[test]
+    fn resize_and_bend_cancellation_restore_geometry_and_commits_are_atomic() {
+        let mut state = FlowState::new(
+            nodes(),
+            vec![FlowEdge::new("edge", "a", "b").waypoints(vec![FlowPoint::new(120.0, 90.0)])],
+        );
+        state.begin_gesture();
+        state.resize_state = Some(ResizeState {
+            node_id: "a".into(),
+            origin_mouse: (0.0, 0.0),
+            origin_size: (100.0, 50.0),
+        });
+        state.record_gesture_change();
+        state.nodes[0].width = Some(300.0);
+        state.nodes[0].height = Some(150.0);
+        assert!(state.cancel_active_gesture());
+        assert_eq!(state.nodes[0].dimensions(), (100.0, 50.0));
+        state.begin_gesture();
+        state.waypoint_drag = Some(WaypointDragState {
+            edge_id: "edge".into(),
+            index: 0,
+        });
+        state.record_gesture_change();
+        state.edges[0].waypoints[0] = FlowPoint::new(200.0, 200.0);
+        assert!(state.cancel_active_gesture());
+        assert_eq!(state.edges[0].waypoints[0], FlowPoint::new(120.0, 90.0));
+        assert_eq!(state.undo_depth(), 0);
+        state.begin_gesture();
+        state.record_gesture_change();
+        state.nodes[0].width = Some(300.0);
+        state.record_gesture_change();
+        state.nodes[0].width = Some(400.0);
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_eq!(state.nodes[0].dimensions(), (100.0, 50.0));
+        assert!(state.redo());
+        assert_eq!(state.nodes[0].width, Some(400.0));
+    }
+
+    #[test]
+    fn returning_to_original_geometry_preserves_both_history_depths() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.push_undo();
+        state.nodes[0].position.x = 99.0;
+        state.undo();
+        state.start_node_drag(&"a".into(), false, (10.0, 20.0));
+        state.update_node_drag((80.0, 80.0), true);
+        state.update_node_drag((10.0, 20.0), true);
+        state.end_gesture();
+        assert_eq!((state.undo_depth(), state.redo_depth()), (0, 1));
+    }
+
+    #[test]
+    fn direct_pan_interrupts_camera_at_displayed_transform() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.animate_viewport_to(
+            Viewport {
+                x: 100.0,
+                y: 200.0,
+                zoom: 2.0,
+            },
+            200,
+        );
+        let started = state.viewport_transition.unwrap().started_at;
+        state.step_viewport_transition(started + std::time::Duration::from_millis(100));
+        let displayed = state.viewport;
+        state.start_pan((10.0, 20.0));
+        assert!(state.viewport_transition.is_none());
+        state.update_pan((35.0, 14.0));
+        assert_eq!(state.viewport.x, displayed.x + 25.0);
+        assert_eq!(state.viewport.y, displayed.y - 6.0);
+        assert!(!state.step_viewport_transition(started + std::time::Duration::from_secs(1)));
+        assert_eq!(state.viewport.x, displayed.x + 25.0);
+        assert_eq!(state.viewport.zoom, displayed.zoom);
+    }
+
+    #[test]
+    fn proximity_connection_and_drag_commit_as_one_history_step() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.start_node_drag(&"a".into(), false, (10.0, 20.0));
+        state.update_node_drag((80.0, 80.0), true);
+        assert!(state.complete_connection(&connection(), None, None, None));
+        assert_eq!(state.undo_depth(), 0);
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert!(state.edges.is_empty());
+        assert_eq!(state.nodes[0].position, FlowPoint::new(10.0, 20.0));
+        assert!(state.redo());
+        assert_eq!(state.edges.len(), 1);
+        assert_eq!(state.nodes[0].position, FlowPoint::new(80.0, 80.0));
+    }
+
     fn nodes() -> Vec<FlowNode> {
         vec![
             FlowNode::new("a", 10.0, 20.0)
@@ -188,7 +396,7 @@ mod remediation_tests {
         state.nodes[0].position.x = 90.0;
         state.nodes[0].dragging = true;
         state.record_gesture_change();
-        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.undo_depth(), 0);
         state.drag_state = Some(DragState {
             origin_mouse: (0.0, 0.0),
             node_origins: vec![],
@@ -544,7 +752,7 @@ mod remediation_tests {
             let mut state = FlowState::new(nodes, vec![]);
             state.elements_selectable = globally_selectable;
             state.start_node_drag(&"a".into(), false, (20.0, 30.0));
-            assert!(state.nodes[0].dragging);
+            assert!(!state.nodes[0].dragging);
             assert!(!state.nodes[0].selected);
             assert!(state.nodes[1].selected);
             assert!(!state.nodes[1].dragging);
@@ -603,6 +811,7 @@ pub struct FlowState {
     pub focused_element: Option<FocusedElement>,
     /// Active smooth viewport transition (cubic ease-out).
     pub viewport_transition: Option<ViewportTransition>,
+    pub(crate) history_cue: Option<crate::history_cue::HistoryCue>,
     /// Optional radius (in flow pixels) for Proximity Auto-Connect while dragging.
     pub proximity_connect_radius: Option<f32>,
     /// Active `(source, target)` preview edge computed while dragging near a neighbor.
@@ -612,6 +821,7 @@ pub struct FlowState {
     redo_stack: Vec<HistoryEntry>,
     gesture_active: bool,
     gesture_recorded: bool,
+    gesture_snapshot: Option<HistoryEntry>,
     // Clipboard for copy/paste (Cmd+C / Cmd+V)
     clipboard_nodes: Vec<FlowNode>,
     clipboard_edges: Vec<FlowEdge>,
@@ -685,12 +895,14 @@ impl FlowState {
             context_menu: None,
             focused_element: None,
             viewport_transition: None,
+            history_cue: None,
             proximity_connect_radius: None,
             proximity_preview: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             gesture_active: false,
             gesture_recorded: false,
+            gesture_snapshot: None,
             clipboard_nodes: Vec::new(),
             clipboard_edges: Vec::new(),
             paste_count: 0,
@@ -730,6 +942,8 @@ impl FlowState {
 
     /// Push the current state onto the undo stack. Call before destructive operations.
     pub fn push_undo(&mut self) {
+        self.end_gesture();
+        self.history_cue = None;
         self.undo_stack.push(self.snapshot());
         // Clear redo stack on new action
         self.redo_stack.clear();
@@ -777,6 +991,7 @@ impl FlowState {
 
     /// Cancel gestures and clear cached presentation state after document replacement.
     pub fn clear_interactions(&mut self) {
+        self.history_cue = None;
         self.cancel_gestures();
         self.context_menu = None;
         self.viewport_transition = None;
@@ -796,6 +1011,7 @@ impl FlowState {
         self.proximity_preview = None;
         self.gesture_active = false;
         self.gesture_recorded = false;
+        self.gesture_snapshot = None;
         for node in &mut self.nodes {
             node.dragging = false;
         }
@@ -867,12 +1083,14 @@ impl FlowState {
     pub(crate) fn begin_gesture(&mut self) {
         self.gesture_active = true;
         self.gesture_recorded = false;
+        self.gesture_snapshot = None;
     }
 
     pub(crate) fn start_node_drag(&mut self, id: &NodeId, multi: bool, mouse: (f32, f32)) {
         if !self.interactive || self.connecting.is_some() || self.resize_state.is_some() {
             return;
         }
+        self.viewport_transition = None;
         let Some(node) = self.get_node(id).filter(|node| !node.hidden) else {
             return;
         };
@@ -931,6 +1149,9 @@ impl FlowState {
             }
             cursor += 1;
         }
+        // Keep the grabbed node first, independent of document storage order.
+        ids.retain(|candidate| candidate != id);
+        ids.insert(0, id.clone());
         let node_origins = ids
             .iter()
             .filter_map(|id| {
@@ -943,25 +1164,182 @@ impl FlowState {
             origin_mouse: mouse,
             node_origins,
         });
-        for node in &mut self.nodes {
-            node.dragging = ids.contains(&node.id);
-        }
     }
 
     pub(crate) fn record_gesture_change(&mut self) {
         if self.gesture_active && !self.gesture_recorded {
             self.gesture_recorded = true;
-            self.undo_stack.push(self.snapshot());
-            self.redo_stack.clear();
-            if self.undo_stack.len() > 100 {
-                self.undo_stack.remove(0);
-            }
+            self.gesture_snapshot = Some(self.snapshot());
         }
     }
 
     pub(crate) fn end_gesture(&mut self) {
+        if let Some(snapshot) = self.gesture_snapshot.take() {
+            let changed = snapshot.nodes.len() != self.nodes.len()
+                || snapshot.edges.len() != self.edges.len()
+                || snapshot
+                    .nodes
+                    .iter()
+                    .zip(&self.nodes)
+                    .any(|(before, after)| {
+                        before.id != after.id
+                            || before.position != after.position
+                            || before.width != after.width
+                            || before.height != after.height
+                    })
+                || snapshot
+                    .edges
+                    .iter()
+                    .zip(&self.edges)
+                    .any(|(before, after)| {
+                        before.id != after.id
+                            || before.waypoints != after.waypoints
+                            || before.source != after.source
+                            || before.target != after.target
+                            || before.source_handle != after.source_handle
+                            || before.target_handle != after.target_handle
+                    });
+            if changed {
+                self.history_cue = None;
+                self.undo_stack.push(snapshot);
+                self.redo_stack.clear();
+                if self.undo_stack.len() > 100 {
+                    self.undo_stack.remove(0);
+                }
+            }
+        }
         self.gesture_active = false;
         self.gesture_recorded = false;
+    }
+
+    /// Roll back direct manipulation without consuming undo or redo history.
+    pub fn cancel_active_gesture(&mut self) -> bool {
+        let active = self.drag_state.is_some()
+            || self.resize_state.is_some()
+            || self.waypoint_drag.is_some()
+            || self.connecting.is_some()
+            || self.pan_drag.is_some()
+            || self.selection_box.is_some();
+        if let Some(snapshot) = self.gesture_snapshot.take() {
+            // Preserve keyboard focus and the displayed camera when rolling back geometry.
+            let focus = self.focused_element.clone();
+            self.restore(snapshot);
+            self.focused_element = focus;
+        }
+        self.cancel_gestures();
+        active
+    }
+
+    /// Move an armed selection. Alt suspends grid, alignment, spacing and proximity magnets.
+    pub(crate) fn update_node_drag(&mut self, mouse: (f32, f32), suspend: bool) -> bool {
+        let Some(drag) = self.drag_state.as_ref() else {
+            return false;
+        };
+        let screen_dx = mouse.0 - drag.origin_mouse.0;
+        let screen_dy = mouse.1 - drag.origin_mouse.1;
+        let origins = drag.node_origins.clone();
+        let Some((primary_id, primary_origin)) = origins.first() else {
+            return false;
+        };
+        let armed = !self.nodes.iter().any(|node| node.dragging);
+        if armed && screen_dx.hypot(screen_dy) < 3.0 {
+            return false;
+        }
+        let ids: Vec<_> = origins.iter().map(|(id, _)| id.clone()).collect();
+        let zoom = self.viewport.zoom;
+        let mut x = primary_origin.x + screen_dx / zoom;
+        let mut y = primary_origin.y + screen_dy / zoom;
+        let grid = self.snap_to_grid && !suspend;
+        if grid {
+            let (gx, gy) = self.snap_grid;
+            x = (x / gx).round() * gx;
+            y = (y / gy).round() * gy;
+        }
+        let mut guides = HelperLines::default();
+        if self.snap_helper_lines && !suspend {
+            let (sx, sy, helper) = self.compute_helper_snap(&ids, primary_id, x, y, 8.0 / zoom);
+            guides = helper;
+            // With grid enabled the same guides remain informative, but never override the grid.
+            if !grid {
+                x = sx;
+                y = sy;
+            } else {
+                if sx != x {
+                    guides.spacing[0] = None;
+                    guides.spacing[1] = None;
+                }
+                if sy != y {
+                    guides.spacing[2] = None;
+                    guides.spacing[3] = None;
+                }
+            }
+        }
+        let mut dx = x - primary_origin.x;
+        let mut dy = y - primary_origin.y;
+        // Constrain the shared delta, not each member independently.
+        if let Some(((min_x, min_y), (max_x, max_y))) = self.node_extent {
+            let lower_x = origins
+                .iter()
+                .map(|(_, p)| min_x - p.x)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let upper_x = origins
+                .iter()
+                .map(|(_, p)| max_x - p.x)
+                .fold(f32::INFINITY, f32::min);
+            let lower_y = origins
+                .iter()
+                .map(|(_, p)| min_y - p.y)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let upper_y = origins
+                .iter()
+                .map(|(_, p)| max_y - p.y)
+                .fold(f32::INFINITY, f32::min);
+            if lower_x <= upper_x {
+                dx = dx.clamp(lower_x, upper_x);
+            }
+            if lower_y <= upper_y {
+                dy = dy.clamp(lower_y, upper_y);
+            }
+        }
+        if origins.iter().any(|(id, origin)| {
+            self.get_node(id)
+                .is_some_and(|node| node.position != FlowPoint::new(origin.x + dx, origin.y + dy))
+        }) {
+            self.record_gesture_change();
+        }
+        for (id, origin) in &origins {
+            if let Some(node) = self.get_node_mut(id) {
+                node.position = FlowPoint::new(origin.x + dx, origin.y + dy);
+                node.dragging = true;
+            }
+        }
+        self.helper_lines = guides;
+        self.proximity_preview = if suspend {
+            None
+        } else {
+            self.proximity_connect_radius
+                .and_then(|radius| self.find_proximity_candidate(primary_id, radius))
+        };
+        true
+    }
+
+    pub(crate) fn start_pan(&mut self, mouse: (f32, f32)) {
+        self.viewport_transition = None;
+        self.pan_drag = Some(PanDragState {
+            start_mouse: mouse,
+            start_viewport: (self.viewport.x, self.viewport.y),
+        });
+    }
+
+    pub(crate) fn update_pan(&mut self, mouse: (f32, f32)) -> bool {
+        let Some(pan) = self.pan_drag else {
+            return false;
+        };
+        self.viewport_transition = None;
+        self.viewport.x = pan.start_viewport.0 + mouse.0 - pan.start_mouse.0;
+        self.viewport.y = pan.start_viewport.1 + mouse.1 - pan.start_mouse.1;
+        self.clamp_viewport_extent();
+        true
     }
 
     /// Returns true if at least one undo entry is available.
@@ -986,11 +1364,15 @@ impl FlowState {
 
     /// Undo the last operation. Returns true if undo was performed.
     pub fn undo(&mut self) -> bool {
+        self.end_gesture();
         if let Some(entry) = self.undo_stack.pop() {
+            let cue =
+                crate::history_cue::HistoryCue::between(self, &entry.nodes, &entry.edges, "Undo");
             let mut snapshot = self.snapshot();
             snapshot.viewport = entry.viewport.map(|_| self.viewport);
             self.redo_stack.push(snapshot);
             self.restore(entry);
+            self.history_cue = cue;
             true
         } else {
             false
@@ -999,11 +1381,15 @@ impl FlowState {
 
     /// Redo the last undone operation. Returns true if redo was performed.
     pub fn redo(&mut self) -> bool {
+        self.end_gesture();
         if let Some(entry) = self.redo_stack.pop() {
+            let cue =
+                crate::history_cue::HistoryCue::between(self, &entry.nodes, &entry.edges, "Redo");
             let mut snapshot = self.snapshot();
             snapshot.viewport = entry.viewport.map(|_| self.viewport);
             self.undo_stack.push(snapshot);
             self.restore(entry);
+            self.history_cue = cue;
             true
         } else {
             false
@@ -1987,13 +2373,15 @@ impl FlowState {
             .or_else(|| primary.measured_height.map(|p| p.as_f32()))
             .unwrap_or(54.0);
 
-        let mut best_dx = threshold + 1.0;
+        let mut best_dx = f32::INFINITY;
         let mut snap_x = proposed_x;
         let mut guide_x: Option<f32> = None;
+        let mut retained_x = false;
 
-        let mut best_dy = threshold + 1.0;
+        let mut best_dy = f32::INFINITY;
         let mut snap_y = proposed_y;
         let mut guide_y: Option<f32> = None;
+        let mut retained_y = false;
 
         for other in &self.nodes {
             if other.hidden || other.z_index < 0 || dragged_ids.contains(&other.id) {
@@ -2024,10 +2412,15 @@ impl FlowState {
             ];
             for (p_edge, o_edge, target_x) in x_pairs {
                 let dist = (p_edge - o_edge).abs();
-                if dist <= threshold && dist < best_dx {
+                let retained = self.helper_lines.vertical == Some(o_edge);
+                let radius = if retained { threshold * 1.5 } else { threshold };
+                if dist <= radius
+                    && ((retained && !retained_x) || (retained == retained_x && dist < best_dx))
+                {
                     best_dx = dist;
                     snap_x = target_x;
                     guide_x = Some(o_edge);
+                    retained_x = retained;
                 }
             }
 
@@ -2047,20 +2440,98 @@ impl FlowState {
             ];
             for (p_edge, o_edge, target_y) in y_pairs {
                 let dist = (p_edge - o_edge).abs();
-                if dist <= threshold && dist < best_dy {
+                let retained = self.helper_lines.horizontal == Some(o_edge);
+                let radius = if retained { threshold * 1.5 } else { threshold };
+                if dist <= radius
+                    && ((retained && !retained_y) || (retained == retained_y && dist < best_dy))
+                {
                     best_dy = dist;
                     snap_y = target_y;
                     guide_y = Some(o_edge);
+                    retained_y = retained;
                 }
             }
         }
 
+        let mut spacing = [None; 4];
+        let others: Vec<_> = self
+            .nodes
+            .iter()
+            .filter(|node| !node.hidden && node.z_index >= 0 && !dragged_ids.contains(&node.id))
+            .collect();
+        for horizontal in [true, false] {
+            let (p, size, cross, cross_size, index) = if horizontal {
+                (proposed_x, pw, proposed_y, ph, 0)
+            } else {
+                (proposed_y, ph, proposed_x, pw, 2)
+            };
+            let mut before: Option<f32> = None;
+            let mut after: Option<f32> = None;
+            for node in &others {
+                let (w, h) = node.dimensions();
+                let (start, end, c, cs) = if horizontal {
+                    (node.position.x, node.position.x + w, node.position.y, h)
+                } else {
+                    (node.position.y, node.position.y + h, node.position.x, w)
+                };
+                if c >= cross + cross_size || c + cs <= cross {
+                    continue;
+                }
+                if end <= p && before.is_none_or(|old| end > old) {
+                    before = Some(end);
+                }
+                if start >= p + size && after.is_none_or(|old| start < old) {
+                    after = Some(start);
+                }
+            }
+            let (Some(before), Some(after)) = (before, after) else {
+                continue;
+            };
+            let target = (before + after - size) * 0.5;
+            let distance = (target - p).abs();
+            let retained = self.helper_lines.spacing[index].is_some();
+            let radius = threshold * if retained { 1.5 } else { 1.0 };
+            let best = if horizontal { best_dx } else { best_dy };
+            if (horizontal && retained_x) || (!horizontal && retained_y) {
+                continue;
+            }
+            if distance > radius || distance > best {
+                continue;
+            }
+            let cross = cross + cross_size * 0.5;
+            let point = |along| {
+                if horizontal {
+                    FlowPoint::new(along, cross)
+                } else {
+                    FlowPoint::new(cross, along)
+                }
+            };
+            let gap = target - before;
+            spacing[index] = Some(SpacingGuide {
+                start: point(before),
+                end: point(target),
+                gap,
+            });
+            spacing[index + 1] = Some(SpacingGuide {
+                start: point(target + size),
+                end: point(after),
+                gap,
+            });
+            if horizontal {
+                snap_x = target;
+                guide_x = None;
+            } else {
+                snap_y = target;
+                guide_y = None;
+            }
+        }
         (
             snap_x,
             snap_y,
             HelperLines {
                 horizontal: guide_y,
                 vertical: guide_x,
+                spacing,
             },
         )
     }

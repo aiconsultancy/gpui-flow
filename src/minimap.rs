@@ -20,6 +20,8 @@ pub struct Minimap {
     bg_color: u32,
     border_color: u32,
     origin: Rc<Cell<(f32, f32)>>,
+    expanded: Option<bool>,
+    subscription: Option<Subscription>,
 }
 
 impl Minimap {
@@ -30,6 +32,8 @@ impl Minimap {
             bg_color: 0x1a1a1a,
             border_color: 0x3f3f46,
             origin: Rc::new(Cell::new((0.0, 0.0))),
+            expanded: None,
+            subscription: None,
         }
     }
 
@@ -48,6 +52,9 @@ impl Minimap {
 
 impl Render for Minimap {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.subscription.is_none() {
+            self.subscription = Some(cx.observe(&self.state, |_, _, cx| cx.notify()));
+        }
         let state_for_canvas = self.state.clone();
         let state_for_mouse = self.state.clone();
         let entity_id = cx.entity_id();
@@ -55,9 +62,64 @@ impl Render for Minimap {
         let origin_for_canvas = self.origin.clone();
         let origin_for_down = self.origin.clone();
         let origin_for_move = self.origin.clone();
+        let state = self.state.read(cx);
+        let container = state.canvas_size.unwrap_or(container);
+        let fits = graph_fits_view(state, container);
+        let expanded = self.expanded.unwrap_or(!fits);
+        let (width, height) = if expanded {
+            (MINIMAP_WIDTH, MINIMAP_HEIGHT)
+        } else {
+            (60.0, 28.0)
+        };
+        // Keep the selected shape and its resize grips reachable in this corner.
+        let obscures_selection = state
+            .nodes
+            .iter()
+            .filter(|node| node.selected && !node.hidden)
+            .any(|node| {
+                let (x, y) = state.viewport.flow_to_screen(node.position);
+                let (w, h) = node.dimensions();
+                x + w * state.viewport.zoom + 8.0 > container.0 - width - 16.0
+                    && y + h * state.viewport.zoom + 8.0 > container.1 - height - 16.0
+                    && x - 8.0 < container.0 - 16.0
+                    && y - 8.0 < container.1 - 16.0
+            });
+        if obscures_selection {
+            return div().into_any_element();
+        }
+        if !expanded {
+            return div()
+                .id("flow-minimap-expand")
+                .role(Role::Button)
+                .aria_label("Show graph minimap")
+                .focusable()
+                .tab_stop(true)
+                .w(px(width))
+                .h(px(height))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .bg(gpui::rgb(self.bg_color))
+                .border_1()
+                .border_color(gpui::rgb(self.border_color))
+                .text_xs()
+                .text_color(gpui::rgb(minimap_ink(self.bg_color)))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expanded = Some(true);
+                    cx.notify();
+                }))
+                .child("Map")
+                .into_any_element();
+        }
+        let bg = self.bg_color;
+        let ink = minimap_ink(bg);
 
         div()
             .id("flow-minimap")
+            .relative()
             .w(px(MINIMAP_WIDTH))
             .h(px(MINIMAP_HEIGHT))
             .bg(gpui::rgb(self.bg_color))
@@ -72,10 +134,39 @@ impl Render for Minimap {
                     move |bounds, _: (), window, cx| {
                         origin_for_canvas.set((bounds.origin.x.as_f32(), bounds.origin.y.as_f32()));
                         let state = state_for_canvas.read(cx);
-                        paint_minimap(&bounds, state, state.canvas_size.unwrap_or(container), window);
+                        paint_minimap(
+                            &bounds,
+                            state,
+                            state.canvas_size.unwrap_or(container),
+                            ink,
+                            window,
+                        );
                     },
                 )
                 .size_full(),
+            )
+            .child(
+                div()
+                    .id("flow-minimap-collapse")
+                    .absolute()
+                    .top(px(3.0))
+                    .right(px(3.0))
+                    .role(Role::Button)
+                    .aria_label("Collapse minimap")
+                    .focusable()
+                    .tab_stop(true)
+                    .px_1()
+                    .text_xs()
+                    .text_color(gpui::rgb(ink))
+                    .bg(gpui::rgb(bg))
+                    .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.expanded = Some(false);
+                        cx.notify();
+                        cx.stop_propagation();
+                    }))
+                    .child("−"),
             )
             .on_mouse_down(MouseButton::Left, {
                 let state = state_for_mouse.clone();
@@ -123,7 +214,30 @@ impl Render for Minimap {
                     cx.stop_propagation();
                 }
             })
+            .into_any_element()
     }
+}
+
+fn minimap_ink(background: u32) -> u32 {
+    let red = ((background >> 16) & 0xff) as f32;
+    let green = ((background >> 8) & 0xff) as f32;
+    let blue = (background & 0xff) as f32;
+    if red * 0.2126 + green * 0.7152 + blue * 0.0722 > 128.0 {
+        0x343434
+    } else {
+        0xd4d4d8
+    }
+}
+
+fn graph_fits_view(state: &FlowState, container: (f32, f32)) -> bool {
+    state.nodes.iter().filter(|node| !node.hidden).all(|node| {
+        let (x, y) = state.viewport.flow_to_screen(node.position);
+        let (width, height) = node.dimensions();
+        x >= 8.0
+            && y >= 8.0
+            && x + width * state.viewport.zoom <= container.0 - 8.0
+            && y + height * state.viewport.zoom <= container.1 - 8.0
+    })
 }
 
 /// Pan the viewport so the center of the visible area aligns with the clicked minimap point.
@@ -164,6 +278,7 @@ fn paint_minimap(
     bounds: &Bounds<Pixels>,
     state: &FlowState,
     container: (f32, f32),
+    ink: u32,
     window: &mut Window,
 ) {
     let (graph_bounds, has_nodes) = compute_graph_bounds(state);
@@ -185,7 +300,7 @@ fn paint_minimap(
     let offset_y = by + (inner_h - graph_bounds.3 * scale) / 2.0 + MINIMAP_PADDING;
 
     // Paint nodes as small rectangles
-    let node_color = gpui::rgba(0xffffff88);
+    let node_color = gpui::rgba((ink << 8) | 0x88);
     for node in &state.nodes {
         if node.hidden {
             continue;
@@ -198,7 +313,10 @@ fn paint_minimap(
 
         let node_bounds = Bounds::new(
             Point::new(px(nx), px(ny)),
-            Size { width: px(nw), height: px(nh) },
+            Size {
+                width: px(nw),
+                height: px(nh),
+            },
         );
 
         let color = if node.selected {
@@ -210,7 +328,7 @@ fn paint_minimap(
     }
 
     // Paint edges as thin lines
-    let edge_color: Background = gpui::rgba(0xffffff44).into();
+    let edge_color: Background = gpui::rgba((ink << 8) | 0x44).into();
     for edge in &state.edges {
         if edge.hidden {
             continue;
@@ -218,7 +336,8 @@ fn paint_minimap(
         let source = state.get_node(&edge.source);
         let target = state.get_node(&edge.target);
         if let (Some(src), Some(tgt)) = (source, target)
-            && !src.hidden && !tgt.hidden
+            && !src.hidden
+            && !tgt.hidden
         {
             let (sw, sh) = src.dimensions();
             let (tw, th) = tgt.dimensions();
@@ -252,19 +371,46 @@ fn paint_minimap(
 
     let vp_bounds = Bounds::new(
         Point::new(px(vx), px(vy)),
-        Size { width: px(vw), height: px(vh) },
+        Size {
+            width: px(vw),
+            height: px(vh),
+        },
     );
     window.paint_quad(fill(vp_bounds, gpui::rgba(0x3b82f620)));
 
     // Viewport border
     let border_color: Background = gpui::rgba(0x3b82f6aa).into();
-    let top = Bounds::new(Point::new(px(vx), px(vy)), Size { width: px(vw), height: px(1.0) });
+    let top = Bounds::new(
+        Point::new(px(vx), px(vy)),
+        Size {
+            width: px(vw),
+            height: px(1.0),
+        },
+    );
     window.paint_quad(fill(top, border_color));
-    let bottom = Bounds::new(Point::new(px(vx), px(vy + vh)), Size { width: px(vw), height: px(1.0) });
+    let bottom = Bounds::new(
+        Point::new(px(vx), px(vy + vh)),
+        Size {
+            width: px(vw),
+            height: px(1.0),
+        },
+    );
     window.paint_quad(fill(bottom, border_color));
-    let left = Bounds::new(Point::new(px(vx), px(vy)), Size { width: px(1.0), height: px(vh) });
+    let left = Bounds::new(
+        Point::new(px(vx), px(vy)),
+        Size {
+            width: px(1.0),
+            height: px(vh),
+        },
+    );
     window.paint_quad(fill(left, border_color));
-    let right = Bounds::new(Point::new(px(vx + vw), px(vy)), Size { width: px(1.0), height: px(vh) });
+    let right = Bounds::new(
+        Point::new(px(vx + vw), px(vy)),
+        Size {
+            width: px(1.0),
+            height: px(vh),
+        },
+    );
     window.paint_quad(fill(right, border_color));
 }
 
@@ -301,4 +447,33 @@ fn compute_graph_bounds(state: &FlowState) -> ((f32, f32, f32, f32), bool) {
     max_y += padding;
 
     ((min_x, min_y, max_x - min_x, max_y - min_y), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{graph_fits_view, minimap_ink};
+    use crate::{FlowNode, FlowState, Viewport};
+
+    #[test]
+    fn compact_map_follows_visible_geometry_and_zoom() {
+        let mut state = FlowState::new(
+            vec![FlowNode::new("visible", 20.0, 20.0).size(160.0, 60.0)],
+            vec![],
+        );
+        assert!(graph_fits_view(&state, (300.0, 200.0)));
+        state.viewport = Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 2.0,
+        };
+        assert!(!graph_fits_view(&state, (300.0, 200.0)));
+        state.nodes[0].hidden = true;
+        assert!(graph_fits_view(&state, (300.0, 200.0)));
+    }
+
+    #[test]
+    fn minimap_ink_changes_with_surface_luminance() {
+        assert_eq!(minimap_ink(0xfbf8ed), 0x343434);
+        assert_eq!(minimap_ink(0x18181b), 0xd4d4d8);
+    }
 }

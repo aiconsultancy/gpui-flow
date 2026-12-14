@@ -5,8 +5,8 @@ pub mod straight;
 use gpui::{Background, PathBuilder, Point, SharedString, Window, px};
 
 use crate::store::FlowState;
-use crate::types::*;
 use crate::types::Viewport;
+use crate::types::*;
 
 use self::bezier::get_bezier_path;
 use self::smooth_step::get_smooth_step_path;
@@ -44,8 +44,16 @@ fn floating_perimeter_point(
         return ((fcx + hw, fcy), HandlePosition::Right);
     }
 
-    let scale_x = if dx.abs() > 0.001 { hw / dx.abs() } else { f32::INFINITY };
-    let scale_y = if dy.abs() > 0.001 { hh / dy.abs() } else { f32::INFINITY };
+    let scale_x = if dx.abs() > 0.001 {
+        hw / dx.abs()
+    } else {
+        f32::INFINITY
+    };
+    let scale_y = if dy.abs() > 0.001 {
+        hh / dy.abs()
+    } else {
+        f32::INFINITY
+    };
     let t = scale_x.min(scale_y);
     let ix = fcx + dx * t;
     let iy = fcy + dy * t;
@@ -149,13 +157,23 @@ impl EdgeRoute {
         let control_points;
         let points = match self {
             Self::Cubic(path) => {
-                control_points = [path.source, path.source_control, path.target_control, path.target];
+                control_points = [
+                    path.source,
+                    path.source_control,
+                    path.target_control,
+                    path.target,
+                ];
                 &control_points[..]
             }
             Self::Polyline(points) => points,
         };
         let (x, y) = points[0];
-        let mut bounds = RouteBounds { min_x: x, min_y: y, max_x: x, max_y: y };
+        let mut bounds = RouteBounds {
+            min_x: x,
+            min_y: y,
+            max_x: x,
+            max_y: y,
+        };
         for &(x, y) in &points[1..] {
             bounds.min_x = bounds.min_x.min(x);
             bounds.min_y = bounds.min_y.min(y);
@@ -168,8 +186,13 @@ impl EdgeRoute {
     pub(crate) fn samples(&self) -> std::borrow::Cow<'_, [RoutePoint]> {
         match self {
             Self::Cubic(path) => sample_cubic_bezier(
-                path.source, path.source_control, path.target_control, path.target, 36,
-            ).into(),
+                path.source,
+                path.source_control,
+                path.target_control,
+                path.target,
+                36,
+            )
+            .into(),
             Self::Polyline(points) => points.as_slice().into(),
         }
     }
@@ -184,7 +207,12 @@ impl EdgeRoute {
                 let start = points[0];
                 let end = points[points.len() - 1];
                 let next = points.iter().copied().find(|&p| p != start).unwrap_or(end);
-                let previous = points.iter().rev().copied().find(|&p| p != end).unwrap_or(start);
+                let previous = points
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&p| p != end)
+                    .unwrap_or(start);
                 [(start, next), (end, previous)]
             }
         }
@@ -226,15 +254,24 @@ pub(crate) fn edge_route(
         EdgeRoute::Polyline(round_polyline(&path.points, radius))
     };
     match edge.edge_type {
-        EdgeType::Bezier { curvature } => EdgeRoute::Cubic(
-            get_bezier_path(sx, sy, source_side, tx, ty, target_side, curvature),
-        ),
-        EdgeType::SimpleBezier => EdgeRoute::Cubic(
-            simple_bezier_path(sx, sy, source_side, tx, ty, target_side),
-        ),
+        EdgeType::Bezier { curvature } => EdgeRoute::Cubic(get_bezier_path(
+            sx,
+            sy,
+            source_side,
+            tx,
+            ty,
+            target_side,
+            curvature,
+        )),
+        EdgeType::SimpleBezier => {
+            EdgeRoute::Cubic(simple_bezier_path(sx, sy, source_side, tx, ty, target_side))
+        }
         EdgeType::Straight => EdgeRoute::Polyline(vec![(sx, sy), (tx, ty)]),
         EdgeType::Step { offset } => step(offset, 0.0),
-        EdgeType::SmoothStep { offset, border_radius } => step(offset, border_radius),
+        EdgeType::SmoothStep {
+            offset,
+            border_radius,
+        } => step(offset, border_radius),
     }
 }
 
@@ -244,6 +281,16 @@ pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRout
         let FlowPoint { x, y } = state.viewport.screen_to_flow(x, y);
         (x, y)
     };
+    if edge.waypoints.is_empty()
+        && edge.edge_type != EdgeType::Straight
+        && let Some(route) = outside_route(
+            state,
+            edge,
+            (to_world(start), source_side, to_world(end), target_side),
+        )
+    {
+        return Some(route);
+    }
     Some(edge_route(
         edge,
         (to_world(start), source_side, to_world(end), target_side),
@@ -251,28 +298,107 @@ pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRout
     ))
 }
 
+fn outside_route(
+    state: &FlowState,
+    edge: &FlowEdge,
+    (start, source_side, end, target_side): Endpoints,
+) -> Option<EdgeRoute> {
+    let source = state.get_node(&edge.source)?;
+    let target = state.get_node(&edge.target)?;
+    let (sw, sh) = source.dimensions();
+    let (tw, th) = target.dimensions();
+    let gap = 24.0;
+    let points = match (source_side, target_side) {
+        (HandlePosition::Right, HandlePosition::Left) if end.0 <= start.0 => {
+            let right = (source.position.x + sw).max(start.0) + gap;
+            let left = target.position.x.min(end.0) - gap;
+            let lane = source.position.y.min(target.position.y) - gap;
+            vec![
+                start,
+                (right, start.1),
+                (right, lane),
+                (left, lane),
+                (left, end.1),
+                end,
+            ]
+        }
+        (HandlePosition::Left, HandlePosition::Right) if end.0 >= start.0 => {
+            let left = source.position.x.min(start.0) - gap;
+            let right = (target.position.x + tw).max(end.0) + gap;
+            let lane = source.position.y.min(target.position.y) - gap;
+            vec![
+                start,
+                (left, start.1),
+                (left, lane),
+                (right, lane),
+                (right, end.1),
+                end,
+            ]
+        }
+        (HandlePosition::Bottom, HandlePosition::Top) if end.1 <= start.1 => {
+            let bottom = (source.position.y + sh).max(start.1) + gap;
+            let top = target.position.y.min(end.1) - gap;
+            let lane = source.position.x.min(target.position.x) - gap;
+            vec![
+                start,
+                (start.0, bottom),
+                (lane, bottom),
+                (lane, top),
+                (end.0, top),
+                end,
+            ]
+        }
+        (HandlePosition::Top, HandlePosition::Bottom) if end.1 >= start.1 => {
+            let top = source.position.y.min(start.1) - gap;
+            let bottom = (target.position.y + th).max(end.1) + gap;
+            let lane = source.position.x.min(target.position.x) - gap;
+            vec![
+                start,
+                (start.0, top),
+                (lane, top),
+                (lane, bottom),
+                (end.0, bottom),
+                end,
+            ]
+        }
+        // Forward-facing and mixed-axis routes keep their requested curve.
+        _ => return None,
+    };
+    Some(EdgeRoute::Polyline(points))
+}
+
 fn route_for_edge(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
-    Some(world_route(state, edge)?.map_points(|(x, y)| {
-        state.viewport.flow_to_screen(FlowPoint::new(x, y))
-    }))
+    Some(
+        world_route(state, edge)?
+            .map_points(|(x, y)| state.viewport.flow_to_screen(FlowPoint::new(x, y))),
+    )
 }
 
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
 /// `anim_phase` is the marching-ants dash offset in pixels for `edge.animated` edges.
-pub fn paint_edges(
+pub fn paint_edges(state: &FlowState, origin: (f32, f32), anim_phase: f32, window: &mut Window) {
+    paint_paths(state, origin, anim_phase, None, window);
+}
+
+pub(crate) fn paint_paths(
     state: &FlowState,
     origin: (f32, f32),
     anim_phase: f32,
+    trace: Option<&crate::spotlight::Path>,
     window: &mut Window,
-) {
+) -> bool {
     let (ox, oy) = origin;
     // Viewport culling bounds (in window coordinates)
     let win_size = window.viewport_size();
     let win_w = win_size.width.as_f32();
     let win_h = win_size.height.as_f32();
+    let (width, height) = state.canvas_size().unwrap_or((win_w, win_h));
+    let mut moving = false;
     let margin = 100.0;
     let default_edge_color: u32 = 0xb1b1b7;
     let selected_edge_color: u32 = 0x3b82f6;
+    let mouse = window.mouse_position();
+    let hovered = hit_test_edges(state, mouse.x.as_f32() - ox, mouse.y.as_f32() - oy, 9.0);
 
     let reconnecting_id = state
         .connecting
@@ -307,12 +433,22 @@ pub fn paint_edges(
             continue;
         }
 
-        let is_connected_to_selected = highlight_mode
-            && (state.get_node(&edge.source).is_some_and(|n| n.selected)
-                || state.get_node(&edge.target).is_some_and(|n| n.selected));
-        let is_dimmed = highlight_mode && !is_connected_to_selected && !edge.selected;
+        let traced = trace.is_some_and(|path| path.edges.contains(&edge.id));
+        let is_connected_to_selected = traced
+            || highlight_mode
+                && trace.is_none()
+                && (state.get_node(&edge.source).is_some_and(|n| n.selected)
+                    || state.get_node(&edge.target).is_some_and(|n| n.selected));
+        let is_dimmed =
+            (trace.is_some() || highlight_mode) && !is_connected_to_selected && !edge.selected;
+        moving |= (edge.animated || edge.particle)
+            && bounds.max_x >= ox
+            && bounds.min_x <= ox + width
+            && bounds.max_y >= oy
+            && bounds.min_y <= oy + height;
 
-        let color_rgb = if edge.selected {
+        let is_hovered = hovered.as_ref() == Some(&edge.id);
+        let color_rgb = if edge.selected || is_hovered {
             selected_edge_color
         } else {
             edge.color.unwrap_or(default_edge_color)
@@ -320,12 +456,13 @@ pub fn paint_edges(
         let color: Background = if edge.temporary {
             gpui::rgba((color_rgb << 8) | 0x78).into()
         } else if is_dimmed {
-            gpui::rgba((color_rgb << 8) | 0x4d).into()
+            let alpha = trace.map_or(0x4d, |p| (255. - 178. * p.strength) as u32);
+            gpui::rgba((color_rgb << 8) | alpha).into()
         } else {
             gpui::rgb(color_rgb).into()
         };
         let stroke = edge.stroke_width.unwrap_or(2.0)
-            + if edge.selected {
+            + if edge.selected || is_hovered {
                 1.0
             } else if is_connected_to_selected {
                 0.8
@@ -342,7 +479,7 @@ pub fn paint_edges(
         // Optional focus / selection halo behind focused, selected, or connected-path edges
         let halo_color: Option<Background> = if is_kbd_focused {
             Some(gpui::rgba(0xf59e0b66).into())
-        } else if edge.selected {
+        } else if edge.selected || is_hovered {
             Some(gpui::rgba((color_rgb << 8) | 0x38).into())
         } else if is_connected_to_selected {
             Some(gpui::rgba((color_rgb << 8) | 0x2c).into())
@@ -361,7 +498,10 @@ pub fn paint_edges(
         } else {
             route.paint(stroke, &color, window);
         }
-        if edge.particle && let Some(points) = &samples {
+        if edge.particle
+            && !is_dimmed
+            && let Some(points) = &samples
+        {
             paint_edge_particle(points, anim_phase, color_rgb, window);
         }
         let [(start, next), (end, previous)] = route.marker_anchors();
@@ -375,34 +515,27 @@ pub fn paint_edges(
 
     // Paint live dashed emerald preview edge for Proximity Auto-Connect
     if let Some((ref src_id, ref dst_id)) = state.proximity_preview {
-        let preview = FlowEdge::new("__proximity-preview", src_id.clone(), dst_id.clone())
-            .floating(true)
-            .animated(true);
-        if let Some(((sx, sy), src_pos, (tx, ty), dst_pos)) = edge_endpoints(state, &preview) {
-            let (sx, sy) = (sx + ox, sy + oy);
-            let (tx, ty) = (tx + ox, ty + oy);
-            let bezier = get_bezier_path(sx, sy, src_pos, tx, ty, dst_pos, 0.25);
-            let samples = sample_cubic_bezier(
-                bezier.source,
-                bezier.source_control,
-                bezier.target_control,
-                bezier.target,
-                28,
-            );
+        let preview =
+            FlowEdge::new("__proximity-preview", src_id.clone(), dst_id.clone()).animated(true);
+        if let Some(route) = route_for_edge(state, &preview) {
+            let route = route.map_points(|(x, y)| (x + ox, y + oy));
+            let samples = route.samples();
             let color: Background = gpui::rgb(0x10b981).into();
             paint_dashed_polyline(&samples, 2.5, anim_phase, &color, window);
+            let [_, ((x, y), (inner_x, inner_y))] = route.marker_anchors();
             paint_marker(
                 window,
                 MarkerType::ArrowClosed,
-                bezier.target.0,
-                bezier.target.1,
-                bezier.target_control.0,
-                bezier.target_control.1,
+                x,
+                y,
+                inner_x,
+                inner_y,
                 2.5,
                 color,
             );
         }
     }
+    moving
 }
 
 fn paint_edge_particle(
@@ -597,7 +730,12 @@ fn paint_dashed_polyline(
                 let dash_start = offset.max(0.0);
                 let dash_end = (offset + length).min(visible_distance);
                 if dash_start < dash_end {
-                    paint_solid_polyline(&[point(dash_start), point(dash_end)], stroke, color, window);
+                    paint_solid_polyline(
+                        &[point(dash_start), point(dash_end)],
+                        stroke,
+                        color,
+                        window,
+                    );
                 }
                 offset += period;
             }
@@ -727,13 +865,65 @@ pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option
     Some(route_for_edge(state, edge)?.label_position())
 }
 
-/// Hit test all edges — return the ID of the first edge within `threshold` pixels of (mx, my).
+/// Find an unobstructed, centered label rectangle along the actual route.
+pub(crate) fn label_rect(
+    state: &FlowState,
+    edge: &FlowEdge,
+    size: (f32, f32),
+    obstacles: &[crate::overlay::Rect],
+) -> Option<crate::overlay::Rect> {
+    let route = route_for_edge(state, edge)?;
+    let endpoints = route.marker_anchors();
+    let clear = |point| {
+        let rect = crate::overlay::Rect::centered(point, size);
+        let away_from_markers = endpoints
+            .iter()
+            .all(|(tip, _)| !rect.intersects(crate::overlay::Rect::centered(*tip, (28.0, 28.0))));
+        if away_from_markers
+            && state
+                .canvas_size()
+                .is_none_or(|viewport| rect.within(viewport))
+            && obstacles.iter().all(|obstacle| !rect.intersects(*obstacle))
+        {
+            Some(rect)
+        } else {
+            None
+        }
+    };
+    clear(route.label_position()).or_else(|| {
+        let samples = route.samples();
+        let mut candidates: Vec<_> = samples
+            .windows(2)
+            .map(|segment| {
+                (
+                    [segment[0], segment[1]],
+                    (segment[1].0 - segment[0].0).hypot(segment[1].1 - segment[0].1),
+                )
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        candidates.into_iter().find_map(|([start, end], _)| {
+            [0.5, 0.25, 0.75, 0.125, 0.875, 0.375, 0.625]
+                .into_iter()
+                .find_map(|t| {
+                    clear((
+                        start.0 + (end.0 - start.0) * t,
+                        start.1 + (end.1 - start.1) * t,
+                    ))
+                })
+        })
+    })
+}
+
+/// Pick the nearest screen-space route, breaking ties in favor of the last painted edge.
 pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Option<EdgeId> {
     let reconnecting_id = state
         .connecting
         .as_ref()
         .and_then(|draft| draft.reconnecting_edge.as_ref());
 
+    let mut best = threshold;
+    let mut picked = None;
     for edge in &state.edges {
         if edge.hidden {
             continue;
@@ -746,19 +936,33 @@ pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Op
             continue;
         };
         let bounds = route.bounds();
-        if mx < bounds.min_x - threshold || mx > bounds.max_x + threshold
-            || my < bounds.min_y - threshold || my > bounds.max_y + threshold
+        if mx < bounds.min_x - threshold
+            || mx > bounds.max_x + threshold
+            || my < bounds.min_y - threshold
+            || my > bounds.max_y + threshold
         {
             continue;
         }
-        if route.samples().windows(2).any(|segment| {
-            point_to_segment_distance(mx, my, segment[0].0, segment[0].1, segment[1].0, segment[1].1)
-                <= threshold
-        }) {
-            return Some(edge.id.clone());
+        let distance = route
+            .samples()
+            .windows(2)
+            .map(|segment| {
+                point_to_segment_distance(
+                    mx,
+                    my,
+                    segment[0].0,
+                    segment[0].1,
+                    segment[1].0,
+                    segment[1].1,
+                )
+            })
+            .fold(f32::INFINITY, f32::min);
+        if distance <= best {
+            best = distance;
+            picked = Some(edge.id.clone());
         }
     }
-    None
+    picked
 }
 
 /// Distance from point to line segment.
@@ -813,16 +1017,15 @@ fn resolve_handle<'a>(
 ) -> (&'a Option<SharedString>, HandlePosition) {
     if handle_id.is_some() {
         let mut named = node.handles.iter().filter(|handle| handle.id == *handle_id);
-        if let Some(handle) = named.clone().find(|handle| handle.handle_type == handle_type)
+        if let Some(handle) = named
+            .clone()
+            .find(|handle| handle.handle_type == handle_type)
             .or_else(|| named.next())
         {
             return (&handle.id, handle.position);
         }
     }
-    if let Some(handle) = node.handles
-        .iter()
-        .find(|h| h.handle_type == handle_type)
-    {
+    if let Some(handle) = node.handles.iter().find(|h| h.handle_type == handle_type) {
         return (&handle.id, handle.position);
     }
     (

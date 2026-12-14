@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Instant;
@@ -7,6 +7,7 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::edges;
+use crate::overlay::readable_ink;
 use crate::store::FlowState;
 use crate::types::*;
 
@@ -18,6 +19,20 @@ type EdgeToolbarFn =
 type ContextMenuFn =
     Box<dyn Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 type ViewportPortalFn = Box<dyn Fn(&Viewport, &mut Window, &mut App) -> AnyElement>;
+
+fn settle(element: Div, id: SharedString, reduced: bool) -> AnyElement {
+    if reduced {
+        return element.into_any_element();
+    }
+    element
+        .with_animation(
+            id,
+            Animation::new(std::time::Duration::from_millis(90))
+                .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+            |el, t| el.opacity(0.72 + 0.28 * t),
+        )
+        .into_any_element()
+}
 
 /// The top-level flow graph component.
 ///
@@ -41,6 +56,7 @@ pub struct FlowGraph {
     on_connect_end_on_pane: Option<Rc<dyn Fn(&ConnectionDrop, &mut FlowState)>>,
     /// Custom validation for connections. Return false to reject.
     is_valid_connection: Option<Rc<dyn Fn(&Connection, &FlowState) -> bool>>,
+    on_connection_attempt: Option<Rc<dyn Fn(&Connection, &FlowState)>>,
     /// Whether to show the default node wrapper chrome (bg, border, shadow, padding).
     show_node_chrome: bool,
     /// Background color for the canvas (default: 0xf8f8f8).
@@ -59,6 +75,12 @@ pub struct FlowGraph {
     canvas_origin: Rc<Cell<(f32, f32)>>,
     /// Reference timestamp for animated edge marching-ants phase.
     anim_start: Instant,
+    hovered_edge: Rc<RefCell<Option<EdgeId>>>,
+    pressed_edge_delete: Rc<RefCell<Option<EdgeId>>>,
+    tracing: Rc<Cell<bool>>,
+    spotlight: crate::spotlight::Spotlight,
+    last_spacing: Option<(Instant, [Option<SpacingGuide>; 4])>,
+    cue_timer: Option<(Instant, Task<()>)>,
 }
 
 impl FlowGraph {
@@ -75,6 +97,7 @@ impl FlowGraph {
             on_connect: None,
             on_connect_end_on_pane: None,
             is_valid_connection: None,
+            on_connection_attempt: None,
             show_node_chrome: true,
             bg_color: 0xf8f8f8,
             grid_color: 0xd4d4d4,
@@ -84,7 +107,18 @@ impl FlowGraph {
             measured: false,
             canvas_origin: Rc::new(Cell::new((0.0, 0.0))),
             anim_start: Instant::now(),
+            hovered_edge: Rc::new(RefCell::new(None)),
+            pressed_edge_delete: Rc::new(RefCell::new(None)),
+            tracing: Rc::default(),
+            spotlight: Default::default(),
+            last_spacing: None,
+            cue_timer: None,
         }
+    }
+
+    /// Window coordinates of the painted canvas, excluding external headers and panels.
+    pub fn canvas_origin(&self) -> (f32, f32) {
+        self.canvas_origin.get()
     }
 
     /// Register a renderer for a specific node type.
@@ -213,7 +247,7 @@ impl FlowGraph {
         self.node_border_color = node_border;
     }
 
-    /// Set custom connection validation.
+    /// Set pure custom connection validation, shared by hover previews and commits.
     pub fn validate_connection(
         mut self,
         validator: impl Fn(&Connection, &FlowState) -> bool + 'static,
@@ -222,11 +256,22 @@ impl FlowGraph {
         self
     }
 
+    /// Observe an actual release on a structurally eligible port, before
+    /// application validation. Preview renders never invoke this callback.
+    pub fn on_connection_attempt(
+        mut self,
+        observer: impl Fn(&Connection, &FlowState) + 'static,
+    ) -> Self {
+        self.on_connection_attempt = Some(Rc::new(observer));
+        self
+    }
+
     /// Render a single node using the appropriate renderer.
     #[allow(clippy::too_many_arguments)]
     fn render_node(
         &self,
         node: &FlowNode,
+        opacity: f32,
         viewport: &Viewport,
         is_connecting: bool,
         is_intersecting: bool,
@@ -286,6 +331,7 @@ impl FlowGraph {
                 node_bg,
                 node_border,
                 entity_id,
+                cx,
             )
         } else {
             Vec::new()
@@ -417,6 +463,7 @@ impl FlowGraph {
                 |el: Stateful<Div>, h| el.h(px(h * zoom)),
             )
             // Node box styling on the wrapper so handles align to visual edges
+            .opacity(opacity)
             .when(show_chrome, |el: Stateful<Div>| {
                 el.bg(gpui::rgb(node_bg))
                     .border_1()
@@ -432,7 +479,21 @@ impl FlowGraph {
                 CursorStyle::OpenHand
             })
             .when(selected, |el: Stateful<Div>| {
-                el.border_2().border_color(gpui::rgb(0x3b82f6))
+                // Do not change the content box on selection: even a one-pixel
+                // border change can rewrap a title and move the grab point.
+                let ring = div().absolute().inset(px(-1.));
+                let ring = if node.shape.is_some() && !show_chrome {
+                    ring.border_1().border_color(gpui::rgba(0x3b82f680))
+                } else {
+                    ring.border_2()
+                        .border_color(gpui::rgb(0x3b82f6))
+                        .when(show_chrome, |ring| ring.rounded_lg())
+                };
+                el.child(settle(
+                    ring,
+                    "selection-ring".into(),
+                    cx.reduce_motion() || !window.is_window_active(),
+                ))
             })
             .when(is_intersecting, |el: Stateful<Div>| {
                 el.border_2().border_color(gpui::rgb(0xf43f5e))
@@ -511,14 +572,22 @@ impl FlowGraph {
         node_h: f32,
         state: &Entity<FlowState>,
         is_connecting: bool,
-        snap_node_id: Option<&NodeId>,
+        _snap_node_id: Option<&NodeId>,
         default_bg: u32,
         default_border: u32,
         entity_id: EntityId,
+        cx: &App,
     ) -> Vec<AnyElement> {
-        let handle_size = 10.0;
+        let handle_size = 16.0;
+        let port_border = if crate::contrast_ratio(default_bg, default_border) >= 3.0 {
+            default_border
+        } else if readable_ink(default_bg) == 0xffffff {
+            0x9299a3
+        } else {
+            0x626975
+        };
         let half = handle_size / 2.0;
-        let is_snapped_node = snap_node_id == Some(node_id);
+        let draft = state.read(cx).connecting.as_ref();
 
         handles
             .iter()
@@ -544,22 +613,45 @@ impl FlowGraph {
                     0.14 + 0.72 * (slot_idx as f32 / (same_side_count - 1) as f32)
                 };
 
-                // Highlight: strongly if this is the snapped target, mildly if potential target
-                let is_snap_target = is_snapped_node && handle_type == HandleType::Target;
-                let is_potential_target = is_connecting && handle_type == HandleType::Target;
+                let candidate = SnapTarget {
+                    node_id: node_id.clone(),
+                    handle_id: handle_id.clone(),
+                    handle_type,
+                    position: handle_position,
+                    point: (0.0, 0.0),
+                };
+                let eligible = draft.is_some_and(|draft| {
+                    state
+                        .read(cx)
+                        .connection_eligibility(
+                            draft,
+                            &candidate,
+                            self.is_valid_connection.as_deref(),
+                        )
+                        .is_ok()
+                });
+                let is_snap_target = draft
+                    .and_then(|draft| draft.snap_target.as_ref())
+                    .is_some_and(|target| {
+                        target.node_id == node_id
+                            && target.handle_id == handle_id
+                            && target.handle_type == handle_type
+                            && target.position == handle_position
+                    });
+                let is_potential_target = is_connecting && eligible;
 
                 let (bg_color, border_color, size_mult) = if is_snap_target {
-                    // Actively snapped — large blue pulse
-                    (gpui::rgb(0x3b82f6), gpui::rgb(0x1d4ed8), 1.4)
+                    let color = if eligible { 0x10b981 } else { 0xc2410c };
+                    (gpui::rgb(color), gpui::rgb(color), 1.4)
                 } else if is_potential_target {
                     // Valid potential target — subtle blue
                     (gpui::rgb(0x93c5fd), gpui::rgb(0x3b82f6), 1.0)
                 } else if let Some(custom) = handle.color {
                     (gpui::rgb(custom), gpui::rgb(0x0f172a), 1.0)
                 } else {
-                    (gpui::rgb(default_bg), gpui::rgb(default_border), 1.0)
+                    (gpui::rgb(default_bg), gpui::rgb(port_border), 1.0)
                 };
-                let dot_size = handle_size * size_mult;
+                let dot_size = 9.0 * size_mult;
 
                 let dot = div()
                     .w(px(dot_size))
@@ -573,6 +665,16 @@ impl FlowGraph {
 
                 let container = div()
                     .id(ElementId::Integer(i as u64))
+                    .group(SharedString::from(format!("port-{}-{i}", node_id)))
+                    .role(gpui::Role::Button)
+                    .aria_label(SharedString::from(format!(
+                        "{} {}",
+                        match handle_type {
+                            HandleType::Source => "Output",
+                            HandleType::Target => "Input",
+                        },
+                        handle_id.as_ref().map_or("port", |id| id.as_ref()),
+                    )))
                     .absolute()
                     .flex()
                     .items_center()
@@ -584,6 +686,7 @@ impl FlowGraph {
                         let handle_id = handle_id.clone();
                         let origin = self.canvas_origin.clone();
                         move |event, _window, cx| {
+                            cx.stop_propagation();
                             let (ox, oy) = origin.get();
                             let mouse_pos =
                                 Point::new(event.position.x - px(ox), event.position.y - px(oy));
@@ -618,8 +721,13 @@ impl FlowGraph {
                         let node_id = node_id.clone();
                         let handle_id = handle_id.clone();
                         let validator = self.is_valid_connection.clone();
+                        let observer = self.on_connection_attempt.clone();
                         let on_connect = self.on_connect.clone();
                         move |_event, _window, cx| {
+                            if state.read(cx).connecting.is_none() {
+                                return;
+                            }
+                            cx.stop_propagation();
                             state.update(cx, |state, state_cx| {
                                 if let Some(draft) = state.connecting.take() {
                                     let target = SnapTarget {
@@ -629,33 +737,15 @@ impl FlowGraph {
                                         position: handle_position,
                                         point: (0.0, 0.0),
                                     };
-                                    if !state.interactive_endpoints_valid(&draft, &target) {
+                                    if state.connection_eligibility(&draft, &target, None).is_err()
+                                    {
                                         return;
                                     }
-                                    // Build the connection
-                                    let (source, target, source_handle, target_handle) =
-                                        if draft.from_type == HandleType::Source {
-                                            (
-                                                draft.from_node.clone(),
-                                                node_id.clone(),
-                                                draft.from_handle.clone(),
-                                                handle_id.clone(),
-                                            )
-                                        } else {
-                                            (
-                                                node_id.clone(),
-                                                draft.from_node.clone(),
-                                                handle_id.clone(),
-                                                draft.from_handle.clone(),
-                                            )
-                                        };
-
-                                    let connection = Connection {
-                                        source,
-                                        target,
-                                        source_handle,
-                                        target_handle,
-                                    };
+                                    let connection =
+                                        crate::connection_preview::connection_for(&draft, &target);
+                                    if let Some(observer) = &observer {
+                                        observer(&connection, state);
+                                    }
 
                                     if state.complete_connection(
                                         &connection,
@@ -671,30 +761,7 @@ impl FlowGraph {
                         }
                     });
 
-                let container = if same_side_count <= 1 {
-                    match handle.position {
-                        HandlePosition::Left => container
-                            .left(px(-half))
-                            .top_0()
-                            .bottom_0()
-                            .w(px(handle_size)),
-                        HandlePosition::Right => container
-                            .right(px(-half))
-                            .top_0()
-                            .bottom_0()
-                            .w(px(handle_size)),
-                        HandlePosition::Top => container
-                            .top(px(-half))
-                            .left_0()
-                            .right_0()
-                            .h(px(handle_size)),
-                        HandlePosition::Bottom => container
-                            .bottom(px(-half))
-                            .left_0()
-                            .right_0()
-                            .h(px(handle_size)),
-                    }
-                } else {
+                let container = {
                     match handle.position {
                         HandlePosition::Top => container
                             .top(px(-half))
@@ -719,9 +786,94 @@ impl FlowGraph {
                     }
                 };
 
-                container.child(dot).into_any_element()
+                let label = handle_id.as_ref().map_or_else(
+                    || match handle_type {
+                        HandleType::Source => "Output".to_string(),
+                        HandleType::Target => "Input".to_string(),
+                    },
+                    |id| id.to_string(),
+                );
+                let port_label = div()
+                    .absolute()
+                    .when(handle_position == HandlePosition::Left, |el| {
+                        el.right(px(16.0))
+                    })
+                    .when(handle_position != HandlePosition::Left, |el| {
+                        el.left(px(16.0))
+                    })
+                    .top(px(-6.0))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(gpui::rgb(default_bg))
+                    .border_1()
+                    .border_color(gpui::rgb(default_border))
+                    .text_xs()
+                    .text_color(gpui::rgb(readable_ink(default_bg)))
+                    .whitespace_nowrap()
+                    .when(!is_snap_target, |el| {
+                        el.invisible().group_hover(
+                            SharedString::from(format!("port-{}-{i}", node_id)),
+                            |style| style.visible(),
+                        )
+                    })
+                    .child(label);
+                container.child(dot).child(port_label).into_any_element()
             })
             .collect()
+    }
+
+    fn render_edge_delete(&self, edge: &FlowEdge) -> AnyElement {
+        if !edge.deletable {
+            return div().into_any_element();
+        }
+        let state = self.state.clone();
+        let id = edge.id.clone();
+        let armed = self.pressed_edge_delete.clone();
+        div()
+            .id(SharedString::from(format!("edge-delete-{}", edge.id)))
+            .role(gpui::Role::Button)
+            .aria_label("Delete edge")
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(gpui::rgb(self.node_bg_color))
+            .border_1()
+            .border_color(gpui::rgb(self.node_border_color))
+            .text_xs()
+            .text_color(gpui::rgb(readable_ink(self.node_bg_color)))
+            .cursor(CursorStyle::PointingHand)
+            .active(|style| style.bg(gpui::rgba(0xc2410c33)))
+            .on_mouse_down(MouseButton::Left, {
+                let armed = armed.clone();
+                let id = id.clone();
+                move |_, _, cx| {
+                    *armed.borrow_mut() = Some(id.clone());
+                    cx.stop_propagation();
+                }
+            })
+            .on_click(move |_, _, cx| {
+                let pressed = armed.borrow_mut().take();
+                if pressed.as_ref() != Some(&id) {
+                    return;
+                }
+                state.update(cx, |state, cx| {
+                    if !state.interactive
+                        || !state
+                            .edges
+                            .iter()
+                            .any(|edge| edge.id == id && edge.deletable)
+                    {
+                        return;
+                    }
+                    state.push_undo();
+                    state.edges.retain(|edge| edge.id != id);
+                    cx.notify();
+                });
+                cx.stop_propagation();
+            })
+            .child("Delete edge")
+            .into_any_element()
     }
 
     /// Default node rendering — just the label content (styling is on the wrapper).
@@ -904,11 +1056,15 @@ impl FlowGraph {
         draft: &ConnectionDraft,
         origin: (f32, f32),
         anim_phase: f32,
+        eligibility: Option<Result<(), &'static str>>,
         window: &mut Window,
     ) {
         let (ox, oy) = origin;
-        let is_snapped = draft.snap_target.is_some();
-        let line_rgb: u32 = if is_snapped { 0x10b981 } else { 0x3b82f6 };
+        let line_rgb: u32 = match eligibility {
+            Some(Ok(())) => 0x10b981,
+            Some(Err(_)) => 0xc2410c,
+            None => 0x3b82f6,
+        };
         let halo: Background = gpui::rgba((line_rgb << 8) | 0x36).into();
         let color: Background = gpui::rgb(line_rgb).into();
         let (sx, sy) = (draft.from_point.0 + ox, draft.from_point.1 + oy);
@@ -1029,27 +1185,39 @@ impl Render for FlowGraph {
             cx.notify(); // triggers one immediate re-render
         }
 
-        // Advance any active smooth viewport pan/zoom transition at ~60fps
-        if self.state.read(cx).viewport_transition.is_some() {
-            let still_animating = self
+        let reduced = cx.reduce_motion();
+        let now = Instant::now();
+        if let Some(transition) = self.state.read(cx).viewport_transition {
+            let tick = if reduced {
+                transition.started_at + std::time::Duration::from_millis(transition.duration_ms)
+            } else {
+                now
+            };
+            if self
                 .state
-                .update(cx, |s, _| s.step_viewport_transition(Instant::now()));
-            if still_animating {
-                cx.spawn(async move |weak, cx| {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_millis(16))
-                        .await;
-                    let _ = weak.update(cx, |_, cx| cx.notify());
-                })
-                .detach();
+                .update(cx, |s, _| s.step_viewport_transition(tick))
+            {
+                window.request_animation_frame();
             }
+        }
+        if !self.focus_handle.is_focused(window) || !window.is_window_active() {
+            self.tracing.set(false);
+        }
+        self.spotlight.held = self.tracing.get();
+        let trace = self.spotlight.frame(self.state.read(cx), reduced, now);
+        if self.spotlight.moving() {
+            window.request_animation_frame();
         }
 
         let entity_id = cx.entity_id();
         let window_size = window.viewport_size();
-        let win_w = window_size.width.as_f32();
-        let win_h = window_size.height.as_f32();
+        let (win_w, win_h) = self
+            .state
+            .read(cx)
+            .canvas_size()
+            .unwrap_or((window_size.width.as_f32(), window_size.height.as_f32()));
         let cull_margin = 200.0;
+        let mut obstacles = Vec::new();
 
         // Read state, extract what we need, then release the borrow
         let (
@@ -1114,6 +1282,13 @@ impl Render for FlowGraph {
                 .map(|&i| state.nodes[i].clone())
                 .collect();
 
+            // Reuse one screen-space obstacle list for labels and toolbars.
+            obstacles.extend(
+                visible_nodes
+                    .iter()
+                    .filter(|n| n.z_index >= 0)
+                    .map(|node| crate::overlay::node_rect(node, &viewport, 10.0)),
+            );
             // Edge labels & reconnectable endpoint handles for selected edges
             let bg = self.bg_color;
             let mut edge_label_elements: Vec<AnyElement> = Vec::new();
@@ -1130,94 +1305,105 @@ impl Render for FlowGraph {
                 if edge.hidden {
                     continue;
                 }
-                let show_delete_btn = edge.selected && edge.deletable && !is_connecting;
                 let edge_focused =
                     state.focused_element.as_ref() == Some(&FocusedElement::Edge(edge.id.clone()));
-                if (edge.label.is_some() || show_delete_btn || edge_focused)
-                    && let Some((lx, ly)) = edges::compute_edge_label_position(state, edge)
-                {
-                    let label_color = if edge.selected {
-                        0x3b82f6
-                    } else {
-                        edge.color.unwrap_or(0xb1b1b7)
-                    };
-                    let mut pill = div()
-                        .id(SharedString::from(format!("edge-label-{}", edge.id)))
-                        .role(gpui::Role::Group)
-                        .aria_label(SharedString::from(format!(
-                            "Edge from {} to {}{}",
-                            edge.source,
-                            edge.target,
-                            edge.label
-                                .as_ref()
-                                .map_or(String::new(), |label| format!(": {label}"))
-                        )))
-                        .when(
-                            state.focused_element.as_ref()
-                                == Some(&FocusedElement::Edge(edge.id.clone())),
-                            |element| element.aria_active_descendant(),
+                if let Some(ref label) = edge.label {
+                    let label = SharedString::from(label.replace('\n', " "));
+                    let width = window
+                        .text_system()
+                        .shape_line(
+                            label.clone(),
+                            px(12.0),
+                            &[window.text_style().to_run(label.len())],
+                            None,
                         )
-                        .absolute()
-                        .left(px(lx))
-                        .top(px(ly))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_0p5()
-                        .bg(gpui::rgb(bg))
-                        .border_1()
-                        .border_color(gpui::rgb(if edge.selected {
-                            0x3b82f6
-                        } else {
-                            self.node_border_color
-                        }))
-                        .rounded_sm()
-                        .text_xs()
-                        .text_color(gpui::rgb(label_color));
-
-                    if let Some(ref label) = edge.label {
-                        pill = pill.child(label.to_string());
-                    }
-
-                    if show_delete_btn {
-                        let state_del = self.state.clone();
-                        let edge_id_del = edge.id.clone();
-                        pill = pill.child(
-                            div()
-                                .id(SharedString::from(format!("edge-del-{}", edge.id)))
-                                .w(px(16.0))
-                                .h(px(16.0))
-                                .rounded_full()
-                                .bg(gpui::rgb(0xf43f5e))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor(CursorStyle::PointingHand)
-                                .text_xs()
-                                .text_color(gpui::rgb(0xffffff))
-                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                    state_del.update(cx, |s, state_cx| {
-                                        if !s.interactive
-                                            || !s.edges.iter().any(|edge| {
-                                                edge.id == edge_id_del && edge.deletable
-                                            })
-                                        {
-                                            return;
-                                        }
-                                        s.push_undo();
-                                        s.edges.retain(|e| e.id != edge_id_del);
-                                        state_cx.notify();
-                                    });
-                                    cx.notify(entity_id);
-                                    cx.stop_propagation();
-                                })
-                                .child("\u{00d7}"),
+                        .width
+                        .as_f32()
+                        + 20.0
+                        + if edge.color.is_some() { 14.0 } else { 0.0 };
+                    let size = (width, 24.0);
+                    let placement = edges::label_rect(state, edge, size, &obstacles);
+                    let hovered = self.hovered_edge.borrow().as_ref() == Some(&edge.id);
+                    let placement = placement.or_else(|| {
+                        if !hovered && !edge_focused {
+                            return None;
+                        }
+                        let point = edges::compute_edge_label_position(state, edge)?;
+                        let anchor = crate::overlay::Rect::centered(point, (0.0, 0.0));
+                        let (x, y) = crate::overlay::toolbar_position(
+                            anchor,
+                            size,
+                            (win_w, win_h),
+                            &obstacles,
                         );
-                    }
+                        Some(crate::overlay::Rect {
+                            x,
+                            y,
+                            w: width,
+                            h: 24.0,
+                        })
+                    });
+                    if let Some(placement) = placement {
+                        obstacles.push(placement);
+                        let pill = div()
+                            .id(SharedString::from(format!("edge-label-{}", edge.id)))
+                            .role(gpui::Role::Group)
+                            .aria_label(SharedString::from(format!(
+                                "Edge from {} to {}{}",
+                                edge.source,
+                                edge.target,
+                                edge.label
+                                    .as_ref()
+                                    .map_or(String::new(), |label| format!(": {label}"))
+                            )))
+                            .when(
+                                state.focused_element.as_ref()
+                                    == Some(&FocusedElement::Edge(edge.id.clone())),
+                                |element| element.aria_active_descendant(),
+                            )
+                            .absolute()
+                            .left(px(placement.x))
+                            .opacity(
+                                trace
+                                    .as_ref()
+                                    .filter(|path| !path.edges.contains(&edge.id))
+                                    .map_or(1.0, |path| 1.0 - 0.7 * path.strength),
+                            )
+                            .top(px(placement.y))
+                            .w(px(width))
+                            .h(px(24.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .bg(gpui::rgb(bg))
+                            .border_1()
+                            .border_color(gpui::rgb(if edge.selected {
+                                0x3b82f6
+                            } else {
+                                self.node_border_color
+                            }))
+                            .rounded_sm()
+                            .text_size(px(12.0))
+                            .line_height(px(16.0))
+                            .whitespace_nowrap()
+                            .text_color(gpui::rgb(readable_ink(bg)))
+                            .when_some(edge.color, |pill, color| {
+                                pill.child(
+                                    div()
+                                        .size(px(8.0))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(gpui::rgb(color))
+                                        .border_1()
+                                        .border_color(gpui::rgb(self.node_border_color)),
+                                )
+                            })
+                            .child(label);
 
-                    edge_label_elements.push(pill.into_any_element());
+                        edge_label_elements.push(pill.into_any_element());
+                    }
                 }
                 if edge.selected
                     && !is_connecting
@@ -1266,6 +1452,15 @@ impl Render for FlowGraph {
         }; // state borrow ends here
 
         // Split background group nodes (z_index < 0) from foreground nodes so edges paint above groups
+        let eligibility = connecting_draft.as_ref().and_then(|draft| {
+            draft.snap_target.as_ref().map(|target| {
+                self.state.read(cx).connection_eligibility(
+                    draft,
+                    target,
+                    self.is_valid_connection.as_deref(),
+                )
+            })
+        });
         let mut bg_node_elements: Vec<AnyElement> = Vec::new();
         let mut fg_node_elements: Vec<AnyElement> = Vec::with_capacity(visible_nodes.len());
         let selected_fg_count = visible_nodes
@@ -1273,9 +1468,118 @@ impl Render for FlowGraph {
             .filter(|n| n.selected && n.z_index >= 0)
             .count();
         let mut toolbar_elements: Vec<AnyElement> = Vec::new();
+        if let Some(Err(reason)) = eligibility
+            && let Some(draft) = connecting_draft.as_ref()
+        {
+            toolbar_elements.push(
+                div()
+                    .absolute()
+                    .left(px(draft.to_point.0.clamp(8.0, (win_w - 270.0).max(8.0))))
+                    .top(px(
+                        (draft.to_point.1 + 18.0).clamp(8.0, (win_h - 32.0).max(8.0))
+                    ))
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .bg(gpui::rgb(self.bg_color))
+                    .text_xs()
+                    .text_color(gpui::rgb(readable_ink(self.bg_color)))
+                    .child(reason)
+                    .into_any_element(),
+            );
+        }
+        let state = self.state.read(cx);
+        let cue = state.history_cue.as_ref().and_then(|cue| {
+            Some((
+                cue.created,
+                format!("{} {}   Reveal", cue.direction(state)?, cue.label),
+            ))
+        });
+        if let Some((created, label)) = cue {
+            let elapsed = now.saturating_duration_since(created);
+            let delay = std::time::Duration::from_millis(1500);
+            if elapsed < delay && self.cue_timer.as_ref().is_none_or(|(id, _)| *id != created) {
+                let timer = cx.background_executor().timer(delay - elapsed);
+                self.cue_timer = Some((
+                    created,
+                    cx.spawn(async move |view, cx| {
+                        timer.await;
+                        let _ = view.update(cx, |_, cx| cx.notify());
+                    }),
+                ));
+            }
+            let opacity = if reduced && elapsed >= delay {
+                0.0
+            } else {
+                (1.0 - elapsed.saturating_sub(delay).as_secs_f32() * 10.).max(0.)
+            };
+            if opacity > 0. && trace.is_none() {
+                if elapsed >= delay {
+                    window.request_animation_frame();
+                }
+                let state = self.state.clone();
+                toolbar_elements.push(
+                    div()
+                        .id("history-reveal")
+                        .absolute()
+                        .bottom(px(16.))
+                        .left(px(60.))
+                        .role(Role::Button)
+                        .aria_label("Reveal last history change")
+                        .rounded_md()
+                        .px_3()
+                        .py_1()
+                        .text_sm()
+                        .bg(rgb(0x273343))
+                        .text_color(rgb(0xffffff))
+                        .cursor_pointer()
+                        .opacity(opacity)
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            state.update(cx, |s, cx| {
+                                s.reveal_history();
+                                cx.notify();
+                            });
+                            cx.notify(entity_id);
+                            cx.stop_propagation();
+                        })
+                        .child(label)
+                        .into_any_element(),
+                );
+            }
+        }
+        if let Some(path) = &trace {
+            toolbar_elements.push(
+                div()
+                    .absolute()
+                    .bottom(px(16.))
+                    .left(px(60.))
+                    .rounded_md()
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .bg(rgb(self.node_bg_color))
+                    .text_color(rgb(if self.bg_color & 0xff > 128 {
+                        0x202020
+                    } else {
+                        0xf4f4f4
+                    }))
+                    .opacity(path.strength)
+                    .child(format!(
+                        "← {} upstream    {} downstream →",
+                        path.upstream, path.downstream
+                    ))
+                    .into_any_element(),
+            );
+        }
         for node in &visible_nodes {
+            let opacity = trace
+                .as_ref()
+                .filter(|p| !p.nodes.contains(&node.id))
+                .map_or(1.0, |p| 1.0 - 0.7 * p.strength);
             let el = self.render_node(
                 node,
+                opacity,
                 &viewport,
                 is_connecting,
                 intersecting_nodes.contains(&node.id),
@@ -1290,19 +1594,36 @@ impl Render for FlowGraph {
                 fg_node_elements.push(el);
                 if selected_fg_count == 1
                     && node.selected
+                    && !node.dragging
+                    && trace.is_none()
                     && !is_connecting
                     && let Some(ref toolbar_fn) = self.node_toolbar_renderer
                 {
-                    let (sx, sy) = viewport.flow_to_screen(node.position);
+                    let mut toolbar_content = toolbar_fn(node, &self.state, window, cx);
+                    let size = toolbar_content.layout_as_root(
+                        Size {
+                            width: AvailableSpace::MaxContent,
+                            height: AvailableSpace::MaxContent,
+                        },
+                        window,
+                        cx,
+                    );
                     let toolbar_content = toolbar_fn(node, &self.state, window, cx);
-                    toolbar_elements.push(
+                    let (sx, sy) = crate::overlay::toolbar_position(
+                        crate::overlay::node_rect(node, &viewport, 0.0),
+                        (size.width.as_f32(), size.height.as_f32()),
+                        (win_w, win_h),
+                        &obstacles,
+                    );
+                    toolbar_elements.push(settle(
                         div()
                             .absolute()
                             .left(px(sx))
-                            .top(px(sy - 36.0))
-                            .child(toolbar_content)
-                            .into_any_element(),
-                    );
+                            .top(px(sy))
+                            .child(toolbar_content),
+                        format!("node-actions-{}", node.id).into(),
+                        reduced || !window.is_window_active(),
+                    ));
                 }
             }
         }
@@ -1313,7 +1634,7 @@ impl Render for FlowGraph {
         }
 
         // Optional floating EdgeToolbar above a single selected edge midpoint
-        if !is_connecting && let Some(ref edge_toolbar_fn) = self.edge_toolbar_renderer {
+        if !is_connecting && trace.is_none() && self.state.read(cx).waypoint_drag.is_none() {
             let selected_edge_with_pos: Option<(FlowEdge, (f32, f32))> = {
                 let state = self.state.read(cx);
                 let mut selected = state.edges.iter().filter(|e| e.selected && !e.hidden);
@@ -1324,15 +1645,36 @@ impl Render for FlowGraph {
                 }
             };
             if let Some((edge, (lx, ly))) = selected_edge_with_pos {
-                let toolbar_content = edge_toolbar_fn(&edge, &self.state, window, cx);
-                toolbar_elements.push(
+                let content =
+                    |window: &mut Window, cx: &mut App| match self.edge_toolbar_renderer.as_ref() {
+                        Some(renderer) => renderer(&edge, &self.state, window, cx),
+                        None => self.render_edge_delete(&edge),
+                    };
+                let mut toolbar_content = content(window, cx);
+                let size = toolbar_content.layout_as_root(
+                    Size {
+                        width: AvailableSpace::MaxContent,
+                        height: AvailableSpace::MaxContent,
+                    },
+                    window,
+                    cx,
+                );
+                let toolbar_content = content(window, cx);
+                let (x, y) = crate::overlay::toolbar_position(
+                    crate::overlay::Rect::centered((lx, ly), (0.0, 24.0)),
+                    (size.width.as_f32(), size.height.as_f32()),
+                    (win_w, win_h),
+                    &obstacles,
+                );
+                toolbar_elements.push(settle(
                     div()
                         .absolute()
-                        .left(px(lx - 76.0))
-                        .top(px(ly - 42.0))
-                        .child(toolbar_content)
-                        .into_any_element(),
-                );
+                        .left(px(x))
+                        .top(px(y))
+                        .child(toolbar_content),
+                    format!("edge-actions-{}", edge.id).into(),
+                    reduced || !window.is_window_active(),
+                ));
             }
         }
 
@@ -1464,19 +1806,24 @@ impl Render for FlowGraph {
         let state_for_key = self.state.clone();
         let state_for_pinch = self.state.clone();
 
-        let has_animated_edges = is_connecting
-            || self
-                .state
-                .read(cx)
-                .edges
-                .iter()
-                .any(|edge| !edge.hidden && (edge.animated || edge.particle));
-        let anim_phase = if has_animated_edges {
-            window.request_animation_frame();
-            self.anim_start.elapsed().as_secs_f32() * 32.0
-        } else {
-            0.0
-        };
+        let anim_phase = self.anim_start.elapsed().as_secs_f32() * 32.0;
+        let (spacing, spacing_alpha) =
+            if reduced || helper_lines.spacing.iter().any(Option::is_some) {
+                self.last_spacing = (!reduced).then_some((now, helper_lines.spacing));
+                (helper_lines.spacing, 1.)
+            } else if let Some((last, guides)) = self.last_spacing {
+                let alpha = 1. - now.duration_since(last).as_secs_f32() / 0.070;
+                if alpha > 0. {
+                    window.request_animation_frame();
+                    (guides, alpha)
+                } else {
+                    self.last_spacing = None;
+                    (helper_lines.spacing, 1.)
+                }
+            } else {
+                (helper_lines.spacing, 1.)
+            };
+        let tracing = self.tracing.clone();
 
         div()
             .id("flow-graph")
@@ -1527,11 +1874,28 @@ impl Render for FlowGraph {
                     move |bounds, _: (), window, cx| {
                         let origin = (bounds.origin.x.as_f32(), bounds.origin.y.as_f32());
                         let state = state_for_canvas.read(cx);
-                        edges::paint_edges(state, origin, anim_phase, window);
+                        let moving = edges::paint_paths(
+                            state,
+                            origin,
+                            if reduced { 0. } else { anim_phase },
+                            trace.as_ref(),
+                            window,
+                        );
+                        if !reduced
+                            && (moving || is_connecting || state.proximity_preview.is_some())
+                        {
+                            window.request_animation_frame();
+                        }
 
                         // Paint draft connection line
                         if let Some(ref draft) = connecting_draft {
-                            Self::paint_connection_draft(draft, origin, anim_phase, window);
+                            Self::paint_connection_draft(
+                                draft,
+                                origin,
+                                if reduced { 0. } else { anim_phase },
+                                eligibility,
+                                window,
+                            );
                         }
 
                         // Paint selection box
@@ -1570,6 +1934,56 @@ impl Render for FlowGraph {
                         .bg(gpui::rgb(0x06b6d4)),
                 )
             })
+            .children(spacing.into_iter().flatten().map(|guide| {
+                let (x1, y1) = viewport.flow_to_screen(guide.start);
+                let (x2, y2) = viewport.flow_to_screen(guide.end);
+                let horizontal = (y2 - y1).abs() < 0.1;
+                let color = gpui::rgb(0x06b6d4);
+                div()
+                    .opacity(spacing_alpha)
+                    .absolute()
+                    .left(px(x1))
+                    .top(px(y1))
+                    .w(px((x2 - x1).max(1.0)))
+                    .h(px((y2 - y1).max(1.0)))
+                    .bg(color)
+                    .children([false, true].into_iter().map(move |end| {
+                        div()
+                            .absolute()
+                            .left(px(if horizontal {
+                                if end { x2 - x1 } else { 0.0 }
+                            } else {
+                                -3.0
+                            }))
+                            .top(px(if horizontal {
+                                -3.0
+                            } else if end {
+                                y2 - y1
+                            } else {
+                                0.0
+                            }))
+                            .w(px(if horizontal { 1.0 } else { 7.0 }))
+                            .h(px(if horizontal { 7.0 } else { 1.0 }))
+                            .bg(color)
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(if horizontal {
+                                (x2 - x1) * 0.5 - 8.0
+                            } else {
+                                5.0
+                            }))
+                            .top(px(if horizontal {
+                                -18.0
+                            } else {
+                                (y2 - y1) * 0.5 - 7.0
+                            }))
+                            .text_size(px(10.0))
+                            .text_color(color)
+                            .child(format!("{:.0}", guide.gap)),
+                    )
+            }))
             // Edge labels
             .children(edge_label_elements)
             // Reconnectable endpoint handles on selected edges
@@ -1595,6 +2009,16 @@ impl Render for FlowGraph {
                 }
             })
             // Mouse down on empty space → start panning, deselect, or edge selection
+            .capture_any_mouse_down({
+                let focus = self.focus_handle.clone();
+                let state = self.state.clone();
+                move |_, window, cx| {
+                    // Capture also reaches ports that stop bubbling. A child input can
+                    // subsequently claim focus in its own mouse handler.
+                    focus.focus(window, cx);
+                    state.update(cx, |state, _| state.viewport_transition = None);
+                }
+            })
             .on_mouse_down(MouseButton::Left, {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
@@ -1602,6 +2026,7 @@ impl Render for FlowGraph {
                     let mouse_pos =
                         Point::new(event.position.x - px(ox), event.position.y - px(oy));
                     state_for_mouse_down.update(cx, |state, _| {
+                        state.viewport_transition = None;
                         state.context_menu = None;
                         // If a node drag, resize, or connection was already started, skip
                         if state.drag_state.is_some()
@@ -1662,10 +2087,7 @@ impl Render for FlowGraph {
                         }
 
                         // Start pan drag
-                        state.pan_drag = Some(PanDragState {
-                            start_mouse: (mx, my),
-                            start_viewport: (state.viewport.x, state.viewport.y),
-                        });
+                        state.start_pan((mx, my));
                     });
                     cx.notify(entity_id);
                 }
@@ -1673,6 +2095,7 @@ impl Render for FlowGraph {
             // Global mouse move → handle dragging, panning, or connecting
             .on_mouse_move({
                 let origin = self.canvas_origin.clone();
+                let hovered_edge = self.hovered_edge.clone();
                 move |event, _window, cx| {
                     let (ox, oy) = origin.get();
                     let mx = event.position.x.as_f32() - ox;
@@ -1681,13 +2104,18 @@ impl Render for FlowGraph {
                     let mut changed = false;
 
                     state_for_mouse_move.update(cx, |state, _| {
+                        let hovered = edges::hit_test_edges(state, mx, my, 9.0);
+                        if *hovered_edge.borrow() != hovered {
+                            *hovered_edge.borrow_mut() = hovered;
+                            changed = true;
+                        }
                         if !state.interactive
                             && (state.connecting.is_some()
                                 || state.drag_state.is_some()
                                 || state.resize_state.is_some()
                                 || state.waypoint_drag.is_some())
                         {
-                            state.cancel_gestures();
+                            state.cancel_active_gesture();
                         }
                         // Box selection
                         if let Some(ref mut sel) = state.selection_box {
@@ -1717,7 +2145,7 @@ impl Render for FlowGraph {
                         else if state.connecting.is_some() {
                             // Clone draft to avoid borrow conflict with find_snap_target
                             let mut draft = state.connecting.clone().unwrap();
-                            let snap = state.find_snap_target(&draft, mx, my);
+                            let snap = state.connection_candidate(&draft, mx, my);
                             if let Some(ref target) = snap {
                                 draft.to_point = target.point;
                             } else {
@@ -1781,72 +2209,12 @@ impl Render for FlowGraph {
                             changed = true;
                         }
                         // Node dragging
-                        else if let Some(ref drag) = state.drag_state {
-                            let dx = (mx - drag.origin_mouse.0) / state.viewport.zoom;
-                            let dy = (my - drag.origin_mouse.1) / state.viewport.zoom;
-
-                            let origins = drag.node_origins.clone();
-                            let snap = state.snap_to_grid;
-                            let snap_grid = state.snap_grid;
-                            let use_helpers = state.snap_helper_lines && !snap;
-                            let dragged_ids: Vec<NodeId> =
-                                origins.iter().map(|(id, _)| id.clone()).collect();
-
-                            let mut helper_offset = (0.0f32, 0.0f32);
-                            let mut active_helpers = HelperLines::default();
-                            if use_helpers
-                                && let Some((primary_id, primary_origin)) = origins.first()
-                            {
-                                let px_pos = primary_origin.x + dx;
-                                let py_pos = primary_origin.y + dy;
-                                let (sx, sy, guides) = state.compute_helper_snap(
-                                    &dragged_ids,
-                                    primary_id,
-                                    px_pos,
-                                    py_pos,
-                                    8.0,
-                                );
-                                helper_offset = (sx - px_pos, sy - py_pos);
-                                active_helpers = guides;
-                            }
-                            state.helper_lines = active_helpers;
-
-                            for (node_id, origin) in &origins {
-                                let mut new_x = origin.x + dx + helper_offset.0;
-                                let mut new_y = origin.y + dy + helper_offset.1;
-
-                                if snap {
-                                    let (gx, gy) = snap_grid;
-                                    new_x = (new_x / gx).round() * gx;
-                                    new_y = (new_y / gy).round() * gy;
-                                }
-
-                                let clamped = state.clamp_node_position(new_x, new_y);
-                                if state
-                                    .get_node(node_id)
-                                    .is_some_and(|node| node.position != clamped)
-                                {
-                                    state.record_gesture_change();
-                                }
-                                if let Some(node) = state.get_node_mut(node_id) {
-                                    node.position = clamped;
-                                }
-                            }
-                            if let Some(radius) = state.proximity_connect_radius {
-                                state.proximity_preview = origins
-                                    .first()
-                                    .and_then(|(id, _)| state.find_proximity_candidate(id, radius));
-                            } else {
-                                state.proximity_preview = None;
-                            }
-                            changed = true;
+                        else if state.drag_state.is_some() {
+                            changed = state.update_node_drag((mx, my), event.modifiers.alt);
                         }
                         // Canvas panning
-                        else if let Some(pan) = state.pan_drag {
-                            state.viewport.x = pan.start_viewport.0 + (mx - pan.start_mouse.0);
-                            state.viewport.y = pan.start_viewport.1 + (my - pan.start_mouse.1);
-                            state.clamp_viewport_extent();
-                            changed = true;
+                        else if state.pan_drag.is_some() {
+                            changed = state.update_pan((mx, my));
                         }
                     });
 
@@ -1855,9 +2223,18 @@ impl Render for FlowGraph {
                     }
                 }
             })
+            .on_mouse_up_out(MouseButton::Left, {
+                let state = self.state.clone();
+                move |_, _, cx| {
+                    if state.update(cx, |state, _| state.cancel_active_gesture()) {
+                        cx.notify(entity_id);
+                    }
+                }
+            })
             // Global mouse up → end dragging, panning, or cancel connection
             .on_mouse_up(MouseButton::Left, {
                 let on_connect_end_on_pane = self.on_connect_end_on_pane.clone();
+                let observer = self.on_connection_attempt.clone();
                 let validator = self.is_valid_connection.clone();
                 let on_connect = self.on_connect.clone();
                 let origin = self.canvas_origin.clone();
@@ -1877,40 +2254,24 @@ impl Render for FlowGraph {
                         }
                         if let Some(mut draft) = state.connecting.take() {
                             draft.to_point = (mx, my);
-                            draft.snap_target = state.find_snap_target(&draft, mx, my);
+                            draft.snap_target = state.connection_candidate(&draft, mx, my);
                             let on_pane = !state.connection_target_at_screen_point(mx, my);
-                            if let Some(snap) = draft.snap_target {
-                                // Complete the connection
-                                let (source, target, source_handle, target_handle) =
-                                    if draft.from_type == HandleType::Source {
-                                        (
-                                            draft.from_node.clone(),
-                                            snap.node_id.clone(),
-                                            draft.from_handle.clone(),
-                                            snap.handle_id.clone(),
-                                        )
-                                    } else {
-                                        (
-                                            snap.node_id.clone(),
-                                            draft.from_node.clone(),
-                                            snap.handle_id.clone(),
-                                            draft.from_handle.clone(),
-                                        )
-                                    };
+                            if let Some(ref snap) = draft.snap_target {
+                                let eligible =
+                                    state.connection_eligibility(&draft, snap, None).is_ok();
+                                let connection =
+                                    crate::connection_preview::connection_for(&draft, snap);
+                                if eligible && let Some(observer) = &observer {
+                                    observer(&connection, state);
+                                }
 
-                                let connection = Connection {
-                                    source,
-                                    target,
-                                    source_handle,
-                                    target_handle,
-                                };
-
-                                topology_changed |= state.complete_connection(
-                                    &connection,
-                                    draft.reconnecting_edge.as_ref(),
-                                    validator.as_deref(),
-                                    on_connect.as_deref(),
-                                );
+                                topology_changed |= eligible
+                                    && state.complete_connection(
+                                        &connection,
+                                        draft.reconnecting_edge.as_ref(),
+                                        validator.as_deref(),
+                                        on_connect.as_deref(),
+                                    );
                             } else if let Some(existing_id) = draft.reconnecting_edge {
                                 if on_pane
                                     && state.interactive
@@ -1994,8 +2355,17 @@ impl Render for FlowGraph {
                 }
             })
             // Keyboard shortcuts (delete, undo/redo)
+            .on_key_up({
+                let tracing = tracing.clone();
+                move |event: &KeyUpEvent, _, cx| {
+                    if event.keystroke.key == "t" && tracing.replace(false) {
+                        cx.notify(entity_id);
+                    }
+                }
+            })
             .on_key_down({
                 let focus = self.focus_handle.clone();
+                let pressed_edge_delete = self.pressed_edge_delete.clone();
                 move |event: &KeyDownEvent, window, cx| {
                     let key: &str = event.keystroke.key.as_ref();
 
@@ -2003,16 +2373,52 @@ impl Render for FlowGraph {
                     // flow graph itself is focused — not when a child element
                     // (like an Input inside a node) has focus.
                     let graph_focused = focus.is_focused(window);
+                    let mods = event.keystroke.modifiers;
+                    if graph_focused && !mods.platform && !mods.control && !mods.alt {
+                        if key == "t" && !mods.shift {
+                            if !tracing.replace(true) {
+                                cx.notify(entity_id);
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if tracing.get() && (key == "left" || key == "right") {
+                            state_for_key.update(cx, |s, _| {
+                                crate::spotlight::follow(s, key == "right", mods.shift)
+                            });
+                            cx.notify(entity_id);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "m" && mods.shift && !event.is_held {
+                            cx.set_reduce_motion(!cx.reduce_motion());
+                            cx.notify(entity_id);
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if key == "h" && mods.shift && state_for_key.read(cx).history_cue.is_some()
+                        {
+                            state_for_key.update(cx, |s, _| s.reveal_history());
+                            cx.notify(entity_id);
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
 
-                    // Escape dismisses open context menu and clears keyboard focus ring
+                    // Cancel manipulation before ordinary focus handling; release is then inert.
                     if key == "escape" {
+                        pressed_edge_delete.borrow_mut().take();
                         let changed = state_for_key.update(cx, |state, _| {
+                            if state.cancel_active_gesture() {
+                                return true;
+                            }
                             let menu = state.context_menu.take().is_some();
                             let focus = state.clear_focus();
                             menu || focus
                         });
                         if changed {
                             cx.notify(entity_id);
+                            cx.stop_propagation();
                         }
                         return;
                     }
@@ -2175,6 +2581,7 @@ impl Render for FlowGraph {
                             true
                         };
                         if wants_zoom && state.zoom_on_scroll {
+                            state.viewport_transition = None;
                             let zoom_delta = -delta.y.as_f32() * 0.01;
                             let old_zoom = state.viewport.zoom;
                             let new_zoom =
@@ -2186,6 +2593,7 @@ impl Render for FlowGraph {
                             state.viewport.zoom = new_zoom;
                             state.clamp_viewport_extent();
                         } else if state.pan_on_scroll {
+                            state.viewport_transition = None;
                             state.viewport.x += delta.x.as_f32();
                             state.viewport.y += delta.y.as_f32();
                             state.clamp_viewport_extent();
@@ -2204,6 +2612,7 @@ impl Render for FlowGraph {
                         Point::new(event.position.x - px(ox), event.position.y - px(oy));
                     let zoom_delta = event.delta;
                     state_for_pinch.update(cx, |state, _| {
+                        state.viewport_transition = None;
                         let old_zoom = state.viewport.zoom;
                         let new_zoom =
                             (old_zoom * (1.0 + zoom_delta)).clamp(state.min_zoom, state.max_zoom);
