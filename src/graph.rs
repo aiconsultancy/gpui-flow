@@ -1644,7 +1644,11 @@ impl Render for FlowGraph {
                     None
                 }
             };
-            if let Some((edge, (lx, ly))) = selected_edge_with_pos {
+            // Clamping a distant anchor pins unrelated controls to the canvas edge.
+            if let Some((edge, (lx, ly))) = selected_edge_with_pos
+                && (0.0..=win_w).contains(&lx)
+                && (0.0..=win_h).contains(&ly)
+            {
                 let content =
                     |window: &mut Window, cx: &mut App| match self.edge_toolbar_renderer.as_ref() {
                         Some(renderer) => renderer(&edge, &self.state, window, cx),
