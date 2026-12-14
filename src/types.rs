@@ -51,10 +51,10 @@ pub struct HandleDef {
 }
 
 impl HandleDef {
-    pub fn source(position: HandlePosition) -> Self {
+    fn new(handle_type: HandleType, position: HandlePosition) -> Self {
         Self {
             id: None,
-            handle_type: HandleType::Source,
+            handle_type,
             position,
             is_connectable: true,
             max_connections: None,
@@ -62,15 +62,12 @@ impl HandleDef {
         }
     }
 
+    pub fn source(position: HandlePosition) -> Self {
+        Self::new(HandleType::Source, position)
+    }
+
     pub fn target(position: HandlePosition) -> Self {
-        Self {
-            id: None,
-            handle_type: HandleType::Target,
-            position,
-            is_connectable: true,
-            max_connections: None,
-            color: None,
-        }
+        Self::new(HandleType::Target, position)
     }
 
     pub fn connectable(mut self, connectable: bool) -> Self {
@@ -201,13 +198,17 @@ pub struct FlowNode {
 impl FlowNode {
     /// Node wrapper size in world coordinates, independent of viewport zoom.
     pub fn dimensions(&self) -> (f32, f32) {
+        self.dimensions_or(160.0, 56.0)
+    }
+
+    pub(crate) fn dimensions_or(&self, default_w: f32, default_h: f32) -> (f32, f32) {
         (
             self.width
                 .or_else(|| self.measured_width.map(|value| value.as_f32()))
-                .unwrap_or(160.0),
+                .unwrap_or(default_w),
             self.height
                 .or_else(|| self.measured_height.map(|value| value.as_f32()))
-                .unwrap_or(56.0),
+                .unwrap_or(default_h),
         )
     }
 
