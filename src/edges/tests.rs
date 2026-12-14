@@ -28,6 +28,19 @@ fn nearest_parallel_wire_wins_and_paint_order_breaks_exact_ties() {
 }
 
 #[test]
+fn backward_edges_between_rows_follow_the_clear_gap() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 100., 100.).size(150., 60.),
+            FlowNode::new("b", 110., 0.).size(150., 60.),
+        ],
+        vec![FlowEdge::new("up", "a", "b")],
+    );
+    assert_eq!(hit_test_edges(&state, 175., 80., 2.), Some("up".into()));
+    assert!(hit_test_edges(&state, 175., -24., 2.).is_none());
+}
+
+#[test]
 fn back_facing_curve_uses_outside_lane_for_paint_and_picking() {
     let nodes = vec![
         FlowNode::new("a", 300.0, 0.0).size(100.0, 60.0),
