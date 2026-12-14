@@ -83,6 +83,12 @@ pub struct FlowGraph {
     cue_timer: Option<(Instant, Task<()>)>,
 }
 
+impl Focusable for FlowGraph {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
 impl FlowGraph {
     pub fn new(state: Entity<FlowState>, cx: &mut Context<Self>) -> Self {
         Self {

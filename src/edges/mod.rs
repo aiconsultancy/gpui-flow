@@ -308,11 +308,22 @@ fn outside_route(
     let (sw, sh) = source.dimensions();
     let (tw, th) = target.dimensions();
     let gap = 24.0;
+    // When the cards are on separate rows the open strip between them is
+    // shorter than a loop around both, and keeps the top action area clear.
+    let row_lane = || {
+        let lower_top = source.position.y.max(target.position.y);
+        let upper_bottom = (source.position.y + sh).min(target.position.y + th);
+        if lower_top - upper_bottom >= gap {
+            (lower_top + upper_bottom) * 0.5
+        } else {
+            source.position.y.min(target.position.y) - gap
+        }
+    };
     let points = match (source_side, target_side) {
         (HandlePosition::Right, HandlePosition::Left) if end.0 <= start.0 => {
             let right = (source.position.x + sw).max(start.0) + gap;
             let left = target.position.x.min(end.0) - gap;
-            let lane = source.position.y.min(target.position.y) - gap;
+            let lane = row_lane();
             vec![
                 start,
                 (right, start.1),
@@ -325,7 +336,7 @@ fn outside_route(
         (HandlePosition::Left, HandlePosition::Right) if end.0 >= start.0 => {
             let left = source.position.x.min(start.0) - gap;
             let right = (target.position.x + tw).max(end.0) + gap;
-            let lane = source.position.y.min(target.position.y) - gap;
+            let lane = row_lane();
             vec![
                 start,
                 (left, start.1),
