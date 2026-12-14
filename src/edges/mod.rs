@@ -107,6 +107,29 @@ pub(crate) struct RouteBounds {
     pub max_y: f32,
 }
 
+fn point_along_polyline(points: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> {
+    let total: f32 = points
+        .windows(2)
+        .map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))
+        .sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut remaining = total * frac;
+    for s in points.windows(2) {
+        let len = (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1);
+        if len > 0.0 && remaining <= len {
+            let t = remaining / len;
+            return Some((
+                s[0].0 + (s[1].0 - s[0].0) * t,
+                s[0].1 + (s[1].1 - s[0].1) * t,
+            ));
+        }
+        remaining -= len;
+    }
+    points.last().copied()
+}
+
 impl EdgeRoute {
     fn map_points(mut self, project: impl Fn(RoutePoint) -> RoutePoint) -> Self {
         match &mut self {
@@ -129,22 +152,7 @@ impl EdgeRoute {
     pub(crate) fn label_position(&self) -> RoutePoint {
         match self {
             Self::Cubic(path) => (path.label_x, path.label_y),
-            Self::Polyline(points) => {
-                let lengths = points.windows(2).map(|segment| {
-                    let [(ax, ay), (bx, by)] = [segment[0], segment[1]];
-                    (bx - ax).hypot(by - ay)
-                });
-                let mut remaining = lengths.clone().sum::<f32>() * 0.5;
-                for (segment, length) in points.windows(2).zip(lengths) {
-                    if length > 0.0 && remaining <= length {
-                        let [(ax, ay), (bx, by)] = [segment[0], segment[1]];
-                        let t = remaining / length;
-                        return (ax + (bx - ax) * t, ay + (by - ay) * t);
-                    }
-                    remaining -= length;
-                }
-                points[0]
-            }
+            Self::Polyline(points) => point_along_polyline(points, 0.5).unwrap_or(points[0]),
         }
     }
 
@@ -314,59 +322,31 @@ fn outside_route(
             source.position.y.min(target.position.y) - gap
         }
     };
+    let h_route = |a: f32, b: f32| {
+        let lane = row_lane();
+        vec![start, (a, start.1), (a, lane), (b, lane), (b, end.1), end]
+    };
+    let v_route = |a: f32, b: f32| {
+        let lane = source.position.x.min(target.position.x) - gap;
+        vec![start, (start.0, a), (lane, a), (lane, b), (end.0, b), end]
+    };
     let points = match (source_side, target_side) {
-        (HandlePosition::Right, HandlePosition::Left) if end.0 <= start.0 => {
-            let right = (source.position.x + sw).max(start.0) + gap;
-            let left = target.position.x.min(end.0) - gap;
-            let lane = row_lane();
-            vec![
-                start,
-                (right, start.1),
-                (right, lane),
-                (left, lane),
-                (left, end.1),
-                end,
-            ]
-        }
-        (HandlePosition::Left, HandlePosition::Right) if end.0 >= start.0 => {
-            let left = source.position.x.min(start.0) - gap;
-            let right = (target.position.x + tw).max(end.0) + gap;
-            let lane = row_lane();
-            vec![
-                start,
-                (left, start.1),
-                (left, lane),
-                (right, lane),
-                (right, end.1),
-                end,
-            ]
-        }
-        (HandlePosition::Bottom, HandlePosition::Top) if end.1 <= start.1 => {
-            let bottom = (source.position.y + sh).max(start.1) + gap;
-            let top = target.position.y.min(end.1) - gap;
-            let lane = source.position.x.min(target.position.x) - gap;
-            vec![
-                start,
-                (start.0, bottom),
-                (lane, bottom),
-                (lane, top),
-                (end.0, top),
-                end,
-            ]
-        }
-        (HandlePosition::Top, HandlePosition::Bottom) if end.1 >= start.1 => {
-            let top = source.position.y.min(start.1) - gap;
-            let bottom = (target.position.y + th).max(end.1) + gap;
-            let lane = source.position.x.min(target.position.x) - gap;
-            vec![
-                start,
-                (start.0, top),
-                (lane, top),
-                (lane, bottom),
-                (end.0, bottom),
-                end,
-            ]
-        }
+        (HandlePosition::Right, HandlePosition::Left) if end.0 <= start.0 => h_route(
+            (source.position.x + sw).max(start.0) + gap,
+            target.position.x.min(end.0) - gap,
+        ),
+        (HandlePosition::Left, HandlePosition::Right) if end.0 >= start.0 => h_route(
+            source.position.x.min(start.0) - gap,
+            (target.position.x + tw).max(end.0) + gap,
+        ),
+        (HandlePosition::Bottom, HandlePosition::Top) if end.1 <= start.1 => v_route(
+            (source.position.y + sh).max(start.1) + gap,
+            target.position.y.min(end.1) - gap,
+        ),
+        (HandlePosition::Top, HandlePosition::Bottom) if end.1 >= start.1 => v_route(
+            source.position.y.min(start.1) - gap,
+            (target.position.y + th).max(end.1) + gap,
+        ),
         // Forward-facing and mixed-axis routes keep their requested curve.
         _ => return None,
     };
@@ -550,34 +530,10 @@ fn paint_edge_particle(
     color_rgb: u32,
     window: &mut Window,
 ) {
-    if polyline.len() < 2 {
-        return;
-    }
-    let mut total_len = 0.0f32;
-    for seg in polyline.windows(2) {
-        total_len += (seg[1].0 - seg[0].0).hypot(seg[1].1 - seg[0].1);
-    }
-    if total_len <= 1.0 {
-        return;
-    }
-
-    // Smoothly travel from 0.0 -> 1.0 along the edge polyline
     let t = ((anim_phase / 120.0) % 1.0 + 1.0) % 1.0;
-    let target_dist = t * total_len;
-    let mut acc = 0.0f32;
-    let mut pos = polyline[0];
-    for seg in polyline.windows(2) {
-        let seg_len = (seg[1].0 - seg[0].0).hypot(seg[1].1 - seg[0].1);
-        if acc + seg_len >= target_dist && seg_len > 0.001 {
-            let local_t = (target_dist - acc) / seg_len;
-            pos = (
-                seg[0].0 + (seg[1].0 - seg[0].0) * local_t,
-                seg[0].1 + (seg[1].1 - seg[0].1) * local_t,
-            );
-            break;
-        }
-        acc += seg_len;
-    }
+    let Some(pos) = point_along_polyline(polyline, t) else {
+        return;
+    };
 
     let paint_circle =
         |r: f32, bg: Background, border_w: f32, border: gpui::Hsla, w: &mut Window| {
