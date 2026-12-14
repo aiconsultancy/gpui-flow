@@ -9,6 +9,31 @@ mod remediation_tests {
     use super::*;
 
     #[test]
+    fn row_alignment_is_atomic_and_counts_distribution_only_changes() {
+        let mut s = FlowState::new(
+            vec![
+                FlowNode::new("a", 0., 10.).size(100., 50.),
+                FlowNode::new("b", 205., 10.).size(80., 50.),
+                FlowNode::new("c", 400., 10.).size(100., 50.),
+            ],
+            vec![],
+        );
+        s.nodes[0].selected = true;
+        assert_eq!(s.align_selected_row(), 0);
+        s.select_all();
+        assert_eq!(s.align_selected_row(), 1);
+        assert_eq!(s.nodes[1].position.x, 210.);
+        assert_eq!(s.align_selected_row(), 0);
+        assert_eq!(s.undo_depth(), 1);
+        s.undo();
+        assert_eq!(s.nodes[1].position.x, 205.);
+        s.nodes[1].position.y = 50.;
+        assert_eq!(s.align_selected_row(), 1);
+        s.undo();
+        assert_eq!(s.nodes[1].position, FlowPoint::new(205., 50.));
+    }
+
+    #[test]
     fn drag_deadzone_is_screen_space_and_anchors_grabbed_node() {
         for zoom in [0.25, 2.0] {
             let mut nodes = nodes();
@@ -2808,6 +2833,46 @@ impl FlowState {
             }
         }
         count
+    }
+
+    /// Align the selection and equalize gaps in one undoable edit. Expand
+    /// stacked selections to leave room for handles rather than overlap them.
+    pub fn align_selected_row(&mut self) -> usize {
+        if !self.interactive || !self.nodes_draggable {
+            return 0;
+        }
+        let mut row: Vec<_> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.selected && n.draggable && !n.hidden && n.z_index >= 0)
+            .map(|(i, n)| (i, n.position, n.dimensions().0))
+            .collect();
+        if row.len() < 2 {
+            return 0;
+        }
+        row.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        let top = row
+            .iter()
+            .map(|(_, p, _)| p.y)
+            .fold(f32::INFINITY, f32::min);
+        let mut x = row[0].1.x;
+        let last = row.len() - 1;
+        let widths = row[..last].iter().map(|(_, _, w)| w).sum::<f32>();
+        let gap = ((row[last].1.x - x - widths) / last as f32).max(32.);
+        let mut moved = 0;
+        for (i, position, width) in row {
+            let next = self.clamp_node_position(x, top);
+            if next != position {
+                if moved == 0 {
+                    self.push_undo();
+                }
+                self.nodes[i].position = next;
+                moved += 1;
+            }
+            x += width + gap;
+        }
+        moved
     }
 
     /// Evenly space selected draggable foreground nodes horizontally between
