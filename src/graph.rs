@@ -468,16 +468,32 @@ impl FlowGraph {
                 explicit_h.or(node.measured_height.map(|p| p.as_f32())),
                 |el: Stateful<Div>, h| el.h(px(h * zoom)),
             )
-            // Node box styling on the wrapper so handles align to visual edges
             .opacity(opacity)
             .when(show_chrome, |el: Stateful<Div>| {
                 el.bg(gpui::rgb(node_bg))
-                    .border_1()
-                    .border_color(gpui::rgb(node_border))
                     .rounded_lg()
                     .shadow_sm()
                     .px_4()
                     .py_2()
+            })
+            // GPUI paints a parent's border after its children. Reserve the
+            // same layout inset, but paint the outline before the ports.
+            .when(show_chrome || is_intersecting, |el| {
+                let (width, color) = if is_intersecting {
+                    (2., 0xf43f5e)
+                } else {
+                    (1., node_border)
+                };
+                el.border(px(width))
+                    .border_color(gpui::transparent_black())
+                    .child(
+                        div()
+                            .absolute()
+                            .inset(px(-width))
+                            .border(px(width))
+                            .border_color(gpui::rgb(color))
+                            .when(show_chrome, |outline| outline.rounded_lg()),
+                    )
             })
             .cursor(if dragging {
                 CursorStyle::ClosedHand
@@ -500,9 +516,6 @@ impl FlowGraph {
                     "selection-ring".into(),
                     cx.reduce_motion() || !window.is_window_active(),
                 ))
-            })
-            .when(is_intersecting, |el: Stateful<Div>| {
-                el.border_2().border_color(gpui::rgb(0xf43f5e))
             })
             .when(is_kbd_focused, |el: Stateful<Div>| {
                 el.child(
