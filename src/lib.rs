@@ -1,3 +1,4 @@
+mod card;
 mod connection_preview;
 pub mod controls;
 pub mod edges;
@@ -11,6 +12,7 @@ mod spotlight;
 pub mod store;
 pub mod types;
 
+pub use card::{Accent, CardStyle, CornerCurve};
 pub use controls::Controls;
 pub use graph::FlowGraph;
 pub use layout::ForceLayoutConfig;

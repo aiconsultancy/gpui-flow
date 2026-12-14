@@ -172,6 +172,9 @@ pub struct FlowNode {
     pub fill_color: Option<u32>,
     /// Optional stroke/border color (0xRRGGBB) for shape/whiteboard nodes.
     pub stroke_color: Option<u32>,
+    /// Appearance used by accent card renderers, in logical screen pixels.
+    #[serde(default, skip_serializing_if = "crate::CardStyle::is_default")]
+    pub card_style: crate::CardStyle,
     /// Explicit width override (e.g. from Node Resizer).
     pub width: Option<f32>,
     /// Explicit height override (e.g. from Node Resizer).
@@ -282,6 +285,7 @@ impl FlowNode {
             shape: None,
             fill_color: None,
             stroke_color: None,
+            card_style: Default::default(),
             width: None,
             height: None,
             min_width: None,
@@ -297,6 +301,11 @@ impl FlowNode {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = label.into();
+        self
+    }
+
+    pub fn card_style(mut self, style: crate::CardStyle) -> Self {
+        self.card_style = style;
         self
     }
 
