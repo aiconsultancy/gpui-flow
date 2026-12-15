@@ -9,6 +9,29 @@ mod remediation_tests {
     use super::*;
 
     #[test]
+    fn grouping_preserves_children_wires_and_undo() {
+        let mut s = FlowState::new(
+            vec![FlowNode::new("a", 0., 0.), FlowNode::new("b", 200., 0.)],
+            vec![FlowEdge::new("wire", "a", "b")],
+        );
+        s.select_all();
+        assert!(s.group_selected(FlowNode::new("box", 0., 0.)));
+        assert_eq!(s.copy_selected(), 3);
+        assert_eq!(s.paste_clipboard(), 3);
+        assert_eq!(s.edges.len(), 2);
+        assert_eq!(
+            s.get_node(&"b-copy-1".into()).unwrap().parent_id.as_deref(),
+            Some("box-copy-1")
+        );
+        assert!(s.undo());
+        assert!(s.ungroup(&"box".into()));
+        assert_eq!(s.edges.len(), 1);
+        assert!(s.nodes.iter().all(|n| n.selected && n.parent_id.is_none()));
+        assert!(s.undo());
+        assert_eq!(s.nodes[0].parent_id.as_deref(), Some("box"));
+    }
+
+    #[test]
     fn row_alignment_is_atomic_and_counts_distribution_only_changes() {
         let mut s = FlowState::new(
             vec![
@@ -2275,22 +2298,99 @@ impl FlowState {
         true
     }
 
-    /// Snapshot all currently selected nodes (and internal edges connecting
+    /// Wrap visible selected siblings without changing their world coordinates.
+    pub fn group_selected(&mut self, mut frame: FlowNode) -> bool {
+        if !self.interactive || self.get_node(&frame.id).is_some() {
+            return false;
+        }
+        let mut selected = self.nodes.iter().filter(|n| n.selected && !n.hidden);
+        let Some(first) = selected.next() else {
+            return false;
+        };
+        let parent = first.parent_id.clone();
+        let (w, h) = first.dimensions();
+        let (mut x, mut y) = (first.position.x, first.position.y);
+        let (mut right, mut bottom) = (x + w, y + h);
+        let mut z = first.z_index.min(0);
+        let mut multiple = false;
+        for node in selected {
+            if node.parent_id != parent {
+                return false;
+            }
+            multiple = true;
+            let (w, h) = node.dimensions();
+            x = x.min(node.position.x);
+            y = y.min(node.position.y);
+            right = right.max(node.position.x + w);
+            bottom = bottom.max(node.position.y + h);
+            z = z.min(node.z_index);
+        }
+        if !multiple {
+            return false;
+        }
+        self.push_undo();
+        frame.position = FlowPoint::new(x - 24., y - 44.);
+        frame.width = Some(right - x + 48.);
+        frame.height = Some(bottom - y + 68.);
+        frame.parent_id = parent;
+        frame.z_index = z.saturating_sub(1);
+        frame.selected = true;
+        for node in &mut self.nodes {
+            if node.selected && !node.hidden {
+                node.parent_id = Some(frame.id.clone());
+            }
+        }
+        self.clear_selection();
+        self.nodes.push(frame);
+        self.rebuild_lookup();
+        true
+    }
+
+    /// Remove a frame and return its direct children to the enclosing group.
+    pub fn ungroup(&mut self, id: &NodeId) -> bool {
+        let Some(group) = self.get_node(id) else {
+            return false;
+        };
+        if !self.interactive
+            || !group.deletable
+            || !self.nodes.iter().any(|n| n.parent_id.as_ref() == Some(id))
+        {
+            return false;
+        }
+        let parent = group.parent_id.clone();
+        self.push_undo();
+        self.clear_selection();
+        for node in &mut self.nodes {
+            if node.parent_id.as_ref() == Some(id) {
+                node.parent_id = parent.clone();
+                node.selected = node.selectable && !node.hidden;
+            }
+        }
+        self.remove_node_topology(id);
+        self.clear_interactions();
+        true
+    }
+
+    /// Snapshot selected nodes, their descendants and internal edges connecting
     /// them) into the internal clipboard. Returns the number of copied nodes.
     pub fn copy_selected(&mut self) -> usize {
-        let copied_nodes: Vec<FlowNode> = self
+        let mut copied_ids: Vec<NodeId> = self
             .nodes
             .iter()
             .filter(|n| n.selected && !n.hidden)
-            .cloned()
+            .map(|n| n.id.clone())
             .collect();
-        if copied_nodes.is_empty() {
+        if copied_ids.is_empty() {
             self.clipboard_nodes.clear();
             self.clipboard_edges.clear();
             self.paste_count = 0;
             return 0;
         }
-        let copied_ids: Vec<NodeId> = copied_nodes.iter().map(|n| n.id.clone()).collect();
+        self.expand_subflow_children(&mut copied_ids);
+        let copied_nodes: Vec<_> = copied_ids
+            .iter()
+            .filter_map(|id| self.get_node(id).cloned())
+            .collect();
         let copied_edges: Vec<FlowEdge> = self
             .edges
             .iter()
