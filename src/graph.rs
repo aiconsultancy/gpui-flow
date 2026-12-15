@@ -128,6 +128,7 @@ pub struct FlowGraph {
     on_connection_attempt: Option<Rc<dyn Fn(&Connection, &FlowState)>>,
     /// Whether to show the default node wrapper chrome (bg, border, shadow, padding).
     chrome: Chrome,
+    quiet_ports: bool,
     /// Background color for the canvas (default: 0xf8f8f8).
     bg_color: u32,
     /// Dot grid color (default: 0xd4d4d4).
@@ -174,6 +175,7 @@ impl FlowGraph {
             is_valid_connection: None,
             on_connection_attempt: None,
             chrome: Chrome::Standard,
+            quiet_ports: false,
             bg_color: 0xf8f8f8,
             grid_color: 0xd4d4d4,
             bg_pattern: BackgroundPattern::Dots,
@@ -276,6 +278,12 @@ impl FlowGraph {
     /// Hide the default node wrapper chrome (bg, border, shadow, padding).
     pub fn no_node_chrome(mut self) -> Self {
         self.chrome = Chrome::Custom;
+        self
+    }
+
+    /// Reveal ports on hover, selection or connection without shrinking their hit targets.
+    pub fn quiet_ports(mut self) -> Self {
+        self.quiet_ports = true;
         self
     }
 
@@ -688,6 +696,9 @@ impl FlowGraph {
         };
         let half = handle_size / 2.0;
         let draft = state.read(cx).connecting.as_ref();
+        let quiet = self.quiet_ports
+            && !is_connecting
+            && !state.read(cx).get_node(node_id).is_some_and(|n| n.selected);
 
         handles
             .iter()
@@ -750,6 +761,12 @@ impl FlowGraph {
                 let dot_size = 9.0 * size_mult;
 
                 let dot = div()
+                    .when(quiet, |el| {
+                        el.invisible().group_hover(
+                            SharedString::from(format!("port-{}-{i}", node_id)),
+                            |style| style.visible(),
+                        )
+                    })
                     .w(px(dot_size))
                     .h(px(dot_size))
                     .rounded_full()

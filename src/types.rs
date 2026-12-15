@@ -169,6 +169,9 @@ pub struct FlowNode {
     pub parent_id: Option<NodeId>,
     /// Optional geometric shape primitive (Rectangle, RoundedRect, Ellipse, Diamond, Text).
     pub shape: Option<NodeShape>,
+    /// Path samples in the node's unit square, independent of its position and size.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stroke_points: Vec<FlowPoint>,
     /// Optional fill color (0xRRGGBB) for shape/whiteboard nodes.
     pub fill_color: Option<u32>,
     /// Optional stroke/border color (0xRRGGBB) for shape/whiteboard nodes.
@@ -291,6 +294,7 @@ impl FlowNode {
             z_index: 0,
             parent_id: None,
             shape: None,
+            stroke_points: Vec::new(),
             fill_color: None,
             stroke_color: None,
             sketch: false,
