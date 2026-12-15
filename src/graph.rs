@@ -597,11 +597,13 @@ impl FlowGraph {
                         if !state.elements_selectable {
                             return;
                         }
-                        for n in &mut state.nodes {
-                            n.selected = n.id == node_id && n.selectable && !n.hidden;
-                        }
-                        for e in &mut state.edges {
-                            e.selected = false;
+                        if !state.get_node(&node_id).is_some_and(|n| n.selected) {
+                            for n in &mut state.nodes {
+                                n.selected = n.id == node_id && n.selectable && !n.hidden;
+                            }
+                            for e in &mut state.edges {
+                                e.selected = false;
+                            }
                         }
                         state.context_menu = Some(ContextMenuState {
                             screen_pos,
@@ -1660,10 +1662,18 @@ impl Render for FlowGraph {
             context_menu_state.as_ref().and_then(|menu| {
                 self.context_menu_renderer.as_ref().map(|render_fn| {
                     let content = render_fn(menu, &self.state, window, cx);
+                    let (w, h) = self
+                        .state
+                        .read(cx)
+                        .canvas_size()
+                        .unwrap_or((f32::MAX, f32::MAX));
+                    let (x, y) = menu.screen_pos;
                     div()
                         .absolute()
-                        .left(px(menu.screen_pos.0))
-                        .top(px(menu.screen_pos.1))
+                        .when(x <= w / 2., |el| el.left(px(x)))
+                        .when(x > w / 2., |el| el.right(px(w - x)))
+                        .when(y <= h / 2., |el| el.top(px(y)))
+                        .when(y > h / 2., |el| el.bottom(px(h - y)))
                         .child(content)
                         .into_any_element()
                 })
