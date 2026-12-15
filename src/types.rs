@@ -236,6 +236,7 @@ impl FlowNode {
         origin: (f32, f32),
         delta: (f32, f32),
         grid: Option<(f32, f32)>,
+        proportional: bool,
     ) -> Option<(f32, f32)> {
         let min_w = self.min_width.unwrap_or(60.0).max(0.0);
         let min_h = self.min_height.unwrap_or(32.0).max(0.0);
@@ -251,7 +252,7 @@ impl FlowNode {
                 value
             }
         };
-        if self.keep_aspect_ratio && origin.0 > 0.0 && origin.1 > 0.0 {
+        if (self.keep_aspect_ratio || proportional) && origin.0 > 0.0 && origin.1 > 0.0 {
             let ratio = origin.1 / origin.0;
             let min_w = min_w.max(min_h / ratio);
             let max_w = max_w.min(max_h / ratio);
@@ -618,6 +619,9 @@ pub struct DragState {
 #[derive(Debug, Clone)]
 pub struct ResizeState {
     pub node_id: NodeId,
+    pub origin_position: FlowPoint,
+    /// Signed axes: -1 moves the leading edge, 0 leaves the axis idle, 1 moves the trailing edge.
+    pub direction: (i8, i8),
     /// Canvas-local mouse position where resizing started.
     pub origin_mouse: (f32, f32),
     /// Original (width, height) in flow coordinates.

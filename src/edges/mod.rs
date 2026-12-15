@@ -3,8 +3,8 @@ mod sketch;
 pub mod smooth_step;
 pub mod straight;
 
-pub use self::sketch::sketch_strokes;
 pub(crate) use self::sketch::sketch_stroke_widths;
+pub use self::sketch::sketch_strokes;
 
 use gpui::{Background, PathBuilder, Point, SharedString, Window, px};
 
@@ -203,7 +203,10 @@ impl EdgeRoute {
             ]),
             Self::Polyline(points) => points_bounds(points),
             Self::Sketch { strokes, label, .. } => {
-                let first = strokes[0].first().or_else(|| strokes[1].first()).unwrap_or(label);
+                let first = strokes[0]
+                    .first()
+                    .or_else(|| strokes[1].first())
+                    .unwrap_or(label);
                 let mut bounds = RouteBounds {
                     min_x: first.0,
                     min_y: first.1,
@@ -470,7 +473,7 @@ fn route_for_edge(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
 /// `anim_phase` is the marching-ants dash offset in pixels for `edge.animated` edges.
 pub fn paint_edges(state: &FlowState, origin: (f32, f32), anim_phase: f32, window: &mut Window) {
-    paint_paths(state, origin, anim_phase, None, window);
+    paint_paths(state, origin, anim_phase, None, 0xf8f8f8, window);
 }
 
 pub(crate) fn paint_paths(
@@ -478,6 +481,7 @@ pub(crate) fn paint_paths(
     origin: (f32, f32),
     anim_phase: f32,
     trace: Option<&crate::spotlight::Path>,
+    background: u32,
     window: &mut Window,
 ) -> bool {
     let (ox, oy) = origin;
@@ -488,7 +492,13 @@ pub(crate) fn paint_paths(
     let (width, height) = state.canvas_size().unwrap_or((win_w, win_h));
     let mut moving = false;
     let margin = 100.0;
-    let default_edge_color: u32 = 0xb1b1b7;
+    let default_edge_color = if crate::contrast_ratio(0xb1b1b7, background) >= 3.0 {
+        0xb1b1b7
+    } else if crate::contrast_ratio(0x526176, background) >= 3.0 {
+        0x526176
+    } else {
+        crate::readable_ink(background)
+    };
     let selected_edge_color: u32 = 0x3b82f6;
     let mouse = window.mouse_position();
     let hovered = hit_test_edges(state, mouse.x.as_f32() - ox, mouse.y.as_f32() - oy, 9.0);

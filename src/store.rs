@@ -9,6 +9,42 @@ mod remediation_tests {
     use super::*;
 
     #[test]
+    fn resize_anchors_the_opposite_corner_and_snaps_in_screen_pixels() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 100., 100.).size(200., 100.),
+                FlowNode::new("b", 50., 300.).size(90., 80.),
+            ],
+            vec![],
+        );
+        state.viewport.zoom = 2.;
+        state.begin_gesture();
+        state.resize_state = Some(ResizeState {
+            node_id: "a".into(),
+            origin_position: state.nodes[0].position,
+            origin_mouse: (200., 200.),
+            origin_size: (200., 100.),
+            direction: (-1, -1),
+        });
+        state.update_resize((104., 180.), false, false);
+        assert_eq!(state.helper_lines.vertical, Some(50.));
+        assert_eq!(state.nodes[0].position, FlowPoint::new(50., 90.));
+        assert_eq!(state.nodes[0].dimensions(), (250., 110.));
+        state.update_resize((104., 180.), false, true);
+        assert_eq!(state.nodes[0].dimensions(), (248., 110.));
+        assert_eq!(state.helper_lines.vertical, None);
+        state.update_resize((100., 180.), true, true);
+        assert_eq!(state.nodes[0].position, FlowPoint::new(50., 75.));
+        assert_eq!(state.nodes[0].dimensions(), (250., 125.));
+        state.resize_state = None;
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_eq!(state.nodes[0].position, FlowPoint::new(100., 100.));
+        assert_eq!(state.nodes[0].dimensions(), (200., 100.));
+    }
+
+    #[test]
     fn grouping_preserves_children_wires_and_undo() {
         let mut s = FlowState::new(
             vec![FlowNode::new("a", 0., 0.), FlowNode::new("b", 200., 0.)],
@@ -179,6 +215,8 @@ mod remediation_tests {
         state.begin_gesture();
         state.resize_state = Some(ResizeState {
             node_id: "a".into(),
+            origin_position: state.nodes[0].position,
+            direction: (1, 1),
             origin_mouse: (0.0, 0.0),
             origin_size: (100.0, 50.0),
         });
@@ -570,16 +608,16 @@ mod remediation_tests {
         node.max_width = Some(300.0);
         node.max_height = Some(90.0);
         assert_eq!(
-            node.resized_dimensions((200.0, 100.0), (200.0, 80.0), Some((32.0, 32.0))),
+            node.resized_dimensions((200.0, 100.0), (200.0, 80.0), Some((32.0, 32.0)), false),
             Some((180.0, 90.0))
         );
         assert_eq!(
-            node.resized_dimensions((200.0, 100.0), (-200.0, -80.0), None),
+            node.resized_dimensions((200.0, 100.0), (-200.0, -80.0), None, false),
             Some((120.0, 60.0))
         );
         node.min_height = Some(200.0);
         assert_eq!(
-            node.resized_dimensions((200.0, 100.0), (0.0, 0.0), None),
+            node.resized_dimensions((200.0, 100.0), (0.0, 0.0), None, false),
             None
         );
     }
@@ -1191,7 +1229,7 @@ impl FlowState {
         self.gesture_snapshot = None;
     }
 
-    pub(crate) fn clear_selection(&mut self) {
+    pub fn clear_selection(&mut self) {
         for node in &mut self.nodes {
             node.selected = false;
         }
@@ -1338,6 +1376,113 @@ impl FlowState {
         active
     }
 
+    pub(crate) fn update_resize(
+        &mut self,
+        mouse: (f32, f32),
+        proportional: bool,
+        suspend: bool,
+    ) -> bool {
+        let Some(drag) = self.resize_state.as_ref() else {
+            return false;
+        };
+        let Some(node) = self.get_node(&drag.node_id) else {
+            return false;
+        };
+        let (sx, sy) = drag.direction;
+        let (w, h) = drag.origin_size;
+        let p = drag.origin_position;
+        let zoom = self.viewport.zoom;
+        let grid = self.snap_to_grid && !suspend;
+        let mut guides = HelperLines::default();
+        let delta = |axis: i8,
+                     distance: f32,
+                     start: f32,
+                     size: f32,
+                     horizontal: bool,
+                     guide: &mut Option<f32>| {
+            let delta = distance / zoom;
+            if axis == 0 || grid || suspend || !self.snap_helper_lines {
+                return delta * f32::from(axis);
+            }
+            let edge = start + if axis > 0 { size } else { 0. } + delta;
+            let mut radius = 6. / zoom;
+            for other in self
+                .nodes
+                .iter()
+                .filter(|n| n.id != node.id && !n.hidden && n.z_index >= 0)
+            {
+                let (a, b) = if horizontal {
+                    (other.position.x, other.dimensions().0)
+                } else {
+                    (other.position.y, other.dimensions().1)
+                };
+                for target in [a, a + b / 2., a + b] {
+                    let distance = (edge - target).abs();
+                    if distance < radius {
+                        *guide = Some(target);
+                        radius = distance;
+                    }
+                }
+            }
+            (delta + (guide.unwrap_or(edge) - edge)) * f32::from(axis)
+        };
+        let dx = delta(
+            sx,
+            mouse.0 - drag.origin_mouse.0,
+            p.x,
+            w,
+            true,
+            &mut guides.vertical,
+        );
+        let dy = delta(
+            sy,
+            mouse.1 - drag.origin_mouse.1,
+            p.y,
+            h,
+            false,
+            &mut guides.horizontal,
+        );
+        let Some((mut width, mut height)) = node.resized_dimensions(
+            (w, h),
+            (dx, dy),
+            grid.then_some(self.snap_grid),
+            proportional,
+        ) else {
+            return false;
+        };
+        if !(node.keep_aspect_ratio || proportional) {
+            if sx == 0 {
+                width = w;
+            }
+            if sy == 0 {
+                height = h;
+            }
+        }
+        let pos = FlowPoint::new(
+            p.x + (w - width) * (1. - f32::from(sx)) / 2.,
+            p.y + (h - height) * (1. - f32::from(sy)) / 2.,
+        );
+        if (w + dx - width).abs() > 0.01 {
+            guides.vertical = None;
+        }
+        if (h + dy - height).abs() > 0.01 {
+            guides.horizontal = None;
+        }
+        let changed = node.dimensions() != (width, height) || node.position != pos;
+        let id = drag.node_id.clone();
+        self.helper_lines = guides;
+        if changed {
+            self.record_gesture_change();
+            let node = self.get_node_mut(&id).unwrap();
+            node.position = pos;
+            node.width = Some(width);
+            node.height = Some(height);
+            node.measured_width = Some(gpui::px(width));
+            node.measured_height = Some(gpui::px(height));
+        }
+        true
+    }
+
     /// Move an armed selection. Alt suspends grid, alignment, spacing and proximity magnets.
     pub(crate) fn update_node_drag(&mut self, mouse: (f32, f32), suspend: bool) -> bool {
         let Some(drag) = self.drag_state.as_ref() else {
@@ -1426,7 +1571,7 @@ impl FlowState {
         true
     }
 
-    pub(crate) fn start_pan(&mut self, mouse: (f32, f32)) {
+    pub fn start_pan(&mut self, mouse: (f32, f32)) {
         self.viewport_transition = None;
         self.pan_drag = Some(PanDragState {
             start_mouse: mouse,
@@ -1434,7 +1579,7 @@ impl FlowState {
         });
     }
 
-    pub(crate) fn update_pan(&mut self, mouse: (f32, f32)) -> bool {
+    pub fn update_pan(&mut self, mouse: (f32, f32)) -> bool {
         let Some(pan) = self.pan_drag else {
             return false;
         };
@@ -1682,7 +1827,8 @@ impl FlowState {
         Some((cx, cy))
     }
 
-    fn visible_nodes_bounds(&self, selected_only: bool) -> Option<(f32, f32, f32, f32)> {
+    /// Outer bounds of visible nodes in flow coordinates, optionally limited to the selection.
+    pub fn visible_nodes_bounds(&self, selected_only: bool) -> Option<(f32, f32, f32, f32)> {
         let mut min_x = f32::INFINITY;
         let mut min_y = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
