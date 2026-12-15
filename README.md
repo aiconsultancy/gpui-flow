@@ -19,6 +19,7 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 - **Node dragging** — a 3 px drag threshold, group-preserving grid snaps and equal-spacing guides. Hold Option/Alt to move freely. Escape cancels a drag, resize, wire or bend without consuming undo history.
 - **Selection** — click, Cmd+click multi-select, Shift+drag box selection, Cmd+A select all
 - **Grouping** — `group_selected(frame)` wraps selected siblings in a draggable parent. `ungroup(id)` releases its children. Copying a group includes descendants and their internal edges.
+- **Sketch strokes** — `FlowEdge::sketch(true)` draws a deterministic pair of pen strokes on screen and in SVG. Custom node renderers can pass a flattened outline to `edges::sketch_strokes` when `node.sketch` is set.
 - **Connect handles** — drag from source to target with snap-to-handle and visual feedback
 - **Connection validation** — no self-connections, no duplicates, per-handle `is_connectable`
 - **Edge arrowheads** — filled triangles at target endpoints

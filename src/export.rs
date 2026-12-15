@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use resvg::{tiny_skia, usvg};
 
-use crate::edges::{EdgeRoute, RouteBounds, world_route};
+use crate::edges::{EdgeRoute, RouteBounds, sketch_stroke_widths, world_route};
 use crate::{FlowPoint, FlowState, MarkerType, NodeShape};
 
 impl FlowState {
@@ -43,27 +43,40 @@ impl FlowState {
             } else {
                 ""
             };
-            let _ = write!(
-                paths,
-                r##"<path fill="none" stroke="#{color:06x}" stroke-width="{stroke}"{dash} d=""##
-            );
             match &route {
                 EdgeRoute::Cubic(path) => {
                     let (x, y) = path.source;
                     let (a, b) = path.source_control;
                     let (c, d) = path.target_control;
                     let (end_x, end_y) = path.target;
-                    let _ = write!(paths, "M {x} {y} C {a} {b} {c} {d} {end_x} {end_y}");
+                    let _ = writeln!(
+                        paths,
+                        r##"<path fill="none" stroke="#{color:06x}" stroke-width="{stroke}"{dash} d="M {x} {y} C {a} {b} {c} {d} {end_x} {end_y}"/>"##
+                    );
                 }
                 EdgeRoute::Polyline(points) => {
-                    let (x, y) = points[0];
-                    let _ = write!(paths, "M {x} {y}");
-                    for &(x, y) in &points[1..] {
-                        let _ = write!(paths, " L {x} {y}");
+                    let _ = write!(
+                        paths,
+                        r##"<path fill="none" stroke="#{color:06x}" stroke-width="{stroke}"{dash} d=""##
+                    );
+                    write_polyline_d(&mut paths, points);
+                    paths.push_str("\"/>\n");
+                }
+                EdgeRoute::Sketch { strokes, .. } => {
+                    let widths = sketch_stroke_widths(stroke);
+                    for (points, width) in strokes.iter().zip(widths) {
+                        if points.is_empty() {
+                            continue;
+                        }
+                        let _ = write!(
+                            paths,
+                            r##"<path fill="none" stroke="#{color:06x}" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"{dash} d=""##
+                        );
+                        write_polyline_d(&mut paths, points);
+                        paths.push_str("\"/>\n");
                     }
                 }
             }
-            paths.push_str("\"/>\n");
             let [start, end] = route.marker_anchors();
             write_marker(&mut paths, edge.marker_start, start, color);
             write_marker(&mut paths, edge.marker_end, end, color);
@@ -203,6 +216,16 @@ impl FlowState {
     }
 }
 
+fn write_polyline_d(svg: &mut String, points: &[(f32, f32)]) {
+    let Some(&(x, y)) = points.first() else {
+        return;
+    };
+    let _ = write!(svg, "M {x} {y}");
+    for &(x, y) in &points[1..] {
+        let _ = write!(svg, " L {x} {y}");
+    }
+}
+
 fn include_bounds(bounds: &mut Option<RouteBounds>, other: RouteBounds) {
     let Some(bounds) = bounds else {
         *bounds = Some(other);
@@ -275,5 +298,52 @@ mod tests {
         let unlabeled =
             tiny_skia::Pixmap::decode_png(&make_state("").export_png(false)).expect("decode PNG");
         assert_ne!(rendered.data(), unlabeled.data());
+    }
+
+    #[test]
+    fn sketch_edge_svg_export_emits_two_shared_strokes_with_dashes_markers_and_label() {
+        let make_state = |sketch| {
+            let source = FlowNode::new("source", 0.0, 0.0).size(120.0, 40.0);
+            let target = FlowNode::new("target", 320.0, 80.0).size(120.0, 40.0);
+            let edge = FlowEdge::new("edge", "source", "target")
+                .edge_type(EdgeType::Straight)
+                .dashed(true)
+                .sketch(sketch)
+                .marker_start(MarkerType::Diamond)
+                .marker_end(MarkerType::ArrowClosed)
+                .label("Rough");
+            FlowState::new(vec![source, target], vec![edge])
+        };
+
+        let plain_state = make_state(false);
+        let plain_svg = plain_state.export_svg(false);
+        assert_eq!(plain_svg.matches(r#"<path fill="none""#).count(), 1);
+
+        let sketch_state = make_state(true);
+        let sketch_svg = sketch_state.export_svg(false);
+        assert_eq!(sketch_svg.matches(r#"<path fill="none""#).count(), 2);
+        assert_eq!(sketch_svg.matches(r#"stroke-dasharray="7 5""#).count(), 2);
+        assert_eq!(sketch_svg.matches("rotate(").count(), 2);
+        assert!(sketch_svg.contains("Rough"));
+
+        let EdgeRoute::Sketch { strokes, .. } =
+            world_route(&sketch_state, &sketch_state.edges[0]).expect("sketch route")
+        else {
+            panic!("expected sketch route");
+        };
+        for stroke in &strokes {
+            let mut expected_d = String::new();
+            write_polyline_d(&mut expected_d, stroke);
+            assert!(
+                sketch_svg.contains(&expected_d),
+                "SVG should contain shared world-space sketch stroke"
+            );
+        }
+
+        let plain_png =
+            tiny_skia::Pixmap::decode_png(&plain_state.export_png(false)).expect("plain PNG");
+        let sketch_png =
+            tiny_skia::Pixmap::decode_png(&sketch_state.export_png(false)).expect("sketch PNG");
+        assert_ne!(plain_png.data(), sketch_png.data());
     }
 }
