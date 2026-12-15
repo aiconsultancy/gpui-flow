@@ -449,74 +449,137 @@ impl FlowGraph {
         let is_resizable = node.resizable;
 
         let mut resizer_elements: Vec<AnyElement> = Vec::new();
-        if is_resizable && selected {
-            // Subtle corner dots on top-left, top-right, bottom-left
-            for &(left_side, top_side) in &[(true, true), (false, true), (true, false)] {
-                let mut dot = div()
-                    .absolute()
-                    .w(px(7.0))
-                    .h(px(7.0))
-                    .rounded(px(2.0))
-                    .bg(gpui::rgb(0x3b82f6))
-                    .border_1()
-                    .border_color(gpui::rgb(0xffffff));
-                dot = if left_side {
-                    dot.left(px(-4.0))
-                } else {
-                    dot.right(px(-4.0))
-                };
-                dot = if top_side {
-                    dot.top(px(-4.0))
-                } else {
-                    dot.bottom(px(-4.0))
-                };
-                resizer_elements.push(dot.into_any_element());
+        if is_resizable && selected && state.read(cx).interactive {
+            let (w, h) = (node_w * viewport.zoom, node_h * viewport.zoom);
+            let origin_position = node.position;
+            if state
+                .read(cx)
+                .resize_state
+                .as_ref()
+                .is_some_and(|drag| drag.node_id == node_id)
+            {
+                resizer_elements.push(
+                    div()
+                        .absolute()
+                        .left(px(w / 2. - 46.))
+                        .bottom(px(-34.))
+                        .w(px(92.))
+                        .text_center()
+                        .rounded_md()
+                        .py_1()
+                        .text_xs()
+                        .bg(gpui::rgb(0x1d4ed8))
+                        .text_color(gpui::rgb(0xffffff))
+                        .child(format!("{node_w:.0} × {node_h:.0}"))
+                        .into_any_element(),
+                );
             }
-
-            // Interactive bottom-right resize grip
-            let state_resize = state.clone();
-            let nid_resize = node_id.clone();
-            let origin_resize = self.canvas_origin.clone();
-            let origin_size = node.dimensions_or(160.0, 60.0);
-            resizer_elements.push(
-                div()
-                    .id(SharedString::from(format!("resize-br-{}", node_id)))
-                    .absolute()
-                    .right(px(-5.0))
-                    .bottom(px(-5.0))
-                    .w(px(12.0))
-                    .h(px(12.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeUpLeftDownRight)
-                    .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
-                        let origin_mouse = local_point(&origin_resize, event.position);
-                        state_resize.update(cx, |state, _| {
-                            if !state.interactive {
-                                return;
-                            }
-                            state.begin_gesture();
-                            state.drag_state = None;
-                            state.pan_drag = None;
-                            state.resize_state = Some(ResizeState {
-                                node_id: nid_resize.clone(),
-                                origin_mouse,
-                                origin_size,
+            for (sx, sy) in [
+                (-1, -1),
+                (1, -1),
+                (-1, 1),
+                (1, 1),
+                (0, -1),
+                (0, 1),
+                (-1, 0),
+                (1, 0),
+            ] {
+                let side = match (sx, sy) {
+                    (-1, 0) => Some(HandlePosition::Left),
+                    (1, 0) => Some(HandlePosition::Right),
+                    (0, -1) => Some(HandlePosition::Top),
+                    (0, 1) => Some(HandlePosition::Bottom),
+                    _ => None,
+                };
+                let mut x = (f32::from(sx) + 1.) * w / 2.;
+                let mut y = (f32::from(sy) + 1.) * h / 2.;
+                if let Some(side) = side {
+                    let count = node
+                        .handles
+                        .iter()
+                        .filter(|port| port.position == side)
+                        .count();
+                    let length = if sx == 0 { w } else { h };
+                    let Some(center) = [0.5_f32, 0.25, 0.75].into_iter().find(|&f| {
+                        length * f.min(1. - f) >= 16.
+                            && (0..count).all(|i| {
+                                (FlowState::handle_slot_fraction(count, i) - f).abs() * length
+                                    >= 16.
+                            })
+                    }) else {
+                        continue;
+                    };
+                    if sx == 0 {
+                        x = w * center;
+                    } else {
+                        y = h * center;
+                    }
+                }
+                let cursor = match (sx, sy) {
+                    (0, _) => CursorStyle::ResizeUpDown,
+                    (_, 0) => CursorStyle::ResizeLeftRight,
+                    _ if sx == sy => CursorStyle::ResizeUpLeftDownRight,
+                    _ => CursorStyle::ResizeUpRightDownLeft,
+                };
+                let state_resize = state.clone();
+                let nid_resize = node_id.clone();
+                let origin_resize = self.canvas_origin.clone();
+                let origin_size = node.dimensions_or(160.0, 60.0);
+                resizer_elements.push(
+                    div()
+                        .id(SharedString::from(format!("resize-{sx}-{sy}-{node_id}")))
+                        .absolute()
+                        .left(px(x - 8.))
+                        .top(px(y - 8.))
+                        .size(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(cursor)
+                        .on_mouse_down(MouseButton::Left, move |event, _window, cx| {
+                            cx.stop_propagation();
+                            let origin_mouse = local_point(&origin_resize, event.position);
+                            state_resize.update(cx, |state, cx| {
+                                if !state.interactive {
+                                    return;
+                                }
+                                state.begin_gesture();
+                                state.drag_state = None;
+                                state.pan_drag = None;
+                                state.resize_state = Some(ResizeState {
+                                    node_id: nid_resize.clone(),
+                                    origin_mouse,
+                                    origin_size,
+                                    origin_position,
+                                    direction: (sx, sy),
+                                });
+                                cx.notify();
                             });
-                        });
-                    })
-                    .child(
-                        div()
-                            .w(px(9.0))
-                            .h(px(9.0))
-                            .rounded(px(2.0))
-                            .bg(gpui::rgb(0x3b82f6))
-                            .border_1()
-                            .border_color(gpui::rgb(0xffffff)),
-                    )
-                    .into_any_element(),
-            );
+                        })
+                        .child(
+                            div()
+                                .w(px(if sx == 0 {
+                                    13.
+                                } else if sy == 0 {
+                                    5.
+                                } else {
+                                    9.
+                                }))
+                                .h(px(if sy == 0 {
+                                    13.
+                                } else if sx == 0 {
+                                    5.
+                                } else {
+                                    9.
+                                }))
+                                .rounded(px(2.0))
+                                .bg(gpui::rgb(0xffffff))
+                                .border_1()
+                                .border_color(gpui::rgb(0x2563eb)),
+                        )
+                        .into_any_element(),
+                );
+            }
         }
 
         div()
@@ -1782,6 +1845,7 @@ impl Render for FlowGraph {
                             origin,
                             if reduced { 0. } else { anim_phase },
                             trace.as_ref(),
+                            bg_color,
                             window,
                         );
                         if !reduced
@@ -1924,7 +1988,8 @@ impl Render for FlowGraph {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
                     let (mx, my) = local_point(&origin, event.position);
-                    state_for_mouse_down.update(cx, |state, _| {
+                    state_for_mouse_down.update(cx, |state, state_cx| {
+                        state_cx.notify();
                         state.viewport_transition = None;
                         state.context_menu = None;
                         // If a node drag, resize, or connection was already started, skip
@@ -2057,30 +2122,12 @@ impl Render for FlowGraph {
                             changed = true;
                         }
                         // Node resizing (Node Resizer with min/max & keepAspectRatio)
-                        else if let Some(ref resize) = state.resize_state {
-                            let dx = (mx - resize.origin_mouse.0) / state.viewport.zoom;
-                            let dy = (my - resize.origin_mouse.1) / state.viewport.zoom;
-                            let nid = resize.node_id.clone();
-                            let Some(node) = state.get_node(&nid) else {
-                                return;
-                            };
-                            let Some((new_w, new_h)) = node.resized_dimensions(
-                                resize.origin_size,
-                                (dx, dy),
-                                state.snap_to_grid.then_some(state.snap_grid),
-                            ) else {
-                                return;
-                            };
-                            if (new_w, new_h) != node.dimensions() {
-                                state.record_gesture_change();
-                                if let Some(node) = state.get_node_mut(&nid) {
-                                    node.width = Some(new_w);
-                                    node.height = Some(new_h);
-                                    node.measured_width = Some(px(new_w));
-                                    node.measured_height = Some(px(new_h));
-                                }
-                            }
-                            changed = true;
+                        else if state.resize_state.is_some() {
+                            changed = state.update_resize(
+                                (mx, my),
+                                event.modifiers.shift,
+                                event.modifiers.alt,
+                            );
                         }
                         // Node dragging
                         else if state.drag_state.is_some() {
@@ -2100,7 +2147,13 @@ impl Render for FlowGraph {
             .on_mouse_up_out(MouseButton::Left, {
                 let state = self.state.clone();
                 move |_, _, cx| {
-                    if state.update(cx, |state, _| state.cancel_active_gesture()) {
+                    if state.update(cx, |state, scx| {
+                        let cancelled = state.cancel_active_gesture();
+                        if cancelled {
+                            scx.notify();
+                        }
+                        cancelled
+                    }) {
                         cx.notify(entity_id);
                     }
                 }
@@ -2118,7 +2171,10 @@ impl Render for FlowGraph {
 
                     state_for_mouse_up.update(cx, |state, state_cx| {
                         let mut topology_changed = false;
-                        changed |= state.selection_box.take().is_some();
+                        if state.selection_box.take().is_some() {
+                            state_cx.notify();
+                            changed = true;
+                        }
                         if let Some(mut draft) = state.connecting.take() {
                             draft.to_point = (mx, my);
                             draft.snap_target = state.connection_candidate(&draft, mx, my);
@@ -2165,8 +2221,13 @@ impl Render for FlowGraph {
                             changed = true;
                         }
                         changed |= state.waypoint_drag.take().is_some();
-                        changed |= state.resize_state.take().is_some();
+                        if state.resize_state.take().is_some() {
+                            state.helper_lines = HelperLines::default();
+                            state_cx.notify();
+                            changed = true;
+                        }
                         if state.drag_state.take().is_some() {
+                            state_cx.notify();
                             state.helper_lines = HelperLines::default();
                             if let Some((src, dst)) = state.proximity_preview.take()
                                 && let Some(connection) = state.connection_between(&src, &dst)
@@ -2274,7 +2335,13 @@ impl Render for FlowGraph {
                             }
                         }
                         (false, _, "enter" | "space") => {
-                            if state_for_key.update(cx, |s, _| s.toggle_focused_selection()) {
+                            if state_for_key.update(cx, |s, scx| {
+                                let changed = s.toggle_focused_selection();
+                                if changed {
+                                    scx.notify();
+                                }
+                                changed
+                            }) {
                                 cx.notify(entity_id);
                                 cx.stop_propagation();
                             }
@@ -2288,7 +2355,10 @@ impl Render for FlowGraph {
                             cx.notify(entity_id);
                         }
                         (true, _, "a") => {
-                            state_for_key.update(cx, |s, _| s.select_all());
+                            state_for_key.update(cx, |s, scx| {
+                                s.select_all();
+                                scx.notify();
+                            });
                             cx.notify(entity_id);
                         }
                         (true, _, "c") => {
@@ -2321,7 +2391,13 @@ impl Render for FlowGraph {
                                 "left" => (-step, 0.0),
                                 _ => (step, 0.0),
                             };
-                            if state_for_key.update(cx, |s, _| s.nudge_selected_nodes(dx, dy)) {
+                            if state_for_key.update(cx, |s, scx| {
+                                let changed = s.nudge_selected_nodes(dx, dy);
+                                if changed {
+                                    scx.notify();
+                                }
+                                changed
+                            }) {
                                 cx.notify(entity_id);
                             }
                         }
@@ -2349,7 +2425,8 @@ impl Render for FlowGraph {
                     let delta = event.delta.pixel_delta(px(20.0));
                     let anchor = local_point(&origin, event.position);
 
-                    state_for_scroll.update(cx, |state, _| {
+                    state_for_scroll.update(cx, |state, scx| {
+                        scx.notify();
                         let wants_zoom = !state.pan_on_scroll
                             || event.modifiers.platform
                             || event.modifiers.control;
@@ -2374,7 +2451,8 @@ impl Render for FlowGraph {
                 move |event, _window, cx| {
                     let anchor = local_point(&origin, event.position);
                     let zoom_delta = event.delta;
-                    state_for_pinch.update(cx, |state, _| {
+                    state_for_pinch.update(cx, |state, scx| {
+                        scx.notify();
                         state.viewport_transition = None;
                         state.zoom_at(state.viewport.zoom * (1.0 + zoom_delta), anchor);
                     });
