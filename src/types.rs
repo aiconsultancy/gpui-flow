@@ -1,6 +1,10 @@
 use gpui::{Pixels, SharedString};
 use serde::{Deserialize, Serialize};
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Unique identifier for a node.
 pub type NodeId = SharedString;
 
@@ -169,6 +173,9 @@ pub struct FlowNode {
     pub fill_color: Option<u32>,
     /// Optional stroke/border color (0xRRGGBB) for shape/whiteboard nodes.
     pub stroke_color: Option<u32>,
+    /// Render this node with hand-drawn rough sketch strokes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sketch: bool,
     /// Appearance used by accent card renderers, in logical screen pixels.
     #[serde(default, skip_serializing_if = "crate::CardStyle::is_default")]
     pub card_style: crate::CardStyle,
@@ -286,6 +293,7 @@ impl FlowNode {
             shape: None,
             fill_color: None,
             stroke_color: None,
+            sketch: false,
             card_style: Default::default(),
             width: None,
             height: None,
@@ -358,6 +366,11 @@ impl FlowNode {
         self
     }
 
+    pub fn sketch(mut self, sketch: bool) -> Self {
+        self.sketch = sketch;
+        self
+    }
+
     pub fn min_size(mut self, min_w: f32, min_h: f32) -> Self {
         self.min_width = Some(min_w);
         self.min_height = Some(min_h);
@@ -418,6 +431,9 @@ pub struct FlowEdge {
     pub particle: bool,
     /// Whether the edge renders as a static dashed line.
     pub dashed: bool,
+    /// Render this edge with hand-drawn rough double sketch strokes.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sketch: bool,
     /// When true, attaches dynamically to the closest perimeter point of the source
     /// and target nodes (React Flow Floating Edges).
     pub floating: bool,
@@ -457,6 +473,7 @@ impl FlowEdge {
             animated: false,
             particle: false,
             dashed: false,
+            sketch: false,
             floating: false,
             label: None,
             color: None,
@@ -510,6 +527,11 @@ impl FlowEdge {
 
     pub fn dashed(mut self, dashed: bool) -> Self {
         self.dashed = dashed;
+        self
+    }
+
+    pub fn sketch(mut self, sketch: bool) -> Self {
+        self.sketch = sketch;
         self
     }
 
@@ -733,4 +755,38 @@ pub struct ViewportTransition {
     pub to: Viewport,
     pub started_at: std::time::Instant,
     pub duration_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sketch_field_defaults_false_skips_false_and_round_trips_true() {
+        let default_node = FlowNode::new("n", 0.0, 0.0);
+        let default_node_json = serde_json::to_string(&default_node).expect("serialize node");
+        assert!(!default_node_json.contains("\"sketch\""));
+        let decoded_node: FlowNode = serde_json::from_str(&default_node_json).expect("decode node");
+        assert!(!decoded_node.sketch);
+
+        let sketch_node_json =
+            serde_json::to_string(&default_node.sketch(true)).expect("serialize sketch node");
+        assert!(sketch_node_json.contains("\"sketch\":true"));
+        let decoded_sketch_node: FlowNode =
+            serde_json::from_str(&sketch_node_json).expect("decode sketch node");
+        assert!(decoded_sketch_node.sketch);
+
+        let default_edge = FlowEdge::new("e", "a", "b");
+        let default_edge_json = serde_json::to_string(&default_edge).expect("serialize edge");
+        assert!(!default_edge_json.contains("\"sketch\""));
+        let decoded_edge: FlowEdge = serde_json::from_str(&default_edge_json).expect("decode edge");
+        assert!(!decoded_edge.sketch);
+
+        let sketch_edge_json =
+            serde_json::to_string(&default_edge.sketch(true)).expect("serialize sketch edge");
+        assert!(sketch_edge_json.contains("\"sketch\":true"));
+        let decoded_sketch_edge: FlowEdge =
+            serde_json::from_str(&sketch_edge_json).expect("decode sketch edge");
+        assert!(decoded_sketch_edge.sketch);
+    }
 }

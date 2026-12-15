@@ -177,3 +177,120 @@ fn multiple_ports_and_export_routes_share_zoomed_anchors() {
     let [(start, _), _] = world_route(&state, &first).unwrap().marker_anchors();
     assert_eq!(start, (100.0, 14.0));
 }
+
+#[test]
+fn sketch_strokes_are_deterministic_distinct_smooth_bounded_and_fix_endpoints() {
+    let line = [(0.0, 0.0), (300.0, 0.0)];
+    let first = sketch_strokes(&line);
+    assert_eq!(first, sketch_strokes(&line));
+    assert_ne!(first[0], first[1]);
+
+    for stroke in &first {
+        assert!(stroke.len() > 4);
+        assert_eq!(stroke[0], line[0]);
+        assert_eq!(stroke[stroke.len() - 1], line[1]);
+        assert!(stroke.iter().all(|(x, y)| x.is_finite() && y.is_finite()));
+        assert!(stroke.iter().map(|(_, y)| y.abs()).fold(0.0_f32, f32::max) > 1.5);
+        assert!(stroke.windows(2).all(|p| (p[1].1 - p[0].1).abs() < 3.0));
+    }
+    let mid = first[0].len() / 2;
+    assert!((first[0][mid].1 - first[1][mid].1).abs() > 1.0);
+
+    let rect = [
+        (10.0, 20.0),
+        (170.0, 20.0),
+        (170.0, 100.0),
+        (10.0, 100.0),
+        (10.0, 20.0),
+    ];
+    let rect_strokes = sketch_strokes(&rect);
+    assert_ne!(rect_strokes[0], rect_strokes[1]);
+    for stroke in &rect_strokes {
+        assert_eq!((stroke[0], stroke[stroke.len() - 1]), (rect[0], rect[4]));
+        assert!(stroke.len() > rect.len());
+    }
+
+    assert!(sketch_strokes(&[(0.0, 0.0), (1.0e9, 0.0)])[0].len() <= 25);
+    let many_long: Vec<(f32, f32)> = (0..60).map(|i| (i as f32 * 500.0, 0.0)).collect();
+    assert!(sketch_strokes(&many_long)[0].len() <= many_long.len() + 256);
+    assert_eq!(sketch_strokes(&[]), [Vec::new(), Vec::new()]);
+    assert_eq!(
+        sketch_strokes(&[(5.0, 6.0)]),
+        [vec![(5.0, 6.0)], vec![(5.0, 6.0)]]
+    );
+}
+
+#[test]
+fn sketch_edge_routes_are_zoom_stable_and_support_picking_markers_and_labels() {
+    let nodes = vec![
+        FlowNode::new("a", 0.0, 0.0).size(100.0, 60.0),
+        FlowNode::new("b", 400.0, 0.0).size(100.0, 60.0),
+    ];
+    let edges = vec![
+        FlowEdge::new("sketch", "a", "b")
+            .edge_type(EdgeType::Straight)
+            .sketch(true),
+        FlowEdge::new("plain", "a", "b").edge_type(EdgeType::Straight),
+    ];
+    let mut state = FlowState::new(nodes, edges);
+    state.min_zoom = 0.1;
+
+    match world_route(&state, &state.edges[1]).unwrap() {
+        EdgeRoute::Polyline(points) => assert_eq!(points.len(), 2),
+        EdgeRoute::Cubic(_) | EdgeRoute::Sketch { .. } => panic!("expected plain polyline"),
+    }
+
+    let EdgeRoute::Sketch {
+        strokes, markers, ..
+    } = world_route(&state, &state.edges[0]).unwrap()
+    else {
+        panic!("expected sketch route");
+    };
+
+    for stroke in &strokes {
+        assert_eq!(stroke[0], markers[0].0);
+        assert_eq!(stroke[stroke.len() - 1], markers[1].0);
+        let mid = stroke[stroke.len() / 2];
+        assert_eq!(
+            hit_test_edges(&state, mid.0, mid.1, 1.5),
+            Some("sketch".into())
+        );
+    }
+
+    assert_eq!(
+        compute_edge_label_position(&state, &state.edges[0]),
+        Some((250.0, 30.0))
+    );
+    let rect = label_rect(&state, &state.edges[0], (100.0, 24.0), &[]).unwrap();
+    assert_eq!((rect.x, rect.y), (200.0, 18.0));
+
+    for viewport in [
+        Viewport {
+            x: 137.5,
+            y: -42.25,
+            zoom: 0.37,
+        },
+        Viewport {
+            x: -240.0,
+            y: 88.0,
+            zoom: 2.25,
+        },
+    ] {
+        state.set_viewport(viewport);
+        let EdgeRoute::Sketch {
+            strokes: zoomed, ..
+        } = world_route(&state, &state.edges[0]).unwrap()
+        else {
+            panic!("expected sketch route");
+        };
+        for pass in 0..2 {
+            assert_eq!(strokes[pass].len(), zoomed[pass].len());
+            assert!(
+                strokes[pass]
+                    .iter()
+                    .zip(&zoomed[pass])
+                    .all(|(a, b)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3)
+            );
+        }
+    }
+}

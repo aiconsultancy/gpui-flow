@@ -1910,6 +1910,7 @@ dependencies = [
  "gpui-fast-platform",
  "resvg",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,6 +1,10 @@
 pub mod bezier;
+mod sketch;
 pub mod smooth_step;
 pub mod straight;
+
+pub use self::sketch::sketch_strokes;
+pub(crate) use self::sketch::sketch_stroke_widths;
 
 use gpui::{Background, PathBuilder, Point, SharedString, Window, px};
 
@@ -98,6 +102,11 @@ type Endpoints = (RoutePoint, HandlePosition, RoutePoint, HandlePosition);
 pub(crate) enum EdgeRoute {
     Cubic(bezier::BezierPath),
     Polyline(Vec<RoutePoint>),
+    Sketch {
+        strokes: [Vec<RoutePoint>; 2],
+        label: RoutePoint,
+        markers: [(RoutePoint, RoutePoint); 2],
+    },
 }
 
 pub(crate) struct RouteBounds {
@@ -131,6 +140,17 @@ fn point_along_polyline(points: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> 
 }
 
 impl EdgeRoute {
+    fn into_sketch(self) -> Self {
+        let label = self.label_position();
+        let markers = self.marker_anchors();
+        let strokes = sketch_strokes(&self.samples());
+        Self::Sketch {
+            strokes,
+            label,
+            markers,
+        }
+    }
+
     fn map_points(mut self, project: impl Fn(RoutePoint) -> RoutePoint) -> Self {
         match &mut self {
             Self::Cubic(path) => {
@@ -145,6 +165,22 @@ impl EdgeRoute {
                     *point = project(*point);
                 }
             }
+            Self::Sketch {
+                strokes,
+                label,
+                markers,
+            } => {
+                for stroke in strokes {
+                    for point in stroke {
+                        *point = project(*point);
+                    }
+                }
+                *label = project(*label);
+                for (tip, anchor) in markers {
+                    *tip = project(*tip);
+                    *anchor = project(*anchor);
+                }
+            }
         }
         self
     }
@@ -153,37 +189,38 @@ impl EdgeRoute {
         match self {
             Self::Cubic(path) => (path.label_x, path.label_y),
             Self::Polyline(points) => point_along_polyline(points, 0.5).unwrap_or(points[0]),
+            Self::Sketch { label, .. } => *label,
         }
     }
 
     pub(crate) fn bounds(&self) -> RouteBounds {
-        let control_points;
-        let points = match self {
-            Self::Cubic(path) => {
-                control_points = [
-                    path.source,
-                    path.source_control,
-                    path.target_control,
-                    path.target,
-                ];
-                &control_points[..]
+        match self {
+            Self::Cubic(path) => points_bounds(&[
+                path.source,
+                path.source_control,
+                path.target_control,
+                path.target,
+            ]),
+            Self::Polyline(points) => points_bounds(points),
+            Self::Sketch { strokes, label, .. } => {
+                let first = strokes[0].first().or_else(|| strokes[1].first()).unwrap_or(label);
+                let mut bounds = RouteBounds {
+                    min_x: first.0,
+                    min_y: first.1,
+                    max_x: first.0,
+                    max_y: first.1,
+                };
+                for stroke in strokes {
+                    for &(x, y) in stroke {
+                        bounds.min_x = bounds.min_x.min(x);
+                        bounds.min_y = bounds.min_y.min(y);
+                        bounds.max_x = bounds.max_x.max(x);
+                        bounds.max_y = bounds.max_y.max(y);
+                    }
+                }
+                bounds
             }
-            Self::Polyline(points) => points,
-        };
-        let (x, y) = points[0];
-        let mut bounds = RouteBounds {
-            min_x: x,
-            min_y: y,
-            max_x: x,
-            max_y: y,
-        };
-        for &(x, y) in &points[1..] {
-            bounds.min_x = bounds.min_x.min(x);
-            bounds.min_y = bounds.min_y.min(y);
-            bounds.max_x = bounds.max_x.max(x);
-            bounds.max_y = bounds.max_y.max(y);
         }
-        bounds
     }
 
     pub(crate) fn samples(&self) -> std::borrow::Cow<'_, [RoutePoint]> {
@@ -197,6 +234,7 @@ impl EdgeRoute {
             )
             .into(),
             Self::Polyline(points) => points.as_slice().into(),
+            Self::Sketch { strokes, .. } => strokes[0].as_slice().into(),
         }
     }
 
@@ -218,6 +256,7 @@ impl EdgeRoute {
                     .unwrap_or(start);
                 [(start, next), (end, previous)]
             }
+            Self::Sketch { markers, .. } => *markers,
         }
     }
 
@@ -236,8 +275,77 @@ impl EdgeRoute {
                 }
             }
             Self::Polyline(points) => paint_solid_polyline(points, stroke, color, window),
+            Self::Sketch { strokes, .. } => {
+                let [primary, secondary] = sketch_stroke_widths(stroke);
+                paint_solid_polyline(&strokes[0], primary, color, window);
+                paint_solid_polyline(&strokes[1], secondary, color, window);
+            }
         }
     }
+
+    fn paint_halo(&self, stroke: f32, color: &Background, window: &mut Window) {
+        match self {
+            Self::Cubic(_) | Self::Polyline(_) => self.paint(stroke, color, window),
+            Self::Sketch { strokes, .. } => {
+                paint_solid_polyline(&strokes[0], stroke, color, window);
+            }
+        }
+    }
+
+    fn paint_dashed(&self, stroke: f32, phase: f32, color: &Background, window: &mut Window) {
+        match self {
+            Self::Cubic(_) | Self::Polyline(_) => {
+                let samples = self.samples();
+                paint_dashed_polyline(&samples, stroke, phase, color, window);
+            }
+            Self::Sketch { strokes, .. } => {
+                let [primary, secondary] = sketch_stroke_widths(stroke);
+                paint_dashed_polyline(&strokes[0], primary, phase, color, window);
+                paint_dashed_polyline(&strokes[1], secondary, phase, color, window);
+            }
+        }
+    }
+
+    fn distance_to_point(&self, mx: f32, my: f32) -> f32 {
+        let polyline_distance = |points: &[RoutePoint]| {
+            points
+                .windows(2)
+                .map(|segment| {
+                    point_to_segment_distance(
+                        mx,
+                        my,
+                        segment[0].0,
+                        segment[0].1,
+                        segment[1].0,
+                        segment[1].1,
+                    )
+                })
+                .fold(f32::INFINITY, f32::min)
+        };
+        match self {
+            Self::Cubic(_) | Self::Polyline(_) => polyline_distance(&self.samples()),
+            Self::Sketch { strokes, .. } => {
+                polyline_distance(&strokes[0]).min(polyline_distance(&strokes[1]))
+            }
+        }
+    }
+}
+
+fn points_bounds(points: &[RoutePoint]) -> RouteBounds {
+    let (x, y) = points[0];
+    let mut bounds = RouteBounds {
+        min_x: x,
+        min_y: y,
+        max_x: x,
+        max_y: y,
+    };
+    for &(x, y) in &points[1..] {
+        bounds.min_x = bounds.min_x.min(x);
+        bounds.min_y = bounds.min_y.min(y);
+        bounds.max_x = bounds.max_x.max(x);
+        bounds.max_y = bounds.max_y.max(y);
+    }
+    bounds
 }
 
 pub(crate) fn edge_route(
@@ -284,21 +392,20 @@ pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRout
         let FlowPoint { x, y } = state.viewport.screen_to_flow(x, y);
         (x, y)
     };
-    if edge.waypoints.is_empty()
+    let endpoints = (to_world(start), source_side, to_world(end), target_side);
+    let route = if edge.waypoints.is_empty()
         && edge.edge_type != EdgeType::Straight
-        && let Some(route) = outside_route(
-            state,
-            edge,
-            (to_world(start), source_side, to_world(end), target_side),
-        )
+        && let Some(route) = outside_route(state, edge, endpoints)
     {
-        return Some(route);
+        route
+    } else {
+        edge_route(edge, endpoints, |point| (point.x, point.y))
+    };
+    if edge.sketch {
+        Some(route.into_sketch())
+    } else {
+        Some(route)
     }
-    Some(edge_route(
-        edge,
-        (to_world(start), source_side, to_world(end), target_side),
-        |point| (point.x, point.y),
-    ))
 }
 
 fn outside_route(
@@ -474,21 +581,16 @@ pub(crate) fn paint_paths(
         };
 
         if let Some(halo) = halo_color {
-            route.paint(stroke + 6.0, &halo, window);
+            route.paint_halo(stroke + 6.0, &halo, window);
         }
-        let samples = (is_dashed || edge.particle).then(|| route.samples());
         if is_dashed {
-            if let Some(points) = &samples {
-                paint_dashed_polyline(points, stroke, phase, &color, window);
-            }
+            route.paint_dashed(stroke, phase, &color, window);
         } else {
             route.paint(stroke, &color, window);
         }
-        if edge.particle
-            && !is_dimmed
-            && let Some(points) = &samples
-        {
-            paint_edge_particle(points, anim_phase, color_rgb, window);
+        if edge.particle && !is_dimmed {
+            let samples = route.samples();
+            paint_edge_particle(&samples, anim_phase, color_rgb, window);
         }
         let [(start, next), (end, previous)] = route.marker_anchors();
         for (marker, (x, y), (inner_x, inner_y)) in [
@@ -893,20 +995,7 @@ pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Op
         {
             continue;
         }
-        let distance = route
-            .samples()
-            .windows(2)
-            .map(|segment| {
-                point_to_segment_distance(
-                    mx,
-                    my,
-                    segment[0].0,
-                    segment[0].1,
-                    segment[1].0,
-                    segment[1].1,
-                )
-            })
-            .fold(f32::INFINITY, f32::min);
+        let distance = route.distance_to_point(mx, my);
         if distance <= best {
             best = distance;
             picked = Some(edge.id.clone());
