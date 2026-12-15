@@ -118,15 +118,20 @@ impl FlowState {
             }
             let fill = node.fill_color.unwrap_or(fill);
             let border = node.stroke_color.unwrap_or(border);
-            let style =
-                format!(r##"fill="#{fill:06x}" stroke="#{border:06x}" stroke-width="1.5""##);
+            let stroke = node.shape_style.width(1.5);
+            let opacity = node.shape_style.alpha();
+            let style = format!(
+                r##"fill="#{fill:06x}" stroke="#{border:06x}" stroke-width="{stroke}" opacity="{opacity}""##
+            );
             match node.shape.unwrap_or(NodeShape::RoundedRect) {
                 NodeShape::Rectangle | NodeShape::RoundedRect => {
-                    let radius = if node.shape == Some(NodeShape::Rectangle) {
-                        0
-                    } else {
-                        8
-                    };
+                    let radius = node.shape_style.radius.unwrap_or(
+                        if node.shape == Some(NodeShape::Rectangle) {
+                            0
+                        } else {
+                            8
+                        },
+                    );
                     let _ = write!(
                         shapes,
                         r#"<rect x="{x}" y="{y}" width="{width}" height="{height}" rx="{radius}" {style}/>"#
