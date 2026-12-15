@@ -623,6 +623,27 @@ mod remediation_tests {
     }
 
     #[test]
+    fn opening_a_different_document_discards_old_history_and_gestures() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.selection_on_drag = true;
+        state.push_undo();
+        state.nodes[0].label = "changed".into();
+        state.push_undo();
+        state.nodes[0].label = "again".into();
+        assert!(state.undo());
+        assert!(state.can_undo() && state.can_redo());
+        state.start_node_drag(&"a".into(), false, (0., 0.));
+        state.update_node_drag((50., 0.), true);
+        let mut node = FlowNode::new("fresh", 1., 2.);
+        node.selected = true;
+        state.open_document(vec![node], vec![], Viewport::default());
+        assert!(state.drag_state.is_none() && state.selection_on_drag);
+        assert!(!state.undo() && !state.redo());
+        assert!(!state.get_node(&"fresh".into()).unwrap().selected);
+        assert!(state.get_node(&"a".into()).is_none());
+    }
+
+    #[test]
     fn document_history_round_trips_viewports_but_plain_edits_do_not() {
         let mut state = FlowState::new(nodes(), vec![]);
         let first = Viewport {
@@ -1078,6 +1099,22 @@ impl FlowState {
         if self.undo_stack.len() > 100 {
             self.undo_stack.remove(0);
         }
+    }
+
+    /// Start an independent document without carrying over edits or selection.
+    /// Canvas preferences and dimensions belong to the editor and stay in place.
+    pub fn open_document(
+        &mut self,
+        nodes: Vec<FlowNode>,
+        edges: Vec<FlowEdge>,
+        viewport: Viewport,
+    ) {
+        self.set_nodes(nodes);
+        self.set_edges(edges);
+        self.clear_selection();
+        self.set_viewport(viewport);
+        self.undo_stack.clear();
+        self.redo_stack.clear();
     }
 
     /// Push the current state onto the undo stack. Call before destructive operations.

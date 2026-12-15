@@ -41,7 +41,7 @@ pub enum HandlePosition {
 }
 
 /// Definition of a handle on a node.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HandleDef {
     pub id: Option<SharedString>,
     pub handle_type: HandleType,
@@ -183,7 +183,7 @@ impl ShapeStyle {
 }
 
 /// A node in the flow graph.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowNode {
     pub id: NodeId,
     pub position: FlowPoint,
