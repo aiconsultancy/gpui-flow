@@ -27,7 +27,7 @@ fn node_screen_center(node: &FlowNode, viewport: &Viewport) -> ((f32, f32), (f32
 }
 
 /// Compute the intersection point of a ray from `from_node`'s center toward
-/// `to_node`'s center with `from_node`'s bounding box perimeter, plus the
+/// `to_node`'s center with `from_node`'s outline, plus the
 /// corresponding `HandlePosition` side.
 fn floating_perimeter_point(
     from_node: &FlowNode,
@@ -43,21 +43,21 @@ fn floating_perimeter_point(
         return ((fcx + hw, fcy), HandlePosition::Right);
     }
 
-    let scale_x = if dx.abs() > 0.001 {
-        hw / dx.abs()
-    } else {
-        f32::INFINITY
+    // In a unit box the outline is reached when the corresponding norm
+    // equals one. Custom renderers can name a primitive via node_type.
+    let (x, y) = (dx.abs() / hw, dy / hh);
+    let extent = match (from_node.shape, from_node.node_type.as_deref()) {
+        (Some(NodeShape::Diamond), _) | (None, Some("diamond")) => x + y.abs(),
+        (Some(NodeShape::Ellipse), _) | (None, Some("ellipse")) => x.hypot(y),
+        // Upright triangle: base y = 1, sloping sides 2|x| - y = 1.
+        (None, Some("triangle")) => y.max(2. * x - y),
+        _ => x.max(y.abs()),
     };
-    let scale_y = if dy.abs() > 0.001 {
-        hh / dy.abs()
-    } else {
-        f32::INFINITY
-    };
-    let t = scale_x.min(scale_y);
+    let t = extent.recip();
     let ix = fcx + dx * t;
     let iy = fcy + dy * t;
 
-    let side = if scale_x < scale_y {
+    let side = if x > y.abs() {
         if dx >= 0.0 {
             HandlePosition::Right
         } else {

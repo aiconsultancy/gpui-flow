@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn diagonal_floating_links_meet_primitive_outlines_at_any_zoom() {
+    let mut edge = FlowEdge::new("link", "a", "b").edge_type(EdgeType::Straight);
+    edge.floating = true;
+    let mut state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0., 0.)
+                .size(200., 100.)
+                .node_type("diamond"),
+            FlowNode::new("b", 400., 200.)
+                .size(200., 100.)
+                .shape(NodeShape::Ellipse),
+        ],
+        vec![edge.clone()],
+    );
+    for zoom in [0.5, 2.] {
+        state.viewport.zoom = zoom;
+        state.viewport.x = 37.;
+        let (a, _, b, _) = edge_endpoints(&state, &edge).unwrap();
+        assert_eq!(a, state.viewport.flow_to_screen(FlowPoint::new(150., 75.)));
+        let p = state.viewport.screen_to_flow(b.0, b.1);
+        assert!((((p.x - 500.) / 100.).hypot((p.y - 250.) / 50.) - 1.).abs() < 0.001);
+    }
+    state.nodes[1].node_type = Some("triangle".into());
+    state.nodes[1].shape = None;
+    let (_, _, b, _) = edge_endpoints(&state, &edge).unwrap();
+    let p = state.viewport.screen_to_flow(b.0, b.1);
+    assert!((p.x - 466.66666).abs() < 0.001 && (p.y - 233.33333).abs() < 0.001);
+}
+
+#[test]
 fn nearest_parallel_wire_wins_and_paint_order_breaks_exact_ties() {
     let nodes = vec![
         FlowNode::new("a", 0.0, 0.0).size(100.0, 40.0),
