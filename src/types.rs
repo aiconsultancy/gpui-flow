@@ -147,6 +147,41 @@ pub enum NodeShape {
     Text,
 }
 
+/// Document-space shape appearance. Opacity applies to the outline and fill,
+/// independently of the label. An unset width or radius uses the renderer default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShapeStyle {
+    pub stroke_width: Option<u8>,
+    pub opacity: u8,
+    pub radius: Option<u8>,
+}
+
+impl Default for ShapeStyle {
+    fn default() -> Self {
+        Self {
+            stroke_width: None,
+            opacity: 100,
+            radius: None,
+        }
+    }
+}
+
+impl ShapeStyle {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn alpha(self) -> f32 {
+        f32::from(self.opacity.min(100)) / 100.
+    }
+
+    pub fn width(self, default: f32) -> f32 {
+        self.stroke_width
+            .map_or(default, |w| f32::from(w.clamp(1, 6)))
+    }
+}
+
 /// A node in the flow graph.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FlowNode {
@@ -176,6 +211,8 @@ pub struct FlowNode {
     pub fill_color: Option<u32>,
     /// Optional stroke/border color (0xRRGGBB) for shape/whiteboard nodes.
     pub stroke_color: Option<u32>,
+    #[serde(default, skip_serializing_if = "ShapeStyle::is_default")]
+    pub shape_style: ShapeStyle,
     /// Render this node with hand-drawn rough sketch strokes.
     #[serde(default, skip_serializing_if = "is_false")]
     pub sketch: bool,
@@ -298,6 +335,7 @@ impl FlowNode {
             stroke_points: Vec::new(),
             fill_color: None,
             stroke_color: None,
+            shape_style: ShapeStyle::default(),
             sketch: false,
             card_style: Default::default(),
             width: None,
@@ -768,6 +806,28 @@ pub struct ViewportTransition {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shape_appearance_round_trips_and_exports_separately_from_text() {
+        let mut node = FlowNode::new("n", 0., 0.).label("Review");
+        assert!(
+            !serde_json::to_string(&node)
+                .unwrap()
+                .contains("shape_style")
+        );
+        node.shape_style = ShapeStyle {
+            stroke_width: Some(4),
+            opacity: 60,
+            radius: Some(16),
+        };
+        let decoded: FlowNode =
+            serde_json::from_slice(&serde_json::to_vec(&node).unwrap()).unwrap();
+        assert_eq!(decoded.shape_style, node.shape_style);
+        let svg = crate::FlowState::new(vec![decoded], vec![]).export_svg(false);
+        assert!(svg.contains(r#"rx="16""#));
+        assert!(svg.contains(r#"stroke-width="4" opacity="0.6""#));
+        assert!(svg.contains(">Review</text>"));
+    }
 
     #[test]
     fn sketch_field_defaults_false_skips_false_and_round_trips_true() {
