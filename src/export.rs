@@ -10,6 +10,16 @@ impl FlowState {
     /// Export a standalone SVG of the document. Custom GPUI widgets are represented by
     /// their document shape and label. Animation is represented by a static dashed path.
     pub fn export_svg(&self, dark_theme: bool) -> String {
+        self.export_svg_with_nodes(dark_theme, |_| None)
+    }
+
+    /// Supply trusted SVG fragments in world coordinates for custom nodes.
+    /// Returning `None` uses the standard shape and label.
+    pub fn export_svg_with_nodes(
+        &self,
+        dark_theme: bool,
+        render: impl Fn(&crate::FlowNode) -> Option<String>,
+    ) -> String {
         let (background, fill, border, text, edge_color) = if dark_theme {
             (0x16181d, 0x22262f, 0x475569, 0xf8fafc, 0x94a3b8)
         } else {
@@ -70,6 +80,7 @@ impl FlowState {
         let mut nodes: Vec<_> = self.nodes.iter().filter(|node| !node.hidden).collect();
         nodes.sort_by_key(|node| node.z_index);
         let mut shapes = String::new();
+        let mut frames = String::new();
         for node in nodes {
             let FlowPoint { x, y } = node.position;
             let (width, height) = node.dimensions();
@@ -84,6 +95,14 @@ impl FlowState {
                     max_y: y + height,
                 },
             );
+            if let Some(fragment) = render(node) {
+                if node.z_index < 0 {
+                    frames.push_str(&fragment);
+                } else {
+                    shapes.push_str(&fragment);
+                }
+                continue;
+            }
             let fill = node.fill_color.unwrap_or(fill);
             let border = node.stroke_color.unwrap_or(border);
             let style =
@@ -143,7 +162,7 @@ impl FlowState {
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}">
 <rect x="{x}" y="{y}" width="{width}" height="{height}" fill="#{background:06x}"/>
-<g font-family="sans-serif" font-size="13" text-anchor="middle">{paths}{shapes}{labels}</g>
+<g font-family="sans-serif" font-size="13" text-anchor="middle">{frames}{paths}{shapes}{labels}</g>
 </svg>"##
         )
     }

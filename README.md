@@ -18,6 +18,7 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 - **Pan & zoom** — scroll, drag, pinch-to-zoom with zoom-toward-cursor
 - **Node dragging** — a 3 px drag threshold, group-preserving grid snaps and equal-spacing guides. Hold Option/Alt to move freely. Escape cancels a drag, resize, wire or bend without consuming undo history.
 - **Selection** — click, Cmd+click multi-select, Shift+drag box selection, Cmd+A select all
+- **Grouping** — `group_selected(frame)` wraps selected siblings in a draggable parent. `ungroup(id)` releases its children. Copying a group includes descendants and their internal edges.
 - **Connect handles** — drag from source to target with snap-to-handle and visual feedback
 - **Connection validation** — no self-connections, no duplicates, per-handle `is_connectable`
 - **Edge arrowheads** — filled triangles at target endpoints
@@ -31,6 +32,7 @@ Build interactive node graphs, mind maps, workflow editors, and data pipelines i
 - **Minimap** — compact when the graph fits, expandable for click-to-pan
 - **Controls panel** — zoom +/-, fit-view buttons
 - **Document images** — SVG and PNG preserve graph shapes, labels, and routes. They render the document rather than capturing custom GPUI widgets or animation.
+- **Custom SVG** — `export_svg_with_nodes` accepts trusted SVG fragments in world coordinates. Return `None` for the standard rendering of a node.
 - **Background patterns** — Dots, Lines, Cross grid
 - **Viewport culling** — only renders visible nodes and edges for large graphs
 - **Customizable theming** — background color, grid color, node chrome colors, pattern style
