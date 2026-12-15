@@ -46,15 +46,15 @@ struct WaveParams {
 impl WaveParams {
     fn eval(&self, arc: f32, scale: f32) -> f32 {
         scale
-            * (1.75 * (arc * self.k1 + self.phi1).sin()
-                + 0.9 * (arc * self.k2 + self.phi2).sin()
-                + self.bias * (0.65 + 0.35 * (arc * self.k3 + self.phi3).sin()))
+            * (0.56 * (arc * self.k1 + self.phi1).sin()
+                + 0.18 * (arc * self.k2 + self.phi2).sin()
+                + self.bias * (0.55 + 0.45 * (arc * self.k3 + self.phi3).sin()))
     }
 }
 
 /// Stroke widths for the primary and secondary passes of a double-stroke sketch path.
 pub(crate) fn sketch_stroke_widths(stroke: f32) -> [f32; 2] {
-    [stroke, stroke * 0.85]
+    [stroke, stroke * 0.62]
 }
 
 /// Generate two deterministic, smooth, rough hand-drawn strokes from a world-space polyline
@@ -93,8 +93,8 @@ pub fn sketch_strokes(points: &[(f32, f32)]) -> [Vec<(f32, f32)>; 2] {
     for &seg_len in &seg_lens {
         let bow_weight = ((seg_len - 20.0) / 120.0).clamp(0.0, 1.0);
         let sign = if rng.next_u64() & 1 == 0 { 1.0 } else { -1.0 };
-        let primary = sign * (1.6 + 1.6 * rng.next_f32()) * bow_weight;
-        let secondary = -sign * (1.3 + 1.5 * rng.next_f32()) * bow_weight;
+        let primary = sign * (2.1 + 0.8 * rng.next_f32()) * bow_weight;
+        let secondary = -sign * (1.65 + 0.65 * rng.next_f32()) * bow_weight;
         bows[0].push(primary);
         bows[1].push(secondary);
     }
@@ -141,7 +141,13 @@ pub fn sketch_strokes(points: &[(f32, f32)]) -> [Vec<(f32, f32)>; 2] {
             let (nx, ny) = normals[i];
             let env = smoothstep((arc / taper_len).clamp(0.0, 1.0))
                 * smoothstep(((total_len - arc) / taper_len).clamp(0.0, 1.0));
-            let bow = bows[pass][seg_idx] * (PI * seg_t).sin();
+            // A pen drifts most on the first pass, then corrects nearer the end.
+            let skew = if pass == 0 { 0.38 } else { -0.29 };
+            let bow = bows[pass][seg_idx]
+                * 4.0
+                * seg_t
+                * (1.0 - seg_t)
+                * (1.0 + skew * (1.0 - 2.0 * seg_t));
             let wave = waves[pass].eval(arc, path_scale);
             let offset = env * (bow + wave);
             out.push((x + nx * offset, y + ny * offset));
@@ -268,9 +274,10 @@ fn seed_from_points(points: &[(f32, f32)]) -> u64 {
         *h = h.wrapping_mul(0x0100_0000_01b3);
     };
     mix(&mut hash, points.len() as u64);
+    let (x0, y0) = points[0];
     for &(x, y) in points {
-        mix(&mut hash, quantize(x) as u64);
-        mix(&mut hash, quantize(y) as u64);
+        mix(&mut hash, quantize(x - x0) as u64);
+        mix(&mut hash, quantize(y - y0) as u64);
     }
     hash ^= hash >> 33;
     hash = hash.wrapping_mul(0xff51_afd7_ed55_8ccd);
