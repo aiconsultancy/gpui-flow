@@ -618,9 +618,29 @@ impl FlowGraph {
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
                     let pos = local_point(&origin, event.position);
-                    state.update(cx, |state, _| {
+                    let handled = state.update(cx, |state, cx| {
+                        if !state.interactive {
+                            return false;
+                        }
+                        // A frame's interior belongs to its children, wires and canvas.
+                        if let Some(frame) = state.get_node(&node_id)
+                            && frame.z_index < 0
+                            && let Some(height) = frame.drag_handle_height
+                        {
+                            let local_y =
+                                state.viewport.screen_to_flow(pos.0, pos.1).y - frame.position.y;
+                            if !(0.0..=height).contains(&local_y) {
+                                return false;
+                            }
+                        }
+                        state.context_menu = None;
                         state.start_node_drag(&node_id, event.modifiers.platform, pos);
+                        cx.notify();
+                        true
                     });
+                    if handled {
+                        cx.stop_propagation();
+                    }
                 }
             })
             .child(content)
