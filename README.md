@@ -146,7 +146,8 @@ FlowGraph::new(state, cx)
     .no_node_chrome()                          // disable default card styling
     .node_renderer("type", render_fn)          // custom renderer per node type
     .default_renderer(render_fn)               // fallback renderer
-    .on_connect(|connection, state| { ... })   // connection callback
+    .on_edge_created(|connection, id, state| { ... }) // initialise new edges only
+    .on_connect(|connection, id, state| { ... }) // new connections and reconnections
     .validate_connection(|conn, state| true)   // custom validation
 ```
 

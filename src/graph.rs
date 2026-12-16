@@ -19,6 +19,24 @@ type EdgeToolbarFn =
 type ContextMenuFn =
     Box<dyn Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 type ViewportPortalFn = Box<dyn Fn(&Viewport, &mut Window, &mut App) -> AnyElement>;
+type ConnectionCallback = Rc<dyn Fn(&Connection, &EdgeId, &mut FlowState)>;
+
+#[derive(Clone, Default)]
+struct ConnectionCallbacks {
+    created: Option<ConnectionCallback>,
+    committed: Option<ConnectionCallback>,
+}
+
+impl ConnectionCallbacks {
+    fn notify(&self, connection: &Connection, id: &EdgeId, state: &mut FlowState, created: bool) {
+        if created && let Some(callback) = &self.created {
+            callback(connection, id, state);
+        }
+        if let Some(callback) = &self.committed {
+            callback(connection, id, state);
+        }
+    }
+}
 
 fn local_point(origin: &Cell<(f32, f32)>, pos: Point<gpui::Pixels>) -> (f32, f32) {
     let (ox, oy) = origin.get();
@@ -32,7 +50,7 @@ fn finish_connection(
     target: &SnapTarget,
     validator: Option<&(dyn Fn(&Connection, &FlowState) -> bool + 'static)>,
     observer: Option<&(dyn Fn(&Connection, &FlowState) + 'static)>,
-    on_connect: Option<&dyn Fn(&Connection, &EdgeId, &mut FlowState)>,
+    callbacks: &ConnectionCallbacks,
 ) -> bool {
     if state.connection_eligibility(draft, target, None).is_err() {
         return false;
@@ -45,8 +63,58 @@ fn finish_connection(
         &connection,
         draft.reconnecting_edge.as_ref(),
         validator,
-        on_connect,
+        Some(&|c, id, s| callbacks.notify(c, id, s, draft.reconnecting_edge.is_none())),
     )
+}
+
+#[core::prelude::v1::test]
+fn reconnect_keeps_user_edits_after_initialising_a_new_edge() {
+    let mut state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0., 0.).handles(vec![HandleDef::source(HandlePosition::Right)]),
+            FlowNode::new("b", 200., 0.).handles(vec![HandleDef::target(HandlePosition::Left)]),
+            FlowNode::new("c", 400., 0.).handles(vec![HandleDef::target(HandlePosition::Left)]),
+        ],
+        vec![],
+    );
+    let callbacks = ConnectionCallbacks {
+        created: Some(Rc::new(|_, id, s| {
+            s.get_edge_mut(id).unwrap().label = Some("default".into())
+        })),
+        committed: Some(Rc::new(|c, id, s| {
+            s.get_edge_mut(id).unwrap().color = Some(if c.target == "b" { 1 } else { 2 })
+        })),
+    };
+    let mut draft = ConnectionDraft {
+        from_node: "a".into(),
+        from_handle: None,
+        from_type: HandleType::Source,
+        from_position: HandlePosition::Right,
+        from_point: (0., 0.),
+        to_point: (200., 0.),
+        snap_target: None,
+        reconnecting_edge: None,
+    };
+    let mut target = SnapTarget {
+        node_id: "b".into(),
+        handle_id: None,
+        handle_type: HandleType::Target,
+        position: HandlePosition::Left,
+        point: (200., 0.),
+    };
+    assert!(finish_connection(
+        &mut state, &draft, &target, None, None, &callbacks
+    ));
+    assert_eq!(state.edges[0].label.as_deref(), Some("default"));
+    assert_eq!(state.edges[0].color, Some(1));
+    state.edges[0].label = Some("edited".into());
+    draft.reconnecting_edge = Some(state.edges[0].id.clone());
+    target.node_id = "c".into();
+    assert!(finish_connection(
+        &mut state, &draft, &target, None, None, &callbacks
+    ));
+    assert_eq!(state.edges[0].label.as_deref(), Some("edited"));
+    assert_eq!(state.edges[0].color, Some(2));
 }
 
 fn settle(element: Div, id: SharedString, window: &Window, cx: &App) -> AnyElement {
@@ -120,7 +188,7 @@ pub struct FlowGraph {
     /// Optional flow-coordinate overlay portal rendered on top of the canvas (React Flow ViewportPortal).
     viewport_portal_renderer: Option<ViewportPortalFn>,
     /// Called when a new connection is completed.
-    on_connect: Option<Rc<dyn Fn(&Connection, &EdgeId, &mut FlowState)>>,
+    connections: ConnectionCallbacks,
     /// Called when a new connection drag is released over empty canvas.
     on_connect_end_on_pane: Option<Rc<dyn Fn(&ConnectionDrop, &mut FlowState)>>,
     /// Custom validation for connections. Return false to reject.
@@ -170,7 +238,7 @@ impl FlowGraph {
             edge_toolbar_renderer: None,
             context_menu_renderer: None,
             viewport_portal_renderer: None,
-            on_connect: None,
+            connections: ConnectionCallbacks::default(),
             on_connect_end_on_pane: None,
             is_valid_connection: None,
             on_connection_attempt: None,
@@ -261,7 +329,16 @@ impl FlowGraph {
         mut self,
         callback: impl Fn(&Connection, &EdgeId, &mut FlowState) + 'static,
     ) -> Self {
-        self.on_connect = Some(Rc::new(callback));
+        self.connections.committed = Some(Rc::new(callback));
+        self
+    }
+
+    /// Initialise a new edge before `on_connect`. Reconnecting an existing edge skips this hook.
+    pub fn on_edge_created(
+        mut self,
+        callback: impl Fn(&Connection, &EdgeId, &mut FlowState) + 'static,
+    ) -> Self {
+        self.connections.created = Some(Rc::new(callback));
         self
     }
 
@@ -895,7 +972,7 @@ impl FlowGraph {
                         let handle_id = handle_id.clone();
                         let validator = self.is_valid_connection.clone();
                         let observer = self.on_connection_attempt.clone();
-                        let on_connect = self.on_connect.clone();
+                        let callbacks = self.connections.clone();
                         move |_event, _window, cx| {
                             if state.read(cx).connecting.is_none() {
                                 return;
@@ -916,7 +993,7 @@ impl FlowGraph {
                                         &target,
                                         validator.as_deref(),
                                         observer.as_deref(),
-                                        on_connect.as_deref(),
+                                        &callbacks,
                                     ) {
                                         state_cx.notify();
                                     }
@@ -2163,7 +2240,7 @@ impl Render for FlowGraph {
                 let on_connect_end_on_pane = self.on_connect_end_on_pane.clone();
                 let observer = self.on_connection_attempt.clone();
                 let validator = self.is_valid_connection.clone();
-                let on_connect = self.on_connect.clone();
+                let callbacks = self.connections.clone();
                 let origin = self.canvas_origin.clone();
                 move |event, _window, cx| {
                     let mut changed = false;
@@ -2186,7 +2263,7 @@ impl Render for FlowGraph {
                                     snap,
                                     validator.as_deref(),
                                     observer.as_deref(),
-                                    on_connect.as_deref(),
+                                    &callbacks,
                                 );
                             } else if let Some(existing_id) = draft.reconnecting_edge {
                                 if on_pane
@@ -2236,7 +2313,7 @@ impl Render for FlowGraph {
                                     &connection,
                                     None,
                                     validator.as_deref(),
-                                    on_connect.as_deref(),
+                                    Some(&|c, id, s| callbacks.notify(c, id, s, true)),
                                 );
                             }
                             for n in &mut state.nodes {
