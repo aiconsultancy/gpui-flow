@@ -268,7 +268,9 @@ impl FlowNode {
             && self.position.y + height > other.position.y
     }
 
-    pub(crate) fn resized_dimensions(
+    /// Resolve a world-space size delta with the same limits, grid and aspect
+    /// ratio rules used by interactive resize handles.
+    pub fn resized_dimensions(
         &self,
         origin: (f32, f32),
         delta: (f32, f32),
