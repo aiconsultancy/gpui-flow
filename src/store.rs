@@ -553,6 +553,473 @@ mod remediation_tests {
         assert!(!state.get_node(&"child".into()).unwrap().hidden);
     }
 
+    #[test]
+    fn user_hidden_survives_boundary_toggle_manual_sync_and_open_document() {
+        let boundary = FlowNode::new("box", 0., 0.)
+            .size(600., 500.)
+            .node_type("Boundary");
+        let child = FlowNode::new("child", 40., 80.)
+            .size(120., 60.)
+            .parent("box");
+        let grandchild = FlowNode::new("grandchild", 80., 180.)
+            .size(100., 50.)
+            .parent("child");
+        let sibling = FlowNode::new("sibling", 300., 80.)
+            .size(120., 60.)
+            .parent("box");
+        let outside = FlowNode::new("outside", 800., 0.).size(120., 60.);
+        let mut state = FlowState::new(
+            vec![boundary, child, grandchild, sibling, outside],
+            vec![FlowEdge::new("child-sibling", "child", "sibling")],
+        );
+
+        assert!(state.set_node_user_hidden("child", true));
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert!(state.get_node(&"child".into()).unwrap().user_hidden);
+        assert!(state.get_node(&"grandchild".into()).unwrap().hidden);
+        assert!(state.edges[0].hidden);
+        assert!(!state.set_node_user_hidden("child", true));
+
+        assert!(state.set_boundary_collapsed("box", true));
+        assert!(state.get_node(&"sibling".into()).unwrap().hidden);
+        assert!(state.get_node(&"grandchild".into()).unwrap().hidden);
+        assert!(state.get_node(&"child".into()).unwrap().user_hidden);
+        assert!(!state.get_node(&"sibling".into()).unwrap().user_hidden);
+
+        assert!(state.set_boundary_collapsed("box", false));
+        assert!(!state.get_node(&"sibling".into()).unwrap().hidden);
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert!(state.get_node(&"grandchild".into()).unwrap().hidden);
+        assert!(state.edges[0].hidden);
+
+        state.sync_boundary_collapse();
+        assert!(state.get_node(&"child".into()).unwrap().user_hidden);
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert!(state.get_node(&"grandchild".into()).unwrap().hidden);
+        assert!(!state.get_node(&"sibling".into()).unwrap().hidden);
+
+        assert!(state.set_node_user_hidden("box", true));
+        assert!(state.get_node(&"box".into()).unwrap().hidden);
+        assert!(state.get_node(&"sibling".into()).unwrap().hidden);
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert!(!state.get_node(&"sibling".into()).unwrap().user_hidden);
+        assert!(state.get_node(&"child".into()).unwrap().user_hidden);
+
+        assert!(state.set_node_user_hidden("box", false));
+        assert!(!state.get_node(&"box".into()).unwrap().hidden);
+        assert!(!state.get_node(&"sibling".into()).unwrap().hidden);
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert!(state.get_node(&"grandchild".into()).unwrap().hidden);
+        assert!(state.get_node(&"child".into()).unwrap().user_hidden);
+
+        assert!(state.set_node_user_hidden("child", false));
+        assert!(!state.get_node(&"child".into()).unwrap().hidden);
+        assert!(!state.get_node(&"grandchild".into()).unwrap().hidden);
+        assert!(!state.edges[0].hidden);
+
+        let persisted_box = FlowNode::new("persisted-box", 0., 0.)
+            .size(600., 500.)
+            .node_type("Boundary");
+        let mut persisted_child = FlowNode::new("persisted-child", 40., 80.)
+            .size(120., 60.)
+            .parent("persisted-box");
+        persisted_child.user_hidden = true;
+        let persisted_grandchild = FlowNode::new("persisted-grandchild", 80., 180.)
+            .size(100., 50.)
+            .parent("persisted-child");
+        let mut fresh = FlowState::new(vec![], vec![]);
+        fresh.open_document(
+            vec![persisted_box, persisted_child, persisted_grandchild],
+            vec![],
+            Viewport::default(),
+        );
+        assert!(fresh.get_node(&"persisted-child".into()).unwrap().hidden);
+        assert!(
+            fresh
+                .get_node(&"persisted-child".into())
+                .unwrap()
+                .user_hidden
+        );
+        assert!(
+            fresh
+                .get_node(&"persisted-grandchild".into())
+                .unwrap()
+                .hidden
+        );
+    }
+
+    #[test]
+    fn locked_layers_can_be_selected_but_reject_mutations() {
+        let box_node = FlowNode::new("box", 0., 0.)
+            .size(400., 300.)
+            .node_type("Boundary");
+        let child = FlowNode::new("child", 40., 60.)
+            .size(100., 50.)
+            .parent("box");
+        let a = FlowNode::new("a", 500., 0.).size(100., 50.).resizable(true);
+        let b = FlowNode::new("b", 700., 0.).size(100., 50.);
+        let mut state = FlowState::new(vec![box_node, child, a, b], vec![]);
+        assert!(state.set_node_locked("a", true));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_node_locked("a", true));
+
+        state.start_node_drag(&"a".into(), false, (510., 10.));
+        assert!(state.get_node(&"a".into()).unwrap().selected);
+        assert!(state.drag_state.is_none());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().position,
+            FlowPoint::new(500., 0.)
+        );
+
+        assert!(!state.nudge_selected_nodes(10., 0.));
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().position,
+            FlowPoint::new(500., 0.)
+        );
+
+        state.get_node_mut(&"b".into()).unwrap().selected = true;
+        assert_eq!(state.align_selected_left(), 0);
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().position,
+            FlowPoint::new(700., 0.)
+        );
+        state.get_node_mut(&"b".into()).unwrap().selected = false;
+
+        assert!(!state.delete_selected());
+        assert!(!state.delete_node(&"a".into()));
+        assert!(state.get_node(&"a".into()).is_some());
+
+        assert!(state.set_node_locked("box", true));
+        assert!(!state.toggle_boundary_collapse("box"));
+        assert!(!state.get_node(&"box".into()).unwrap().collapsed);
+        assert!(!state.ungroup(&"box".into()));
+        assert!(state.get_node(&"box".into()).is_some());
+
+        assert!(!state.reorder_layer("a", LayerOrder::Front));
+        assert!(!state.reorder_layer("box", LayerOrder::Back));
+        assert!(!state.reparent_node("a", Some("box")));
+        assert_eq!(state.get_node(&"a".into()).unwrap().parent_id, None);
+
+        let drag = ResizeState {
+            node_id: "a".into(),
+            origin_position: state.get_node(&"a".into()).unwrap().position,
+            origin_mouse: (0., 0.),
+            origin_size: (100., 50.),
+            direction: (1, 1),
+        };
+        state.resize_state = Some(drag);
+        assert!(!state.update_resize((50., 50.), false, true));
+        state.resize_state = None;
+    }
+
+    #[test]
+    fn selecting_and_dragging_preserve_explicit_z_order() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("top", 0., 0.).z_index(5),
+                FlowNode::new("low", 200., 0.).z_index(1),
+            ],
+            vec![],
+        );
+        state.start_node_drag(&"low".into(), false, (210., 10.));
+        assert!(state.get_node(&"low".into()).unwrap().selected);
+        assert!(state.drag_state.is_some());
+        assert_eq!(state.get_node(&"low".into()).unwrap().z_index, 1);
+        assert_eq!(state.get_node(&"top".into()).unwrap().z_index, 5);
+        state.end_gesture();
+        state.start_node_drag(&"top".into(), false, (10., 10.));
+        assert_eq!(state.get_node(&"top".into()).unwrap().z_index, 5);
+        assert_eq!(state.get_node(&"low".into()).unwrap().z_index, 1);
+        assert!(!state.get_node(&"low".into()).unwrap().selected);
+    }
+
+    #[test]
+    fn reorder_layer_normalizes_planes_respects_boundaries_and_undoes_once() {
+        let outer = FlowNode::new("outer", 0., 0.)
+            .size(400., 300.)
+            .node_type("Boundary")
+            .z_index(-10);
+        let mut inner = FlowNode::new("inner", 40., 60.)
+            .size(200., 150.)
+            .node_type("Boundary")
+            .z_index(-5);
+        inner.parent_id = Some("outer".into());
+        let top = FlowNode::new("top", 100., 100.)
+            .size(100., 50.)
+            .node_type("Boundary")
+            .z_index(-1);
+        let mut state = FlowState::new(
+            vec![
+                outer,
+                inner,
+                top,
+                FlowNode::new("a", 600., 0.).z_index(0),
+                FlowNode::new("b", 700., 0.).z_index(1),
+                FlowNode::new("c", 800., 0.).z_index(2),
+            ],
+            vec![],
+        );
+
+        assert!(state.reorder_layer("a", LayerOrder::Front));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.get_node(&"b".into()).unwrap().z_index, 0);
+        assert_eq!(state.get_node(&"c".into()).unwrap().z_index, 1);
+        assert_eq!(state.get_node(&"a".into()).unwrap().z_index, 2);
+        assert!(!state.reorder_layer("a", LayerOrder::Forward));
+        assert!(!state.reorder_layer("b", LayerOrder::Backward));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(state.reorder_layer("c", LayerOrder::Backward));
+        assert_eq!(state.undo_depth(), 2);
+        assert_eq!(state.get_node(&"c".into()).unwrap().z_index, 0);
+        assert_eq!(state.get_node(&"b".into()).unwrap().z_index, 1);
+        assert_eq!(state.get_node(&"a".into()).unwrap().z_index, 2);
+        assert!(!state.reorder_layer("c", LayerOrder::Back));
+
+        assert!(state.reorder_layer("a", LayerOrder::Back));
+        assert_eq!(state.get_node(&"a".into()).unwrap().z_index, 0);
+        assert_eq!(state.get_node(&"c".into()).unwrap().z_index, 1);
+        assert_eq!(state.get_node(&"b".into()).unwrap().z_index, 2);
+        assert!(state.undo());
+        assert_eq!(state.get_node(&"a".into()).unwrap().z_index, 2);
+        assert_eq!(state.get_node(&"c".into()).unwrap().z_index, 0);
+        assert_eq!(state.get_node(&"b".into()).unwrap().z_index, 1);
+
+        let bg_depth = state.undo_depth();
+        assert!(!state.reorder_layer("inner", LayerOrder::Back));
+        assert!(!state.reorder_layer("outer", LayerOrder::Forward));
+        assert_eq!(state.undo_depth(), bg_depth);
+        assert!(state.reorder_layer("inner", LayerOrder::Front));
+        assert_eq!(state.undo_depth(), bg_depth + 1);
+        assert_eq!(state.get_node(&"outer".into()).unwrap().z_index, -3);
+        assert_eq!(state.get_node(&"top".into()).unwrap().z_index, -2);
+        assert_eq!(state.get_node(&"inner".into()).unwrap().z_index, -1);
+        assert!(state.undo());
+        assert!(state.reorder_layer("top", LayerOrder::Back));
+        assert_eq!(state.get_node(&"top".into()).unwrap().z_index, -3);
+        assert_eq!(state.get_node(&"outer".into()).unwrap().z_index, -2);
+        assert_eq!(state.get_node(&"inner".into()).unwrap().z_index, -1);
+
+        assert!(state.set_node_locked("top", true));
+        let depth = state.undo_depth();
+        assert!(!state.reorder_layer("top", LayerOrder::Front));
+        assert_eq!(state.undo_depth(), depth);
+    }
+
+    #[test]
+    fn reparent_node_updates_parent_bounds_collapse_state_and_cycle_guards() {
+        let outer = FlowNode::new("outer", 0., 0.)
+            .size(400., 300.)
+            .node_type("Boundary");
+        let plain = FlowNode::new("plain", 0., 400.).size(100., 50.);
+        let mut inner = FlowNode::new("inner", 40., 60.)
+            .size(200., 150.)
+            .node_type("Boundary");
+        inner.parent_id = Some("outer".into());
+        let a = FlowNode::new("a", 500., 500.).size(100., 50.);
+        let folded = FlowNode::new("folded", 900., 0.)
+            .size(200., 100.)
+            .node_type("Boundary");
+        let mut state = FlowState::new(vec![outer, plain, inner, a, folded], vec![]);
+        assert!(state.set_boundary_collapsed("folded", true));
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(!state.reparent_node("outer", Some("inner")));
+        assert!(!state.reparent_node("outer", Some("outer")));
+        assert!(!state.reparent_node("a", Some("a")));
+        assert!(!state.reparent_node("a", Some("plain")));
+        assert!(!state.reparent_node("a", Some("missing")));
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(state.reparent_node("a", Some("outer")));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().parent_id.as_deref(),
+            Some("outer")
+        );
+        assert_eq!(
+            state.get_node(&"outer".into()).unwrap().position,
+            FlowPoint::new(0., 0.)
+        );
+        assert_eq!(
+            state.get_node(&"outer".into()).unwrap().dimensions(),
+            (624., 574.)
+        );
+        assert_eq!(
+            state.get_node(&"inner".into()).unwrap().dimensions(),
+            (200., 150.)
+        );
+        assert!(state.undo());
+        assert_eq!(state.undo_depth(), 0);
+        assert_eq!(state.get_node(&"a".into()).unwrap().parent_id, None);
+        assert_eq!(
+            state.get_node(&"outer".into()).unwrap().dimensions(),
+            (400., 300.)
+        );
+
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().parent_id.as_deref(),
+            Some("outer")
+        );
+        assert!(state.reparent_node("a", None));
+        assert_eq!(state.undo_depth(), 2);
+        assert_eq!(state.get_node(&"a".into()).unwrap().parent_id, None);
+        assert_eq!(
+            state.get_node(&"outer".into()).unwrap().dimensions(),
+            (624., 574.)
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().parent_id.as_deref(),
+            Some("outer")
+        );
+
+        let depth = state.undo_depth();
+        assert!(state.reparent_node("a", Some("folded")));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().parent_id.as_deref(),
+            Some("folded")
+        );
+        assert!(state.get_node(&"a".into()).unwrap().hidden);
+        assert_eq!(
+            state.get_node(&"folded".into()).unwrap().dimensions(),
+            (COLLAPSED_BOUNDARY_WIDTH, COLLAPSED_BOUNDARY_HEIGHT)
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().parent_id.as_deref(),
+            Some("outer")
+        );
+        assert!(!state.get_node(&"a".into()).unwrap().hidden);
+        assert!(state.redo());
+        assert!(state.get_node(&"a".into()).unwrap().hidden);
+        assert!(state.set_boundary_collapsed("folded", false));
+        assert!(!state.get_node(&"a".into()).unwrap().hidden);
+        assert_eq!(
+            state.get_node(&"folded".into()).unwrap().dimensions(),
+            (200., 100.)
+        );
+
+        let mut depth_chain = FlowState::new(
+            vec![
+                FlowNode::new("gp", 0., 0.)
+                    .size(600., 400.)
+                    .node_type("Boundary")
+                    .z_index(-1),
+                FlowNode::new("p", 20., 20.)
+                    .size(500., 300.)
+                    .node_type("Boundary")
+                    .z_index(0)
+                    .parent("gp"),
+                FlowNode::new("b", 100., 100.)
+                    .size(50., 50.)
+                    .node_type("Boundary")
+                    .z_index(4),
+            ],
+            vec![],
+        );
+        assert!(depth_chain.reparent_node("b", Some("p")));
+        assert_eq!(depth_chain.undo_depth(), 1);
+        assert_eq!(depth_chain.get_node(&"b".into()).unwrap().z_index, -1);
+        assert_eq!(depth_chain.get_node(&"p".into()).unwrap().z_index, -2);
+        assert_eq!(depth_chain.get_node(&"gp".into()).unwrap().z_index, -3);
+
+        let mut chain = vec![FlowNode::new("level1", 0., 0.).node_type("Boundary")];
+        for level in 1..=32 {
+            let mut node =
+                FlowNode::new(format!("level{}", level + 1), 0., 0.).node_type("Boundary");
+            node.parent_id = Some(format!("level{}", level).into());
+            chain.push(node);
+        }
+        chain.push(FlowNode::new("loose", 0., 0.).node_type("Boundary"));
+        let mut deep_state = FlowState::new(chain, vec![]);
+        assert_eq!(deep_state.node_parent_depth("level33"), 32);
+        assert!(!deep_state.reparent_node("loose", Some("level33")));
+        assert_eq!(deep_state.undo_depth(), 0);
+    }
+
+    #[test]
+    fn isolated_layer_is_ephemeral_and_tracks_boundary_descendants() {
+        let outer = FlowNode::new("outer", 0., 0.)
+            .size(500., 400.)
+            .node_type("Boundary");
+        let mut inner = FlowNode::new("inner", 40., 60.)
+            .size(200., 150.)
+            .node_type("Boundary");
+        inner.parent_id = Some("outer".into());
+        let mut deep = FlowNode::new("deep", 80., 120.).size(100., 50.);
+        deep.parent_id = Some("inner".into());
+        let mut hidden_child = FlowNode::new("hidden-child", 80., 200.)
+            .size(100., 50.)
+            .parent("outer");
+        hidden_child.user_hidden = true;
+        hidden_child.hidden = true;
+        let outside = FlowNode::new("outside", 700., 0.).size(100., 50.);
+        let mut state = FlowState::new(vec![outer, inner, deep, hidden_child, outside], vec![]);
+        assert!(state.isolated_layer_set().is_none());
+
+        state.set_isolated_layer(Some("outer".into()));
+        let isolated = state.isolated_layer_set().unwrap();
+        assert_eq!(isolated.len(), 4);
+        for id in ["outer", "inner", "deep", "hidden-child"] {
+            assert!(
+                isolated.contains(&NodeId::from(id)),
+                "{id} should be isolated"
+            );
+        }
+        assert!(!isolated.contains(&NodeId::from("outside")));
+
+        let depth = state.undo_depth();
+        assert!(state.set_node_locked("outside", true));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.undo());
+        assert_eq!(state.undo_depth(), depth);
+        assert_eq!(state.isolated_layer.as_deref(), Some("outer"));
+        assert!(!state.get_node(&"outside".into()).unwrap().locked);
+
+        state.toggle_isolated_layer("inner");
+        let inner_set = state.isolated_layer_set().unwrap();
+        assert!(inner_set.contains(&NodeId::from("inner")));
+        assert!(inner_set.contains(&NodeId::from("deep")));
+        assert!(!inner_set.contains(&NodeId::from("outer")));
+        assert!(!inner_set.contains(&NodeId::from("hidden-child")));
+        state.toggle_isolated_layer("inner");
+        assert!(state.isolated_layer.is_none());
+        assert!(state.isolated_layer_set().is_none());
+
+        state.set_isolated_layer(Some("missing".into()));
+        assert!(state.isolated_layer.is_none());
+        state.set_isolated_layer(Some("hidden-child".into()));
+        assert!(state.isolated_layer.is_none());
+
+        state.set_isolated_layer(Some("outer".into()));
+        assert!(state.set_node_user_hidden("outer", true));
+        assert!(state.isolated_layer.is_none());
+        assert!(state.isolated_layer_set().is_none());
+        assert!(state.set_node_user_hidden("outer", false));
+
+        state.set_isolated_layer(Some("inner".into()));
+        assert!(state.set_boundary_collapsed("outer", true));
+        assert!(state.get_node(&"inner".into()).unwrap().hidden);
+        assert!(state.isolated_layer.is_none());
+        assert!(state.isolated_layer_set().is_none());
+        assert!(state.set_boundary_collapsed("outer", false));
+
+        state.set_isolated_layer(Some("outer".into()));
+        state.clear_isolated_layer();
+        assert!(state.isolated_layer.is_none());
+        state.set_isolated_layer(Some("outer".into()));
+        state.open_document(
+            vec![FlowNode::new("fresh", 0., 0.)],
+            vec![],
+            Viewport::default(),
+        );
+        assert!(state.isolated_layer.is_none());
+        assert!(state.isolated_layer_set().is_none());
+    }
+
     fn nodes() -> Vec<FlowNode> {
         vec![
             FlowNode::new("a", 10.0, 20.0)
@@ -1984,6 +2451,8 @@ pub struct FlowState {
     pub collaborators: Vec<CollaboratorPresence>,
     /// Ephemeral search highlight (not part of document history).
     pub search_highlight: SearchHighlight,
+    /// Ephemeral isolated layer root (not part of document history).
+    pub isolated_layer: Option<NodeId>,
     pub(crate) canvas_size: Option<(f32, f32)>,
     pub handle_bounds: HashMap<HandleKey, ResolvedHandle>,
     // Interaction state
@@ -2102,6 +2571,7 @@ impl FlowState {
             bookmarks: Vec::new(),
             collaborators: Vec::new(),
             search_highlight: SearchHighlight::default(),
+            isolated_layer: None,
             canvas_size: None,
             handle_bounds: HashMap::new(),
             drag_state: None,
@@ -2178,7 +2648,11 @@ impl FlowState {
     ) {
         self.set_nodes(nodes);
         self.set_edges(edges);
-        if self.nodes.iter().any(|node| node.collapsed) {
+        if self
+            .nodes
+            .iter()
+            .any(|node| node.collapsed || node.user_hidden)
+        {
             self.sync_boundary_collapse();
         }
         self.clear_selection();
@@ -2188,6 +2662,7 @@ impl FlowState {
         self.bookmarks.clear();
         self.collaborators.clear();
         self.search_highlight.clear();
+        self.isolated_layer = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -2237,6 +2712,7 @@ impl FlowState {
         }
         self.clear_interactions();
         self.rebuild_lookup();
+        self.prune_isolated_layer();
     }
 
     /// Cancel gestures and clear cached presentation state after document replacement.
@@ -2276,7 +2752,7 @@ impl FlowState {
         let removed: Vec<NodeId> = self
             .nodes
             .iter()
-            .filter(|node| node.selected && node.deletable)
+            .filter(|node| node.selected && node.deletable && !node.locked)
             .map(|node| node.id.clone())
             .collect();
         if removed.is_empty()
@@ -2303,7 +2779,11 @@ impl FlowState {
 
     /// Remove a node and incident edges, detaching surviving children.
     pub fn delete_node(&mut self, id: &NodeId) -> bool {
-        if !self.interactive || !self.get_node(id).is_some_and(|node| node.deletable) {
+        if !self.interactive
+            || !self
+                .get_node(id)
+                .is_some_and(|node| node.deletable && !node.locked)
+        {
             return false;
         }
         self.push_undo();
@@ -2334,6 +2814,7 @@ impl FlowState {
         self.collapse_node_visibility.remove(id);
         self.handle_bounds.retain(|(node, _), _| node != id);
         self.rebuild_lookup();
+        self.prune_isolated_layer();
         if !self.collapse_node_visibility.is_empty() {
             self.recompute_collapsed_visibility();
         }
@@ -2355,15 +2836,22 @@ impl FlowState {
         }
     }
 
-    fn expand_subflow_children(&self, ids: &mut Vec<NodeId>) {
+    fn expand_subflow_children(&self, ids: &mut Vec<NodeId>, respect_locks: bool) {
         let mut cursor = 0;
         while cursor < ids.len() {
             let parent = ids[cursor].clone();
             cursor += 1;
             for child in &self.nodes {
-                if child.parent_id.as_ref() == Some(&parent) && !ids.contains(&child.id) {
-                    ids.push(child.id.clone());
+                if child.parent_id.as_ref() != Some(&parent) || ids.contains(&child.id) {
+                    continue;
                 }
+                if respect_locks
+                    && child.locked
+                    && !self.has_collapsed_boundary_ancestor(child.id.as_str())
+                {
+                    continue;
+                }
+                ids.push(child.id.clone());
             }
         }
     }
@@ -2382,17 +2870,8 @@ impl FlowState {
             if !multi && !already_selected {
                 self.clear_selection();
             }
-            let max_z = self
-                .nodes
-                .iter()
-                .map(|node| node.z_index)
-                .max()
-                .unwrap_or(0);
             if let Some(node) = self.get_node_mut(id) {
                 node.selected = !node.selected || !multi;
-                if node.selected && node.z_index >= 0 {
-                    node.z_index = max_z.saturating_add(1);
-                }
             }
         }
         let Some(node) = self.get_node(id) else {
@@ -2401,6 +2880,7 @@ impl FlowState {
         let (_, screen_y) = self.viewport.flow_to_screen(node.position);
         let local_y = (mouse.1 - screen_y) / self.viewport.zoom;
         if !self.nodes_draggable
+            || node.locked
             || !node.draggable
             || !node.can_start_drag_at(local_y)
             || (selectable && !node.selected)
@@ -2410,13 +2890,13 @@ impl FlowState {
         let mut ids = if selectable {
             self.nodes
                 .iter()
-                .filter(|node| node.selected && node.draggable && !node.hidden)
+                .filter(|node| node.selected && !node.locked && node.draggable && !node.hidden)
                 .map(|node| node.id.clone())
                 .collect::<Vec<_>>()
         } else {
             vec![id.clone()]
         };
-        self.expand_subflow_children(&mut ids);
+        self.expand_subflow_children(&mut ids, true);
         // Keep the grabbed node first, independent of document storage order.
         ids.retain(|candidate| candidate != id);
         ids.insert(0, id.clone());
@@ -2506,7 +2986,7 @@ impl FlowState {
         let Some(node) = self.get_node(&drag.node_id) else {
             return false;
         };
-        if node.collapsed {
+        if node.collapsed || node.locked {
             return false;
         }
         let (sx, sy) = drag.direction;
@@ -3557,13 +4037,13 @@ impl FlowState {
         let mut moving_ids: Vec<NodeId> = self
             .nodes
             .iter()
-            .filter(|n| n.selected && n.draggable && !n.hidden)
+            .filter(|n| n.selected && !n.locked && n.draggable && !n.hidden)
             .map(|n| n.id.clone())
             .collect();
         if moving_ids.is_empty() {
             return false;
         }
-        self.expand_subflow_children(&mut moving_ids);
+        self.expand_subflow_children(&mut moving_ids, true);
 
         let changes: Vec<(NodeId, FlowPoint)> = moving_ids
             .into_iter()
@@ -3639,6 +4119,7 @@ impl FlowState {
             return false;
         };
         if !self.interactive
+            || group.locked
             || !group.deletable
             || !self.nodes.iter().any(|n| n.parent_id.as_ref() == Some(id))
         {
@@ -3677,7 +4158,7 @@ impl FlowState {
             self.paste_count = 0;
             return 0;
         }
-        self.expand_subflow_children(&mut copied_ids);
+        self.expand_subflow_children(&mut copied_ids, false);
         let copied_nodes: Vec<_> = copied_ids
             .iter()
             .filter_map(|id| self.get_node(id).cloned())
@@ -4129,15 +4610,56 @@ impl FlowState {
         true
     }
 
-    /// Recompute node and edge visibility from all collapsed boundaries.
+    fn has_user_hidden_ancestor(&self, node_id: &str) -> bool {
+        let Some(node) = self.get_node(&node_id.into()) else {
+            return false;
+        };
+        let mut cursor = node.parent_id.clone();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        seen.insert(node.id.clone());
+        let mut steps = 0;
+        while let Some(parent_id) = cursor {
+            if steps >= 32 || !seen.insert(parent_id.clone()) {
+                break;
+            }
+            steps += 1;
+            let Some(ancestor) = self.get_node(&parent_id) else {
+                break;
+            };
+            if ancestor.user_hidden {
+                return true;
+            }
+            cursor = ancestor.parent_id.clone();
+        }
+        false
+    }
+
+    fn prune_isolated_layer(&mut self) {
+        let Some(id) = self.isolated_layer.clone() else {
+            return;
+        };
+        if !self.get_node(&id).is_some_and(|node| !node.hidden) {
+            self.isolated_layer = None;
+        }
+    }
+
+    /// Recompute node and edge visibility from collapsed boundaries and manual layer hiding.
     pub fn sync_boundary_collapse(&mut self) {
         if !self
             .nodes
             .iter()
-            .any(|node| node.collapsed || node.parent_id.is_some())
+            .any(|node| node.collapsed || node.parent_id.is_some() || node.user_hidden)
+            && !self.edges.iter().any(|edge| edge.hidden)
+            && self.isolated_layer.is_none()
         {
             return;
         }
+        let hidden_by_user: HashSet<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|node| node.user_hidden || self.has_user_hidden_ancestor(node.id.as_str()))
+            .map(|node| node.id.clone())
+            .collect();
         let hidden_by_boundary: HashSet<NodeId> = self
             .nodes
             .iter()
@@ -4147,47 +4669,70 @@ impl FlowState {
         let mindmap_controlled: HashSet<NodeId> =
             self.collapse_node_visibility.keys().cloned().collect();
         for node in &mut self.nodes {
-            if hidden_by_boundary.contains(&node.id) {
+            if mindmap_controlled.contains(&node.id) {
+                continue;
+            }
+            if hidden_by_user.contains(&node.id) || hidden_by_boundary.contains(&node.id) {
                 node.hidden = true;
                 node.selected = false;
-            } else if node.parent_id.is_some() && !mindmap_controlled.contains(&node.id) {
+            } else if node.parent_id.is_some() {
                 node.hidden = false;
             }
         }
-        let boundary_related: HashSet<NodeId> = self
+        let layer_related: HashSet<NodeId> = self
             .nodes
             .iter()
             .filter(|node| {
-                node.parent_id.is_some() || node.collapsed || hidden_by_boundary.contains(&node.id)
+                node.parent_id.is_some()
+                    || node.collapsed
+                    || hidden_by_boundary.contains(&node.id)
+                    || hidden_by_user.contains(&node.id)
             })
             .map(|node| node.id.clone())
             .collect();
         let mut next_edge_hidden: Vec<Option<bool>> = Vec::with_capacity(self.edges.len());
         for edge in &self.edges {
-            if !boundary_related.contains(&edge.source) && !boundary_related.contains(&edge.target)
-            {
-                next_edge_hidden.push(None);
-                continue;
-            }
+            let related =
+                layer_related.contains(&edge.source) || layer_related.contains(&edge.target);
+            let mindmap_edge = self.collapse_edge_visibility.contains_key(&edge.id);
             let src = self.resolved_endpoint_id(&edge.source);
             let tgt = self.resolved_endpoint_id(&edge.target);
-            if src.is_some()
-                && src == tgt
-                && (hidden_by_boundary.contains(&edge.source)
-                    || hidden_by_boundary.contains(&edge.target))
-            {
-                next_edge_hidden.push(Some(true));
-            } else if let (Some(src), Some(tgt)) = (&src, &tgt)
-                && src != tgt
-            {
-                let mindmap_hidden = self
-                    .collapse_edge_visibility
-                    .get(&edge.id)
-                    .copied()
-                    .unwrap_or(false);
-                next_edge_hidden.push(Some(mindmap_hidden));
-            } else {
-                next_edge_hidden.push(None);
+            if mindmap_edge {
+                if !related {
+                    next_edge_hidden.push(None);
+                    continue;
+                }
+                if src.is_some()
+                    && src == tgt
+                    && (hidden_by_boundary.contains(&edge.source)
+                        || hidden_by_boundary.contains(&edge.target)
+                        || hidden_by_user.contains(&edge.source)
+                        || hidden_by_user.contains(&edge.target))
+                {
+                    next_edge_hidden.push(Some(true));
+                } else if let (Some(src), Some(tgt)) = (&src, &tgt)
+                    && src != tgt
+                {
+                    let mindmap_hidden = self
+                        .collapse_edge_visibility
+                        .get(&edge.id)
+                        .copied()
+                        .unwrap_or(false);
+                    next_edge_hidden.push(Some(mindmap_hidden));
+                } else {
+                    next_edge_hidden.push(None);
+                }
+                continue;
+            }
+            match (src, tgt) {
+                (Some(src), Some(tgt)) if src != tgt => {
+                    if related || edge.hidden {
+                        next_edge_hidden.push(Some(false));
+                    } else {
+                        next_edge_hidden.push(None);
+                    }
+                }
+                _ => next_edge_hidden.push(Some(true)),
             }
         }
         for (edge, hidden) in self.edges.iter_mut().zip(next_edge_hidden) {
@@ -4198,6 +4743,324 @@ impl FlowState {
                 }
             }
         }
+        self.prune_isolated_layer();
+    }
+
+    /// Set whether a layer is explicitly hidden independently of boundary collapse.
+    pub fn set_node_user_hidden(&mut self, node_id: &str, hidden: bool) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let id: NodeId = node_id.into();
+        let Some(index) = self.node_index(&id) else {
+            return false;
+        };
+        if self.nodes[index].user_hidden == hidden {
+            return false;
+        }
+        self.push_undo();
+        let node = &mut self.nodes[index];
+        node.user_hidden = hidden;
+        node.hidden = hidden;
+        if hidden {
+            node.selected = false;
+        }
+        self.sync_boundary_collapse();
+        true
+    }
+
+    /// Toggle whether a layer is explicitly hidden.
+    pub fn toggle_node_user_hidden(&mut self, node_id: &str) -> bool {
+        let id: NodeId = node_id.into();
+        let Some(node) = self.get_node(&id) else {
+            return false;
+        };
+        let next = !node.user_hidden;
+        self.set_node_user_hidden(node_id, next)
+    }
+
+    /// Set whether a layer is locked against dragging, resizing, editing, and deletion.
+    pub fn set_node_locked(&mut self, node_id: &str, locked: bool) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let id: NodeId = node_id.into();
+        let Some(index) = self.node_index(&id) else {
+            return false;
+        };
+        if self.nodes[index].locked == locked {
+            return false;
+        }
+        self.push_undo();
+        self.nodes[index].locked = locked;
+        true
+    }
+
+    /// Toggle whether a layer is locked.
+    pub fn toggle_node_locked(&mut self, node_id: &str) -> bool {
+        let id: NodeId = node_id.into();
+        let Some(node) = self.get_node(&id) else {
+            return false;
+        };
+        let next = !node.locked;
+        self.set_node_locked(node_id, next)
+    }
+
+    /// Whether a node belongs to the background plane (boundaries and negative z layers).
+    pub fn is_background_layer(node: &FlowNode) -> bool {
+        node.node_type.as_deref() == Some("Boundary") || node.z_index < 0
+    }
+
+    /// Move a layer within its rendering plane. Returns true when the order changed.
+    pub fn reorder_layer(&mut self, node_id: &str, order: LayerOrder) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let id: NodeId = node_id.into();
+        let Some(target_index) = self.node_index(&id) else {
+            return false;
+        };
+        if self.nodes[target_index].locked {
+            return false;
+        }
+        let background = Self::is_background_layer(&self.nodes[target_index]);
+        let mut plane: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| Self::is_background_layer(node) == background)
+            .map(|(index, _)| index)
+            .collect();
+        plane.sort_by_key(|&index| (self.nodes[index].z_index, index));
+        let Some(pos) = plane.iter().position(|&index| index == target_index) else {
+            return false;
+        };
+        let last = plane.len().saturating_sub(1);
+        let target_pos = match order {
+            LayerOrder::Front => last,
+            LayerOrder::Forward => (pos + 1).min(last),
+            LayerOrder::Backward => pos.saturating_sub(1),
+            LayerOrder::Back => 0,
+        };
+        if target_pos == pos {
+            return false;
+        }
+        let mut candidate = plane.clone();
+        let moved = candidate.remove(pos);
+        candidate.insert(target_pos, moved);
+        if candidate == plane {
+            return false;
+        }
+        if background {
+            let positions: HashMap<NodeId, usize> = candidate
+                .iter()
+                .enumerate()
+                .map(|(slot, &index)| (self.nodes[index].id.clone(), slot))
+                .collect();
+            for (slot, &index) in candidate.iter().enumerate() {
+                let mut cursor = self.nodes[index].parent_id.clone();
+                let mut seen: HashSet<NodeId> = HashSet::new();
+                seen.insert(self.nodes[index].id.clone());
+                let mut steps = 0;
+                while let Some(parent_id) = cursor {
+                    if steps >= 32 || !seen.insert(parent_id.clone()) {
+                        break;
+                    }
+                    steps += 1;
+                    if let Some(&parent_slot) = positions.get(&parent_id)
+                        && parent_slot >= slot
+                    {
+                        return false;
+                    }
+                    cursor = self
+                        .get_node(&parent_id)
+                        .and_then(|ancestor| ancestor.parent_id.clone());
+                }
+            }
+        }
+        self.push_undo();
+        let len = candidate.len() as i32;
+        for (slot, &index) in candidate.iter().enumerate() {
+            let slot = slot as i32;
+            self.nodes[index].z_index = if background { slot - len } else { slot };
+        }
+        true
+    }
+
+    /// Whether `ancestor_id` encloses `node_id` through the parent chain.
+    pub fn is_ancestor(&self, ancestor_id: &str, node_id: &str) -> bool {
+        let Some(node) = self.get_node(&node_id.into()) else {
+            return false;
+        };
+        let mut cursor = node.parent_id.clone();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        seen.insert(node.id.clone());
+        let mut steps = 0;
+        while let Some(parent_id) = cursor {
+            if steps >= 32 || !seen.insert(parent_id.clone()) {
+                break;
+            }
+            steps += 1;
+            if parent_id.as_str() == ancestor_id {
+                return true;
+            }
+            cursor = self
+                .get_node(&parent_id)
+                .and_then(|ancestor| ancestor.parent_id.clone());
+        }
+        false
+    }
+
+    /// Number of ancestors above a node in the parent chain (cycle-guarded).
+    pub fn node_parent_depth(&self, node_id: &str) -> usize {
+        let Some(node) = self.get_node(&node_id.into()) else {
+            return 0;
+        };
+        let mut depth = 0;
+        let mut cursor = node.parent_id.clone();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        seen.insert(node.id.clone());
+        while let Some(parent_id) = cursor {
+            if depth >= 32 || !seen.insert(parent_id.clone()) {
+                break;
+            }
+            depth += 1;
+            cursor = self
+                .get_node(&parent_id)
+                .and_then(|ancestor| ancestor.parent_id.clone());
+        }
+        depth
+    }
+
+    /// Move a node into or out of a Boundary container. Returns true on change.
+    pub fn reparent_node(&mut self, node_id: &str, new_parent: Option<&str>) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let id: NodeId = node_id.into();
+        let Some(index) = self.node_index(&id) else {
+            return false;
+        };
+        if self.nodes[index].locked {
+            return false;
+        }
+        if self.nodes[index].parent_id.as_deref() == new_parent {
+            return false;
+        }
+        if let Some(parent_id) = new_parent {
+            if parent_id == node_id || self.is_ancestor(node_id, parent_id) {
+                return false;
+            }
+            let Some(parent) = self.get_node(&parent_id.into()) else {
+                return false;
+            };
+            if parent.node_type.as_deref() != Some("Boundary") {
+                return false;
+            }
+            if self.node_parent_depth(parent_id) + 1 > 32 {
+                return false;
+            }
+        }
+        self.push_undo();
+        self.nodes[index].parent_id = new_parent.map(Into::into);
+        if let Some(parent_id) = new_parent {
+            let parent_index = self
+                .node_index(&parent_id.into())
+                .expect("validated parent");
+            if self.nodes[index].node_type.as_deref() == Some("Boundary")
+                && self.nodes[parent_index].node_type.as_deref() == Some("Boundary")
+            {
+                if self.nodes[index].z_index >= 0 {
+                    self.nodes[index].z_index = -1;
+                }
+                let child_z = self.nodes[index].z_index;
+                let mut required = child_z;
+                let mut cursor = Some(self.nodes[parent_index].id.clone());
+                let mut seen: HashSet<NodeId> = HashSet::new();
+                seen.insert(self.nodes[index].id.clone());
+                let mut steps = 0;
+                while let Some(ancestor_id) = cursor {
+                    if steps >= 32 || !seen.insert(ancestor_id.clone()) {
+                        break;
+                    }
+                    steps += 1;
+                    let Some(ancestor_index) = self.node_index(&ancestor_id) else {
+                        break;
+                    };
+                    if self.nodes[ancestor_index].z_index >= required {
+                        self.nodes[ancestor_index].z_index = required.saturating_sub(1);
+                    }
+                    required = self.nodes[ancestor_index].z_index;
+                    cursor = self.nodes[ancestor_index].parent_id.clone();
+                }
+            }
+            let parent = &self.nodes[parent_index];
+            if !parent.collapsed {
+                let (px, py) = (parent.position.x, parent.position.y);
+                let (pw, ph) = parent.dimensions();
+                let child = &self.nodes[index];
+                let (cw, ch) = child.dimensions();
+                let desired_left = px.min(child.position.x - 24.0);
+                let desired_top = py.min(child.position.y - 48.0);
+                let desired_right = (px + pw).max(child.position.x + cw + 24.0);
+                let desired_bottom = (py + ph).max(child.position.y + ch + 24.0);
+                if desired_left != px
+                    || desired_top != py
+                    || desired_right != px + pw
+                    || desired_bottom != py + ph
+                {
+                    let parent = &mut self.nodes[parent_index];
+                    parent.position = FlowPoint::new(desired_left, desired_top);
+                    parent.width = Some((desired_right - desired_left).max(0.0));
+                    parent.height = Some((desired_bottom - desired_top).max(0.0));
+                    parent.measured_width = None;
+                    parent.measured_height = None;
+                }
+            }
+        }
+        self.sync_boundary_collapse();
+        true
+    }
+
+    /// Isolate a layer root (and its descendants), or clear isolation with `None`.
+    pub fn set_isolated_layer(&mut self, node_id: Option<NodeId>) {
+        let next = node_id.filter(|id| self.get_node(id).is_some_and(|node| !node.hidden));
+        self.isolated_layer = next;
+    }
+
+    /// Toggle isolation for a node.
+    pub fn toggle_isolated_layer(&mut self, node_id: &str) {
+        if self
+            .isolated_layer
+            .as_ref()
+            .is_some_and(|id| id.as_str() == node_id)
+        {
+            self.isolated_layer = None;
+        } else {
+            self.set_isolated_layer(Some(node_id.into()));
+        }
+    }
+
+    /// Clear any active layer isolation.
+    pub fn clear_isolated_layer(&mut self) {
+        self.isolated_layer = None;
+    }
+
+    /// The set of node IDs highlighted by the active isolated layer, if any.
+    pub fn isolated_layer_set(&self) -> Option<HashSet<NodeId>> {
+        let root = self.isolated_layer.as_ref()?;
+        let root_node = self.get_node(root)?;
+        if root_node.hidden {
+            return None;
+        }
+        let mut isolated = HashSet::new();
+        isolated.insert(root.clone());
+        for node in &self.nodes {
+            if self.is_ancestor(root.as_str(), node.id.as_str()) {
+                isolated.insert(node.id.clone());
+            }
+        }
+        Some(isolated)
     }
 
     /// Collapse or expand a boundary container, hiding or restoring descendants.
@@ -4249,7 +5112,7 @@ impl FlowState {
         let Some(node) = self.get_node(&id.into()) else {
             return false;
         };
-        if node.hidden {
+        if node.hidden || node.locked {
             return false;
         }
         let want = !node.collapsed;
@@ -4417,7 +5280,7 @@ impl FlowState {
     }
 
     fn is_alignable(node: &FlowNode) -> bool {
-        node.selected && node.draggable && !node.hidden && node.z_index >= 0
+        node.selected && !node.locked && node.draggable && !node.hidden && node.z_index >= 0
     }
 
     fn align_selected_axis(&mut self, horizontal: bool) -> usize {

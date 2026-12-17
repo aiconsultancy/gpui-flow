@@ -350,6 +350,12 @@ pub struct FlowNode {
     /// Whether this boundary container is collapsed to a compact proxy card.
     #[serde(default, skip_serializing_if = "is_false")]
     pub collapsed: bool,
+    /// Whether the user explicitly hid this layer independently of boundary collapse.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub user_hidden: bool,
+    /// Whether this layer is locked against dragging, resizing, editing, and deletion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked: bool,
     /// Size of the boundary before it was collapsed, restored on expansion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_size: Option<(f32, f32)>,
@@ -475,6 +481,8 @@ impl FlowNode {
             sketch: false,
             card_style: Default::default(),
             collapsed: false,
+            user_hidden: false,
+            locked: false,
             expanded_size: None,
             width: None,
             height: None,
@@ -519,6 +527,16 @@ impl FlowNode {
 
     pub fn z_index(mut self, z: i32) -> Self {
         self.z_index = z;
+        self
+    }
+
+    pub fn user_hidden(mut self, hidden: bool) -> Self {
+        self.user_hidden = hidden;
+        self
+    }
+
+    pub fn locked(mut self, locked: bool) -> Self {
+        self.locked = locked;
         self
     }
 
@@ -577,12 +595,22 @@ impl FlowNode {
     /// Returns `true` if a pointer press at `local_y` pixels from the top of
     /// this node is allowed to initiate dragging.
     pub fn can_start_drag_at(&self, local_y: f32) -> bool {
-        self.draggable
+        !self.locked
+            && self.draggable
             && (self.collapsed
                 || self
                     .drag_handle_height
                     .is_none_or(|h| local_y >= 0.0 && local_y <= h))
     }
+}
+
+/// Layer stacking-order action within a node's rendering plane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerOrder {
+    Front,
+    Forward,
+    Backward,
+    Back,
 }
 
 /// Endpoint marker style for an edge (matching React Flow's MarkerType plus Diamond).
@@ -1735,6 +1763,41 @@ mod tests {
         assert_eq!(SemanticZoom::System.pill_label(1.5), "System");
         assert_eq!(SemanticZoom::Service.pill_label(0.1), "Service");
         assert_eq!(SemanticZoom::Detail.pill_label(0.1), "Detail");
+    }
+
+    #[test]
+    fn layer_flags_default_false_are_omitted_and_round_trip() {
+        let node = FlowNode::new("n", 0., 0.);
+        assert!(!node.user_hidden);
+        assert!(!node.locked);
+        let default_json = serde_json::to_string(&node).unwrap();
+        assert!(!default_json.contains("user_hidden"));
+        assert!(!default_json.contains("locked"));
+        let decoded: FlowNode = serde_json::from_str(&default_json).unwrap();
+        assert!(!decoded.user_hidden);
+        assert!(!decoded.locked);
+
+        let flags = FlowNode::new("flags", 10., 20.)
+            .user_hidden(true)
+            .locked(true);
+        assert!(flags.user_hidden);
+        assert!(flags.locked);
+        assert!(!flags.can_start_drag_at(0.0));
+        assert!(FlowNode::new("default", 0., 0.).can_start_drag_at(0.0));
+        let json = serde_json::to_string(&flags).unwrap();
+        assert!(json.contains("\"user_hidden\":true"));
+        assert!(json.contains("\"locked\":true"));
+        let decoded: FlowNode = serde_json::from_str(&json).unwrap();
+        assert!(decoded.user_hidden);
+        assert!(decoded.locked);
+        assert_eq!(decoded, flags);
+
+        let unlocked = FlowNode::new("unlocked", 0., 0.)
+            .user_hidden(false)
+            .locked(false);
+        assert!(unlocked.can_start_drag_at(0.0));
+        assert_ne!(LayerOrder::Front, LayerOrder::Back);
+        assert_eq!(LayerOrder::Forward, LayerOrder::Forward);
     }
 
     #[test]
