@@ -16,7 +16,7 @@ pub use card::{Accent, CardStyle, CornerCurve};
 pub use controls::Controls;
 pub use edges::{BRIDGE_RADIUS, SharedTrunk, TRUNK_LANE_GAP};
 pub use graph::FlowGraph;
-pub use layout::ForceLayoutConfig;
+pub use layout::{ForceLayoutConfig, LayoutPlan, LayoutPreset};
 pub use minimap::Minimap;
 pub use overlay::{contrast_ratio, readable_ink};
 pub use store::FlowState;
