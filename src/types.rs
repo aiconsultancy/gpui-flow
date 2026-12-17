@@ -917,6 +917,36 @@ pub enum FocusedElement {
     Edge(EdgeId),
 }
 
+/// Maximum number of named viewport bookmarks per document.
+pub const MAX_BOOKMARKS: usize = 24;
+/// Maximum length of a bookmark name, in characters.
+pub const MAX_BOOKMARK_NAME: usize = 64;
+/// Default duration of animated camera transitions, in milliseconds.
+pub const CAMERA_TRANSITION_MS: u64 = 240;
+
+/// A named saved camera view within a document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewportBookmark {
+    pub id: String,
+    pub name: String,
+    pub viewport: Viewport,
+}
+
+impl ViewportBookmark {
+    pub fn is_valid(&self) -> bool {
+        !self.id.is_empty()
+            && self.id.len() <= 80
+            && !self.name.trim().is_empty()
+            && self.name.chars().count() <= MAX_BOOKMARK_NAME
+            && !self.name.chars().any(char::is_control)
+            && self.viewport.x.is_finite()
+            && self.viewport.y.is_finite()
+            && self.viewport.zoom.is_finite()
+            && self.viewport.zoom > 0.0
+    }
+}
+
 /// Active smooth viewport pan/zoom transition (cubic ease-out).
 #[derive(Debug, Clone, Copy)]
 pub struct ViewportTransition {
@@ -1164,5 +1194,69 @@ mod tests {
         );
 
         assert!(serde_json::from_str::<Paper>(r#"{"pattern":"dots","extra":true}"#).is_err());
+    }
+
+    #[test]
+    fn viewport_bookmark_round_trips_rejects_unknown_fields_and_validates_fields() {
+        let bookmark = ViewportBookmark {
+            id: "bm-1".into(),
+            name: "Overview".into(),
+            viewport: Viewport {
+                x: 12.0,
+                y: -34.5,
+                zoom: 1.25,
+            },
+        };
+        let json = serde_json::to_string(&bookmark).unwrap();
+        let decoded: ViewportBookmark = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, bookmark);
+        assert!(
+            serde_json::from_str::<ViewportBookmark>(
+                r#"{"id":"bm-1","name":"Overview","viewport":{"x":0.0,"y":0.0,"zoom":1.0},"extra":true}"#
+            )
+            .is_err()
+        );
+
+        assert!(bookmark.is_valid());
+        let mut candidate = bookmark.clone();
+        candidate.id.clear();
+        assert!(!candidate.is_valid());
+        candidate.id = "x".repeat(81);
+        assert!(!candidate.is_valid());
+        candidate.id = "x".repeat(80);
+        assert!(candidate.is_valid());
+
+        candidate.id = "bm-1".into();
+        candidate.name = "   ".into();
+        assert!(!candidate.is_valid());
+        candidate.name = "bad\nname".into();
+        assert!(!candidate.is_valid());
+        candidate.name = "x".repeat(MAX_BOOKMARK_NAME);
+        assert!(candidate.is_valid());
+        candidate.name = "x".repeat(MAX_BOOKMARK_NAME + 1);
+        assert!(!candidate.is_valid());
+        candidate.name = "é".repeat(MAX_BOOKMARK_NAME);
+        assert!(candidate.is_valid());
+        candidate.name = "é".repeat(MAX_BOOKMARK_NAME + 1);
+        assert!(!candidate.is_valid());
+
+        for (x, y, zoom) in [
+            (f32::NAN, 0.0, 1.0),
+            (0.0, f32::INFINITY, 1.0),
+            (0.0, 0.0, f32::NAN),
+            (0.0, 0.0, f32::INFINITY),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0),
+        ] {
+            let invalid = ViewportBookmark {
+                id: "bm-1".into(),
+                name: "Overview".into(),
+                viewport: Viewport { x, y, zoom },
+            };
+            assert!(
+                !invalid.is_valid(),
+                "expected invalid viewport ({x}, {y}, {zoom})"
+            );
+        }
     }
 }

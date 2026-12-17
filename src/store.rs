@@ -947,6 +947,222 @@ mod remediation_tests {
         );
         assert_eq!(state.paper, Paper::default());
     }
+
+    #[test]
+    fn bookmarks_participate_in_undo_redo_and_reset_on_open_document() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        assert!(state.bookmarks.is_empty());
+
+        let overview = ViewportBookmark {
+            id: "overview".into(),
+            name: "Overview".into(),
+            viewport: Viewport {
+                x: 10.0,
+                y: 20.0,
+                zoom: 1.0,
+            },
+        };
+        let detail = ViewportBookmark {
+            id: "detail".into(),
+            name: "Detail".into(),
+            viewport: Viewport {
+                x: -40.0,
+                y: 12.0,
+                zoom: 1.8,
+            },
+        };
+
+        state.push_undo();
+        state.bookmarks.push(overview.clone());
+        state.push_undo();
+        state.bookmarks.push(detail);
+
+        assert!(state.undo());
+        assert_eq!(state.bookmarks, vec![overview.clone()]);
+        assert!(state.undo());
+        assert!(state.bookmarks.is_empty());
+        assert!(state.redo());
+        assert_eq!(state.bookmarks, vec![overview]);
+
+        state.open_document(
+            vec![FlowNode::new("b", 0.0, 0.0)],
+            vec![],
+            Viewport::default(),
+        );
+        assert!(state.bookmarks.is_empty());
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+    }
+
+    #[test]
+    fn direct_camera_and_minimap_mutations_interrupt_viewport_transition() {
+        let target = Viewport {
+            x: 100.0,
+            y: 200.0,
+            zoom: 2.0,
+        };
+        let start_transition = |state: &mut FlowState| {
+            state.animate_viewport_to(target, 200);
+            let started = state.viewport_transition.unwrap().started_at;
+            assert!(
+                state.step_viewport_transition(started + std::time::Duration::from_millis(100))
+            );
+            assert!(state.viewport_transition.is_some());
+            (started, state.viewport)
+        };
+
+        // set_center (minimap click/drag)
+        let mut state = FlowState::new(nodes(), vec![]);
+        let (started, displayed) = start_transition(&mut state);
+        state.set_center(50.0, 40.0, 800.0, 600.0);
+        assert!(state.viewport_transition.is_none());
+        assert!((state.viewport.x - (400.0 - 50.0 * displayed.zoom)).abs() < 1e-3);
+        assert!((state.viewport.y - (300.0 - 40.0 * displayed.zoom)).abs() < 1e-3);
+        let after = state.viewport;
+        assert!(!state.step_viewport_transition(started + std::time::Duration::from_secs(1)));
+        assert_eq!(state.viewport, after);
+
+        // zoom_at (minimap wheel)
+        let mut state = FlowState::new(nodes(), vec![]);
+        let (started, displayed) = start_transition(&mut state);
+        let anchor = (320.0, 240.0);
+        let new_zoom = 1.1;
+        let ratio = new_zoom / displayed.zoom;
+        state.zoom_at(new_zoom, anchor);
+        assert!(state.viewport_transition.is_none());
+        assert!((state.viewport.zoom - new_zoom).abs() < 1e-5);
+        assert!((state.viewport.x - (anchor.0 - (anchor.0 - displayed.x) * ratio)).abs() < 1e-3);
+        assert!((state.viewport.y - (anchor.1 - (anchor.1 - displayed.y) * ratio)).abs() < 1e-3);
+        let after = state.viewport;
+        assert!(!state.step_viewport_transition(started + std::time::Duration::from_secs(1)));
+        assert_eq!(state.viewport, after);
+
+        // set_viewport
+        let mut state = FlowState::new(nodes(), vec![]);
+        let (started, _) = start_transition(&mut state);
+        let explicit = Viewport {
+            x: -12.0,
+            y: 34.0,
+            zoom: 1.3,
+        };
+        state.set_viewport(explicit);
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(state.viewport, explicit);
+        let after = state.viewport;
+        assert!(!state.step_viewport_transition(started + std::time::Duration::from_secs(1)));
+        assert_eq!(state.viewport, after);
+
+        // clamp_viewport_extent (minimap pan post-clamp)
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.translate_extent = Some(((0.0, 0.0), (50.0, 50.0)));
+        let (_, displayed) = start_transition(&mut state);
+        assert_eq!(displayed.x, 50.0);
+        assert_eq!(displayed.y, 50.0);
+        state.clamp_viewport_extent();
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(state.viewport, displayed);
+
+        // Escape/cancel freezes the camera at the displayed transform.
+        let mut state = FlowState::new(nodes(), vec![]);
+        let (started, displayed) = start_transition(&mut state);
+        assert!(state.cancel_active_gesture());
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(state.viewport, displayed);
+        assert!(!state.cancel_active_gesture());
+        assert!(!state.step_viewport_transition(started + std::time::Duration::from_secs(1)));
+        assert_eq!(state.viewport, displayed);
+    }
+
+    #[test]
+    fn retargeting_viewport_transition_starts_from_displayed_interpolated_position() {
+        let first = Viewport {
+            x: 200.0,
+            y: 100.0,
+            zoom: 2.0,
+        };
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.animate_viewport_to(first, CAMERA_TRANSITION_MS);
+        let started = state.viewport_transition.unwrap().started_at;
+        assert!(state.step_viewport_transition(
+            started + std::time::Duration::from_millis(CAMERA_TRANSITION_MS / 2)
+        ));
+        let displayed = state.viewport;
+        assert!(displayed != Viewport::default());
+        assert!(displayed != first);
+        assert!(state.viewport_transition.is_some());
+
+        let second = Viewport {
+            x: -40.0,
+            y: 80.0,
+            zoom: 1.25,
+        };
+        state.animate_viewport_to(second, CAMERA_TRANSITION_MS);
+        let tr = state.viewport_transition.unwrap();
+        assert_eq!(tr.from, displayed);
+        assert_eq!(tr.to, second);
+        assert_eq!(state.viewport, displayed);
+
+        // Retargeting through animate_viewport_change also captures the displayed
+        // midpoint even though apply internals clear the active transition.
+        state.animate_viewport_to(first, CAMERA_TRANSITION_MS);
+        let started = state.viewport_transition.unwrap().started_at;
+        assert!(state.step_viewport_transition(
+            started + std::time::Duration::from_millis(CAMERA_TRANSITION_MS / 2)
+        ));
+        let midpoint = state.viewport;
+        assert!(state.focus_node_animated(&"c".into(), 1.2, 800.0, 600.0, CAMERA_TRANSITION_MS));
+        let tr = state.viewport_transition.unwrap();
+        assert_eq!(tr.from, midpoint);
+        assert_eq!(state.viewport, midpoint);
+        assert_ne!(tr.to, midpoint);
+    }
+
+    #[test]
+    fn jump_to_bookmark_respects_reduced_motion() {
+        let bookmark = ViewportBookmark {
+            id: "overview".into(),
+            name: "Overview".into(),
+            viewport: Viewport {
+                x: 42.0,
+                y: -24.0,
+                zoom: 1.5,
+            },
+        };
+        let mut state = FlowState::new(nodes(), vec![]);
+        state.bookmarks.push(bookmark.clone());
+
+        assert!(state.jump_to_bookmark(0, true));
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(state.viewport, bookmark.viewport);
+
+        let origin = Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.0,
+        };
+        state.set_viewport(origin);
+        assert!(state.jump_to_bookmark_id("overview", false));
+        let tr = state
+            .viewport_transition
+            .expect("animated bookmark jump should start a transition");
+        assert_eq!(tr.duration_ms, CAMERA_TRANSITION_MS);
+        assert_eq!(tr.from, origin);
+        assert_eq!(tr.to, bookmark.viewport);
+        let started = tr.started_at;
+        assert!(!state.step_viewport_transition(
+            started
+                + std::time::Duration::from_millis(CAMERA_TRANSITION_MS)
+                + std::time::Duration::from_millis(1)
+        ));
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(state.viewport, bookmark.viewport);
+
+        let before = state.viewport;
+        assert!(!state.jump_to_bookmark(1, false));
+        assert!(!state.jump_to_bookmark_id("missing", true));
+        assert_eq!(state.viewport, before);
+        assert!(state.viewport_transition.is_none());
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -972,6 +1188,7 @@ struct HistoryEntry {
     collapse_edge_visibility: HashMap<EdgeId, bool>,
     viewport: Option<Viewport>,
     paper: Paper,
+    bookmarks: Vec<ViewportBookmark>,
 }
 
 /// The central state store for a flow graph. Wrapped in `Entity<FlowState>`.
@@ -982,6 +1199,7 @@ pub struct FlowState {
     next_id: Cell<u64>,
     pub viewport: Viewport,
     pub paper: Paper,
+    pub bookmarks: Vec<ViewportBookmark>,
     pub(crate) canvas_size: Option<(f32, f32)>,
     pub handle_bounds: HashMap<HandleKey, ResolvedHandle>,
     // Interaction state
@@ -1070,6 +1288,7 @@ impl FlowState {
             next_id: Cell::new(1),
             viewport: Viewport::default(),
             paper: Paper::default(),
+            bookmarks: Vec::new(),
             canvas_size: None,
             handle_bounds: HashMap::new(),
             drag_state: None,
@@ -1149,6 +1368,7 @@ impl FlowState {
         self.clear_selection();
         self.set_viewport(viewport);
         self.paper = Paper::default();
+        self.bookmarks.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -1181,6 +1401,7 @@ impl FlowState {
             collapse_edge_visibility: self.collapse_edge_visibility.clone(),
             viewport: None,
             paper: self.paper,
+            bookmarks: self.bookmarks.clone(),
         }
     }
 
@@ -1191,6 +1412,7 @@ impl FlowState {
         self.collapse_node_visibility = entry.collapse_node_visibility;
         self.collapse_edge_visibility = entry.collapse_edge_visibility;
         self.paper = entry.paper;
+        self.bookmarks = entry.bookmarks;
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
@@ -1210,6 +1432,7 @@ impl FlowState {
 
     /// End active gestures without changing the document, selection, or viewport.
     pub fn cancel_gestures(&mut self) {
+        self.cancel_viewport_transition();
         self.drag_state = None;
         self.resize_state = None;
         self.waypoint_drag = None;
@@ -1440,7 +1663,8 @@ impl FlowState {
             || self.waypoint_drag.is_some()
             || self.connecting.is_some()
             || self.pan_drag.is_some()
-            || self.selection_box.is_some();
+            || self.selection_box.is_some()
+            || self.viewport_transition.is_some();
         if let Some(snapshot) = self.gesture_snapshot.take() {
             // Preserve keyboard focus and the displayed camera when rolling back geometry.
             let focus = self.focused_element.clone();
@@ -1819,12 +2043,24 @@ impl FlowState {
 
     /// Set the viewport, clamping zoom to min/max and pan to `translate_extent`.
     pub fn set_viewport(&mut self, viewport: Viewport) {
+        self.viewport_transition = None;
+        self.apply_viewport_raw(viewport);
+    }
+
+    /// Apply a viewport without disturbing an in-flight camera transition.
+    fn apply_viewport_raw(&mut self, viewport: Viewport) {
         self.viewport = Viewport {
             x: viewport.x,
             y: viewport.y,
             zoom: viewport.zoom.clamp(self.min_zoom, self.max_zoom),
         };
-        self.clamp_viewport_extent();
+        self.clamp_viewport_extent_raw();
+    }
+
+    /// Cancel any in-flight camera transition, leaving the camera at its
+    /// currently displayed transform. Returns `true` if one was active.
+    pub fn cancel_viewport_transition(&mut self) -> bool {
+        self.viewport_transition.take().is_some()
     }
 
     pub(crate) fn snap_point(&self, point: FlowPoint) -> FlowPoint {
@@ -1851,6 +2087,11 @@ impl FlowState {
 
     /// Clamp the current viewport pan offset to `translate_extent` when configured.
     pub fn clamp_viewport_extent(&mut self) {
+        self.viewport_transition = None;
+        self.clamp_viewport_extent_raw();
+    }
+
+    fn clamp_viewport_extent_raw(&mut self) {
         if let Some(((min_x, min_y), (max_x, max_y))) = self.translate_extent {
             self.viewport.x = self.viewport.x.clamp(min_x, max_x);
             self.viewport.y = self.viewport.y.clamp(min_y, max_y);
@@ -1940,6 +2181,7 @@ impl FlowState {
         let zoom = (container_width / content_width)
             .min(container_height / content_height)
             .clamp(self.min_zoom, self.max_zoom);
+        self.viewport_transition = None;
         self.viewport.zoom = zoom;
         self.viewport.x = (container_width - content_width * zoom) / 2.0 - (min_x - padding) * zoom;
         self.viewport.y =
@@ -1947,6 +2189,7 @@ impl FlowState {
     }
 
     pub(crate) fn zoom_at(&mut self, new_zoom: f32, (ax, ay): (f32, f32)) {
+        self.viewport_transition = None;
         let old_zoom = self.viewport.zoom;
         let new_zoom = new_zoom.clamp(self.min_zoom, self.max_zoom);
         self.viewport.x = ax - (ax - self.viewport.x) * (new_zoom / old_zoom);
@@ -1979,6 +2222,7 @@ impl FlowState {
         container_width: f32,
         container_height: f32,
     ) {
+        self.viewport_transition = None;
         self.viewport.x = container_width / 2.0 - flow_x * self.viewport.zoom;
         self.viewport.y = container_height / 2.0 - flow_y * self.viewport.zoom;
     }
@@ -3007,6 +3251,7 @@ impl FlowState {
         if let Some(node) = self.get_node_mut(node_id) {
             node.selected = true;
         }
+        self.viewport_transition = None;
         self.viewport.zoom = target_zoom.clamp(self.min_zoom, self.max_zoom);
         self.set_center(cx_flow, cy_flow, container_width, container_height);
         true
@@ -3165,6 +3410,7 @@ impl FlowState {
 
         let center_x = (min_x + max_x) * 0.5;
         let center_y = (min_y + max_y) * 0.5;
+        self.viewport_transition = None;
         self.viewport = Viewport {
             x: container_width * 0.5 - center_x * zoom,
             y: container_height * 0.5 - center_y * zoom,
@@ -3328,6 +3574,30 @@ impl FlowState {
         self.focused_element.take().is_some()
     }
 
+    /// Jump to a saved bookmark, animating unless reduced motion is requested.
+    pub fn jump_to_bookmark(&mut self, index: usize, reduce_motion: bool) -> bool {
+        let Some(target) = self.bookmarks.get(index).map(|bookmark| bookmark.viewport) else {
+            return false;
+        };
+        self.animate_viewport_to(
+            target,
+            if reduce_motion {
+                0
+            } else {
+                CAMERA_TRANSITION_MS
+            },
+        );
+        true
+    }
+
+    /// Jump to a saved bookmark by id, animating unless reduced motion is requested.
+    pub fn jump_to_bookmark_id(&mut self, id: &str, reduce_motion: bool) -> bool {
+        let Some(index) = self.bookmarks.iter().position(|bookmark| bookmark.id == id) else {
+            return false;
+        };
+        self.jump_to_bookmark(index, reduce_motion)
+    }
+
     /// Start a smooth cubic ease-out viewport transition toward `target`.
     pub fn animate_viewport_to(&mut self, target: Viewport, duration_ms: u64) {
         if duration_ms == 0 {
@@ -3361,7 +3631,7 @@ impl FlowState {
             y: tr.from.y + (tr.to.y - tr.from.y) * ease,
             zoom: tr.from.zoom + (tr.to.zoom - tr.from.zoom) * ease,
         };
-        self.set_viewport(vp);
+        self.apply_viewport_raw(vp);
         if t >= 1.0 {
             self.viewport_transition = None;
             false
