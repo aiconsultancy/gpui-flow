@@ -767,6 +767,95 @@ impl Viewport {
     }
 }
 
+/// Below this zoom the canvas shows only the system-level overview.
+pub const SEMANTIC_SYSTEM_MAX_ZOOM: f32 = 0.55;
+/// Below this zoom the canvas hides implementation detail but keeps services.
+pub const SEMANTIC_SERVICE_MAX_ZOOM: f32 = 0.90;
+
+/// Resolved semantic detail tier for the current camera zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DetailLevel {
+    System,
+    Service,
+    #[default]
+    Detail,
+}
+
+impl DetailLevel {
+    pub fn from_zoom(zoom: f32) -> Self {
+        if !zoom.is_finite() {
+            Self::Detail
+        } else if zoom < SEMANTIC_SYSTEM_MAX_ZOOM {
+            Self::System
+        } else if zoom < SEMANTIC_SERVICE_MAX_ZOOM {
+            Self::Service
+        } else {
+            Self::Detail
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Service => "Service",
+            Self::Detail => "Detail",
+        }
+    }
+}
+
+/// User-selected semantic zoom mode. `Auto` follows the camera zoom.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SemanticZoom {
+    #[default]
+    Auto,
+    System,
+    Service,
+    Detail,
+}
+
+impl SemanticZoom {
+    pub fn resolve(self, zoom: f32) -> DetailLevel {
+        match self {
+            Self::Auto => DetailLevel::from_zoom(zoom),
+            Self::System => DetailLevel::System,
+            Self::Service => DetailLevel::Service,
+            Self::Detail => DetailLevel::Detail,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::System,
+            Self::System => Self::Service,
+            Self::Service => Self::Detail,
+            Self::Detail => Self::Auto,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::System => "System",
+            Self::Service => "Service",
+            Self::Detail => "Detail",
+        }
+    }
+
+    pub fn is_pinned(self) -> bool {
+        !matches!(self, Self::Auto)
+    }
+
+    pub fn pill_label(self, zoom: f32) -> String {
+        if self == Self::Auto {
+            format!("Auto · {}", self.resolve(zoom).label())
+        } else {
+            self.label().to_string()
+        }
+    }
+}
+
 /// State tracked during a node drag operation.
 #[derive(Debug, Clone)]
 pub struct DragState {
@@ -1465,5 +1554,88 @@ mod tests {
         assert_eq!(with_name("x").initials(), "X");
         assert_eq!(with_name("   ").initials(), "");
         assert_eq!(with_name("éclair").initials(), "ÉC");
+    }
+
+    #[test]
+    fn detail_level_from_zoom_uses_semantic_thresholds_and_non_finite_fallback() {
+        assert_eq!(DetailLevel::from_zoom(0.25), DetailLevel::System);
+        assert_eq!(DetailLevel::from_zoom(0.54), DetailLevel::System);
+        assert_eq!(DetailLevel::from_zoom(0.55), DetailLevel::Service);
+        assert_eq!(DetailLevel::from_zoom(0.89), DetailLevel::Service);
+        assert_eq!(DetailLevel::from_zoom(0.90), DetailLevel::Detail);
+        assert_eq!(DetailLevel::from_zoom(1.5), DetailLevel::Detail);
+        assert_eq!(DetailLevel::from_zoom(f32::NAN), DetailLevel::Detail);
+        assert_eq!(DetailLevel::from_zoom(f32::INFINITY), DetailLevel::Detail);
+        assert_eq!(
+            DetailLevel::from_zoom(f32::NEG_INFINITY),
+            DetailLevel::Detail
+        );
+        assert_eq!(DetailLevel::default(), DetailLevel::Detail);
+        assert_eq!(DetailLevel::System.label(), "System");
+        assert_eq!(DetailLevel::Service.label(), "Service");
+        assert_eq!(DetailLevel::Detail.label(), "Detail");
+    }
+
+    #[test]
+    fn semantic_zoom_resolves_pins_cycles_and_formats_pill_labels() {
+        assert_eq!(SemanticZoom::default(), SemanticZoom::Auto);
+        assert_eq!(SemanticZoom::Auto.resolve(0.25), DetailLevel::System);
+        assert_eq!(SemanticZoom::Auto.resolve(0.7), DetailLevel::Service);
+        assert_eq!(SemanticZoom::Auto.resolve(1.5), DetailLevel::Detail);
+        assert_eq!(SemanticZoom::Auto.resolve(f32::NAN), DetailLevel::Detail);
+        assert_eq!(SemanticZoom::System.resolve(2.0), DetailLevel::System);
+        assert_eq!(SemanticZoom::Service.resolve(0.1), DetailLevel::Service);
+        assert_eq!(SemanticZoom::Detail.resolve(0.1), DetailLevel::Detail);
+
+        let mut mode = SemanticZoom::Auto;
+        for expected in [
+            SemanticZoom::System,
+            SemanticZoom::Service,
+            SemanticZoom::Detail,
+            SemanticZoom::Auto,
+        ] {
+            mode = mode.next();
+            assert_eq!(mode, expected);
+        }
+
+        assert_eq!(SemanticZoom::Auto.label(), "Auto");
+        assert_eq!(SemanticZoom::System.label(), "System");
+        assert_eq!(SemanticZoom::Service.label(), "Service");
+        assert_eq!(SemanticZoom::Detail.label(), "Detail");
+        assert!(!SemanticZoom::Auto.is_pinned());
+        assert!(SemanticZoom::System.is_pinned());
+        assert!(SemanticZoom::Service.is_pinned());
+        assert!(SemanticZoom::Detail.is_pinned());
+        assert_eq!(SemanticZoom::Auto.pill_label(0.25), "Auto · System");
+        assert_eq!(SemanticZoom::Auto.pill_label(0.7), "Auto · Service");
+        assert_eq!(SemanticZoom::Auto.pill_label(1.5), "Auto · Detail");
+        assert_eq!(SemanticZoom::System.pill_label(1.5), "System");
+        assert_eq!(SemanticZoom::Service.pill_label(0.1), "Service");
+        assert_eq!(SemanticZoom::Detail.pill_label(0.1), "Detail");
+    }
+
+    #[test]
+    fn semantic_zoom_types_serde_round_trip_lowercase() {
+        for (level, encoded) in [
+            (DetailLevel::System, r#""system""#),
+            (DetailLevel::Service, r#""service""#),
+            (DetailLevel::Detail, r#""detail""#),
+        ] {
+            let json = serde_json::to_string(&level).unwrap();
+            assert_eq!(json, encoded);
+            let decoded: DetailLevel = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, level);
+        }
+        for (mode, encoded) in [
+            (SemanticZoom::Auto, r#""auto""#),
+            (SemanticZoom::System, r#""system""#),
+            (SemanticZoom::Service, r#""service""#),
+            (SemanticZoom::Detail, r#""detail""#),
+        ] {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, encoded);
+            let decoded: SemanticZoom = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, mode);
+        }
     }
 }

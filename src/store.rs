@@ -1287,6 +1287,73 @@ mod remediation_tests {
         assert!(state.viewport_transition.is_none());
         assert_eq!(state.viewport, before);
     }
+
+    #[test]
+    fn semantic_zoom_follows_zoom_respects_pins_stays_ephemeral_and_resets_on_open_document() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0., 0.)], vec![]);
+        state.min_zoom = 0.1;
+        assert_eq!(state.semantic_zoom, SemanticZoom::Auto);
+
+        for (zoom, expected) in [
+            (0.25, DetailLevel::System),
+            (0.54, DetailLevel::System),
+            (0.55, DetailLevel::Service),
+            (0.89, DetailLevel::Service),
+            (0.90, DetailLevel::Detail),
+            (1.5, DetailLevel::Detail),
+        ] {
+            state.set_viewport(Viewport {
+                x: 0.0,
+                y: 0.0,
+                zoom,
+            });
+            assert_eq!(state.detail_level(), expected, "zoom {zoom}");
+        }
+
+        state.set_viewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 0.25,
+        });
+        state.set_semantic_zoom(SemanticZoom::Detail);
+        assert_eq!(state.detail_level(), DetailLevel::Detail);
+        state.set_viewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.5,
+        });
+        state.set_semantic_zoom(SemanticZoom::System);
+        assert_eq!(state.detail_level(), DetailLevel::System);
+        state.set_semantic_zoom(SemanticZoom::Service);
+        assert_eq!(state.detail_level(), DetailLevel::Service);
+
+        state.set_semantic_zoom(SemanticZoom::Auto);
+        assert_eq!(state.cycle_semantic_zoom(), SemanticZoom::System);
+        assert_eq!(state.cycle_semantic_zoom(), SemanticZoom::Service);
+        assert_eq!(state.cycle_semantic_zoom(), SemanticZoom::Detail);
+        assert_eq!(state.cycle_semantic_zoom(), SemanticZoom::Auto);
+
+        let undo_before = state.undo_stack.len();
+        let redo_before = state.redo_stack.len();
+        state.set_semantic_zoom(SemanticZoom::System);
+        state.cycle_semantic_zoom();
+        state.cycle_semantic_zoom();
+        assert_eq!(state.undo_stack.len(), undo_before);
+        assert_eq!(state.redo_stack.len(), redo_before);
+
+        state.set_semantic_zoom(SemanticZoom::Detail);
+        state.open_document(
+            vec![FlowNode::new("b", 0., 0.)],
+            vec![],
+            Viewport {
+                x: 0.0,
+                y: 0.0,
+                zoom: 1.0,
+            },
+        );
+        assert_eq!(state.semantic_zoom, SemanticZoom::Auto);
+        assert_eq!(state.detail_level(), DetailLevel::Detail);
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -1322,6 +1389,8 @@ pub struct FlowState {
     node_lookup: HashMap<NodeId, usize>,
     next_id: Cell<u64>,
     pub viewport: Viewport,
+    /// Ephemeral semantic zoom mode (auto or pinned tier), not part of document history.
+    pub semantic_zoom: SemanticZoom,
     pub paper: Paper,
     pub bookmarks: Vec<ViewportBookmark>,
     /// Ephemeral collaborator presence (not part of document history).
@@ -1401,6 +1470,22 @@ impl FlowState {
         self.canvas_size
     }
 
+    /// Resolve the active semantic detail tier from the current mode and viewport zoom.
+    pub fn detail_level(&self) -> DetailLevel {
+        self.semantic_zoom.resolve(self.viewport.zoom)
+    }
+
+    /// Pin or unpin the semantic zoom mode without touching undo history.
+    pub fn set_semantic_zoom(&mut self, mode: SemanticZoom) {
+        self.semantic_zoom = mode;
+    }
+
+    /// Advance Auto -> System -> Service -> Detail -> Auto and return the new mode.
+    pub fn cycle_semantic_zoom(&mut self) -> SemanticZoom {
+        self.semantic_zoom = self.semantic_zoom.next();
+        self.semantic_zoom
+    }
+
     pub fn new(nodes: Vec<FlowNode>, edges: Vec<FlowEdge>) -> Self {
         let mut node_lookup = HashMap::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -1413,6 +1498,7 @@ impl FlowState {
             node_lookup,
             next_id: Cell::new(1),
             viewport: Viewport::default(),
+            semantic_zoom: SemanticZoom::Auto,
             paper: Paper::default(),
             bookmarks: Vec::new(),
             collaborators: Vec::new(),
@@ -1494,6 +1580,7 @@ impl FlowState {
         self.set_edges(edges);
         self.clear_selection();
         self.set_viewport(viewport);
+        self.semantic_zoom = SemanticZoom::Auto;
         self.paper = Paper::default();
         self.bookmarks.clear();
         self.collaborators.clear();

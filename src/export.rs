@@ -104,7 +104,7 @@ impl FlowState {
                 let (x, y) = route.label_position();
                 let _ = write!(
                     labels,
-                    r##"<text x="{x}" y="{y}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3">{}</text><text x="{x}" y="{y}" fill="#{text:06x}">{}</text>"##,
+                    r##"<text x="{x}" y="{y}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="service">{}</text><text x="{x}" y="{y}" fill="#{text:06x}" data-detail="service">{}</text>"##,
                     escape(label),
                     escape(label)
                 );
@@ -427,5 +427,27 @@ mod tests {
         assert_eq!(opaque.matches("<rect").count(), 1);
         assert!(opaque.contains(r##"fill="#f6ecd8"/>"##));
         assert!(opaque.contains(r##"stroke="#f6ecd8" stroke-width="3""##));
+    }
+
+    #[test]
+    fn edge_label_text_elements_carry_service_detail_marker() {
+        let source = FlowNode::new("source", 0.0, 0.0).size(120.0, 40.0);
+        let target = FlowNode::new("target", 300.0, 100.0).size(120.0, 40.0);
+        let edge = FlowEdge::new("edge", "source", "target")
+            .edge_type(EdgeType::Straight)
+            .label("RPC");
+        let state = FlowState::new(vec![source, target], vec![edge]);
+        let svg = state.export_svg(false);
+        assert_eq!(svg.matches(r#"data-detail="service""#).count(), 2);
+        assert_eq!(
+            svg.matches(r#"stroke-width="3" data-detail="service">RPC</text>"#)
+                .count(),
+            1
+        );
+        assert_eq!(
+            svg.matches(r##"fill="#0f172a" data-detail="service">RPC</text>"##)
+                .count(),
+            1
+        );
     }
 }
