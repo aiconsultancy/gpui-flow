@@ -63,6 +63,8 @@ impl FlowState {
             } else {
                 ""
             };
+            let edge_attr = escape(edge.id.as_ref());
+            let mut edge_paths = String::new();
             match &route {
                 EdgeRoute::Cubic(path) => {
                     let (x, y) = path.source;
@@ -70,17 +72,17 @@ impl FlowState {
                     let (c, d) = path.target_control;
                     let (end_x, end_y) = path.target;
                     let _ = writeln!(
-                        paths,
+                        edge_paths,
                         r##"<path fill="none" stroke="#{color:06x}" stroke-width="{stroke}"{dash} d="M {x} {y} C {a} {b} {c} {d} {end_x} {end_y}"/>"##
                     );
                 }
                 EdgeRoute::Polyline(points) => {
                     let _ = write!(
-                        paths,
+                        edge_paths,
                         r##"<path fill="none" stroke="#{color:06x}" stroke-width="{stroke}"{dash} d=""##
                     );
-                    write_polyline_d(&mut paths, points);
-                    paths.push_str("\"/>\n");
+                    write_polyline_d(&mut edge_paths, points);
+                    edge_paths.push_str("\"/>\n");
                 }
                 EdgeRoute::Sketch { strokes, .. } => {
                     let widths = sketch_stroke_widths(stroke);
@@ -89,22 +91,23 @@ impl FlowState {
                             continue;
                         }
                         let _ = write!(
-                            paths,
+                            edge_paths,
                             r##"<path fill="none" stroke="#{color:06x}" stroke-width="{width}" stroke-linecap="round" stroke-linejoin="round"{dash} d=""##
                         );
-                        write_polyline_d(&mut paths, points);
-                        paths.push_str("\"/>\n");
+                        write_polyline_d(&mut edge_paths, points);
+                        edge_paths.push_str("\"/>\n");
                     }
                 }
             }
             let [start, end] = route.marker_anchors();
-            write_marker(&mut paths, edge.marker_start, start, color);
-            write_marker(&mut paths, edge.marker_end, end, color);
+            write_marker(&mut edge_paths, edge.marker_start, start, color);
+            write_marker(&mut edge_paths, edge.marker_end, end, color);
+            let _ = writeln!(paths, r##"<g data-edge-id="{edge_attr}">{edge_paths}</g>"##);
             if let Some(label) = &edge.label {
                 let (x, y) = route.label_position();
                 let _ = write!(
                     labels,
-                    r##"<text x="{x}" y="{y}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="service">{}</text><text x="{x}" y="{y}" fill="#{text:06x}" data-detail="service">{}</text>"##,
+                    r##"<g data-edge-id="{edge_attr}" data-edge-label="1"><text x="{x}" y="{y}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="service">{}</text><text x="{x}" y="{y}" fill="#{text:06x}" data-detail="service">{}</text></g>"##,
                     escape(label),
                     escape(label)
                 );
@@ -496,5 +499,35 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn svg_export_wraps_edges_and_labels_with_edge_ids() {
+        let source = FlowNode::new("source", 0.0, 0.0).size(120.0, 40.0);
+        let target = FlowNode::new("target", 300.0, 100.0).size(120.0, 40.0);
+        let edge = FlowEdge::new("edge & <id>", "source", "target")
+            .edge_type(EdgeType::Straight)
+            .label("RPC <call>");
+        let state = FlowState::new(vec![source, target], vec![edge]);
+        let svgs = [
+            state.export_svg(false),
+            state.export_svg_transparent(false, |_| None),
+        ];
+        for svg in svgs {
+            assert_eq!(
+                svg.matches(r##"<g data-edge-id="edge &amp; &lt;id&gt;">"##)
+                    .count(),
+                1,
+                "route group should carry escaped data-edge-id"
+            );
+            assert_eq!(
+                svg.matches(r##"<g data-edge-id="edge &amp; &lt;id&gt;" data-edge-label="1">"##)
+                    .count(),
+                1,
+                "label group should carry escaped data-edge-id and data-edge-label"
+            );
+            assert_eq!(svg.matches(r#"data-detail="service""#).count(), 2);
+            assert!(svg.contains("RPC &lt;call&gt;"));
+        }
     }
 }

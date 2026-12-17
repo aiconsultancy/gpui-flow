@@ -1605,6 +1605,342 @@ mod remediation_tests {
         assert_eq!(state.semantic_zoom, SemanticZoom::Auto);
         assert_eq!(state.detail_level(), DetailLevel::Detail);
     }
+
+    #[test]
+    fn search_highlight_is_ephemeral_excluded_from_undo_and_reset_on_open_document() {
+        let mut state = FlowState::new(nodes(), vec![]);
+        let highlight = SearchHighlight {
+            active: true,
+            nodes: ["a".into()].into_iter().collect(),
+            edges: HashSet::new(),
+            active_node: Some("a".into()),
+            active_edge: None,
+        };
+        let undo_before = state.undo_depth();
+        state.set_search_highlight(highlight.clone());
+        assert_eq!(state.search_highlight, highlight);
+        assert_eq!(state.undo_depth(), undo_before);
+
+        state.push_undo();
+        state.nodes[0].position = FlowPoint::new(50.0, 50.0);
+        assert!(state.undo());
+        assert_eq!(state.nodes[0].position, FlowPoint::new(10.0, 20.0));
+        assert_eq!(state.search_highlight, highlight);
+        assert!(state.redo());
+        assert_eq!(state.nodes[0].position, FlowPoint::new(50.0, 50.0));
+        assert_eq!(state.search_highlight, highlight);
+
+        state.clear_search_highlight();
+        assert!(!state.search_highlight.is_active());
+        assert!(state.search_highlight.nodes.is_empty());
+        assert!(state.search_highlight.edges.is_empty());
+        assert!(state.search_highlight.active_node.is_none());
+        assert!(state.search_highlight.active_edge.is_none());
+
+        state.set_search_highlight(highlight);
+        state.open_document(
+            vec![FlowNode::new("fresh", 0.0, 0.0)],
+            vec![],
+            Viewport::default(),
+        );
+        assert!(!state.search_highlight.is_active());
+        assert!(state.search_highlight.nodes.is_empty());
+        assert!(state.search_highlight.edges.is_empty());
+    }
+
+    #[test]
+    fn collapsed_boundary_ancestors_are_outermost_first_and_expand_in_one_undo() {
+        let outer = FlowNode::new("outer", 0.0, 0.0)
+            .size(800.0, 600.0)
+            .node_type("Boundary");
+        let mut inner = FlowNode::new("inner", 40.0, 60.0)
+            .size(300.0, 200.0)
+            .node_type("Boundary");
+        inner.parent_id = Some("outer".into());
+        let mut deep = FlowNode::new("deep", 80.0, 120.0).size(100.0, 50.0);
+        deep.parent_id = Some("inner".into());
+        let mut state = FlowState::new(vec![outer, inner, deep], vec![]);
+        assert!(state.collapsed_boundary_ancestors("deep").is_empty());
+
+        assert!(state.set_boundary_collapsed("inner", true));
+        assert_eq!(
+            state.collapsed_boundary_ancestors("deep"),
+            vec![NodeId::from("inner")]
+        );
+        assert!(state.set_boundary_collapsed("outer", true));
+        assert_eq!(
+            state.collapsed_boundary_ancestors("deep"),
+            vec![NodeId::from("outer"), NodeId::from("inner")]
+        );
+        assert!(state.collapsed_boundary_ancestors("outer").is_empty());
+        assert!(state.collapsed_boundary_ancestors("missing").is_empty());
+
+        let before = state.undo_depth();
+        state.interactive = false;
+        assert!(!state.expand_collapsed_ancestors("deep"));
+        assert_eq!(state.undo_depth(), before);
+        assert!(state.get_node(&"outer".into()).unwrap().collapsed);
+        assert!(state.get_node(&"inner".into()).unwrap().collapsed);
+        state.interactive = true;
+
+        assert!(state.expand_collapsed_ancestors("deep"));
+        assert_eq!(state.undo_depth(), before + 1);
+        assert!(!state.get_node(&"outer".into()).unwrap().collapsed);
+        assert!(!state.get_node(&"inner".into()).unwrap().collapsed);
+        assert!(!state.get_node(&"deep".into()).unwrap().hidden);
+        assert!(!state.expand_collapsed_ancestors("deep"));
+        assert_eq!(state.undo_depth(), before + 1);
+
+        assert!(state.undo());
+        assert!(state.get_node(&"outer".into()).unwrap().collapsed);
+        assert!(state.get_node(&"inner".into()).unwrap().collapsed);
+        assert!(state.get_node(&"deep".into()).unwrap().hidden);
+        assert!(state.redo());
+        assert!(!state.get_node(&"outer".into()).unwrap().collapsed);
+        assert!(!state.get_node(&"inner".into()).unwrap().collapsed);
+        assert!(!state.get_node(&"deep".into()).unwrap().hidden);
+    }
+
+    #[test]
+    fn search_proxy_nodes_resolves_hidden_nodes_and_internal_edges_to_outermost_boundary() {
+        let outer = FlowNode::new("outer", 0.0, 0.0)
+            .size(800.0, 600.0)
+            .node_type("Boundary");
+        let mut inner = FlowNode::new("inner", 40.0, 60.0)
+            .size(300.0, 200.0)
+            .node_type("Boundary");
+        inner.parent_id = Some("outer".into());
+        let mut deep = FlowNode::new("deep", 80.0, 120.0).size(100.0, 50.0);
+        deep.parent_id = Some("inner".into());
+        let mut other = FlowNode::new("other", 320.0, 120.0).size(100.0, 50.0);
+        other.parent_id = Some("outer".into());
+        let outside = FlowNode::new("out", 1000.0, 0.0).size(120.0, 60.0);
+        let mut state = FlowState::new(
+            vec![outer, inner, deep, other, outside],
+            vec![
+                FlowEdge::new("external", "deep", "out"),
+                FlowEdge::new("internal", "deep", "other"),
+            ],
+        );
+        let mut highlight = SearchHighlight {
+            active: true,
+            nodes: ["deep".into()].into_iter().collect(),
+            edges: ["internal".into()].into_iter().collect(),
+            active_node: None,
+            active_edge: None,
+        };
+        state.set_search_highlight(highlight.clone());
+        assert!(state.set_boundary_collapsed("inner", true));
+        assert!(state.set_boundary_collapsed("outer", true));
+        assert!(
+            state
+                .edges
+                .iter()
+                .find(|edge| edge.id == "internal")
+                .unwrap()
+                .hidden
+        );
+
+        let (matches, active) = state.search_proxy_nodes();
+        assert!(matches.contains(&NodeId::from("outer")));
+        assert_eq!(matches.len(), 1);
+        assert!(active.is_none());
+
+        highlight.nodes.insert("out".into());
+        highlight.active_node = Some("deep".into());
+        highlight.active_edge = Some("internal".into());
+        state.set_search_highlight(highlight.clone());
+        let (matches, active) = state.search_proxy_nodes();
+        assert!(matches.contains(&NodeId::from("outer")));
+        assert!(!matches.contains(&NodeId::from("out")));
+        assert_eq!(active.as_deref(), Some("outer"));
+
+        highlight.active = false;
+        state.set_search_highlight(highlight);
+        let (matches, active) = state.search_proxy_nodes();
+        assert!(matches.is_empty());
+        assert!(active.is_none());
+    }
+
+    #[test]
+    fn focus_search_node_centers_visible_proxy_and_respects_reduced_motion() {
+        let boundary = FlowNode::new("outer", 200.0, 100.0)
+            .size(400.0, 300.0)
+            .node_type("Boundary");
+        let mut deep = FlowNode::new("deep", 900.0, 900.0).size(100.0, 50.0);
+        deep.parent_id = Some("outer".into());
+        let small = FlowNode::new("small", 100.0, 50.0).size(160.0, 80.0);
+        let big = FlowNode::new("big", 0.0, 0.0).size(400.0, 240.0);
+        let mut state = FlowState::new(vec![boundary, deep, small, big], vec![]);
+        assert!(state.focus_search_node("small", 800.0, 600.0, true));
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 220.0,
+                y: 210.0,
+                zoom: 1.0,
+            }
+        );
+        assert_eq!(state.undo_depth(), 0);
+        assert!(state.nodes.iter().all(|node| !node.selected));
+
+        state.set_viewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.2,
+        });
+        assert!(state.focus_search_node("small", 800.0, 600.0, false));
+        let transition = state.viewport_transition.expect("animated search focus");
+        assert_eq!(transition.duration_ms, CAMERA_TRANSITION_MS);
+        assert_eq!(
+            transition.to,
+            Viewport {
+                x: 400.0 - 180.0 * 1.2,
+                y: 300.0 - 90.0 * 1.2,
+                zoom: 1.2,
+            }
+        );
+        let started = transition.started_at;
+        assert!(!state.step_viewport_transition(
+            started + std::time::Duration::from_millis(CAMERA_TRANSITION_MS + 1)
+        ));
+        assert_eq!(state.viewport, transition.to);
+
+        assert!(state.focus_search_node("big", 800.0, 600.0, true));
+        assert_eq!(state.viewport.zoom, 1.25);
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 400.0 - 200.0 * 1.25,
+                y: 300.0 - 120.0 * 1.25,
+                zoom: 1.25,
+            }
+        );
+
+        state.set_viewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 2.0,
+        });
+        assert!(state.focus_search_node("small", 800.0, 600.0, true));
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 220.0,
+                y: 210.0,
+                zoom: 1.0,
+            }
+        );
+
+        assert!(state.set_boundary_collapsed("outer", true));
+        assert!(state.focus_search_node("deep", 800.0, 600.0, true));
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 400.0 - 312.0,
+                y: 300.0 - 142.0,
+                zoom: 1.0,
+            }
+        );
+        assert!(!state.focus_search_node("missing", 800.0, 600.0, true));
+        for (width, height) in [
+            (0.0, 600.0),
+            (800.0, -1.0),
+            (f32::NAN, 600.0),
+            (800.0, f32::INFINITY),
+        ] {
+            assert!(!state.focus_search_node("small", width, height, false));
+        }
+    }
+
+    #[test]
+    fn focus_edge_animated_frames_visible_and_hidden_edges_with_motion_controls() {
+        let source = FlowNode::new("source", 100.0, 100.0).size(100.0, 50.0);
+        let target = FlowNode::new("target", 400.0, 100.0).size(100.0, 50.0);
+        let edge = FlowEdge::new("edge", "source", "target").edge_type(EdgeType::Straight);
+        let mut state = FlowState::new(vec![source.clone(), target.clone()], vec![edge]);
+        assert!(state.focus_edge_animated("edge", 800.0, 600.0, true));
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 100.0,
+                y: 175.0,
+                zoom: 1.0,
+            }
+        );
+
+        state.set_viewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 2.0,
+        });
+        assert!(state.focus_edge_animated("edge", 800.0, 600.0, false));
+        let transition = state.viewport_transition.expect("animated edge focus");
+        assert_eq!(transition.duration_ms, CAMERA_TRANSITION_MS);
+        assert_eq!(
+            transition.to,
+            Viewport {
+                x: 400.0 - 300.0 * 1.25,
+                y: 300.0 - 125.0 * 1.25,
+                zoom: 1.25,
+            }
+        );
+
+        state.viewport_transition = None;
+        state.set_viewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 1.0,
+        });
+        assert!(state.focus_edge_animated("edge", 200.0, 200.0, true));
+        assert_eq!(state.viewport.zoom, state.min_zoom);
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 100.0 - 300.0 * state.min_zoom,
+                y: 100.0 - 125.0 * state.min_zoom,
+                zoom: state.min_zoom,
+            }
+        );
+
+        let boundary = FlowNode::new("outer", 200.0, 100.0)
+            .size(400.0, 300.0)
+            .node_type("Boundary");
+        let mut a = FlowNode::new("a", 240.0, 160.0).size(100.0, 50.0);
+        a.parent_id = Some("outer".into());
+        let mut b = FlowNode::new("b", 420.0, 160.0).size(100.0, 50.0);
+        b.parent_id = Some("outer".into());
+        let hidden_edge = FlowEdge::new("internal", "a", "b").edge_type(EdgeType::Straight);
+        let mut collapsed = FlowState::new(vec![boundary, a, b], vec![hidden_edge]);
+        assert!(collapsed.set_boundary_collapsed("outer", true));
+        assert!(collapsed.focus_edge_animated("internal", 800.0, 600.0, true));
+        assert_eq!(
+            collapsed.viewport,
+            Viewport {
+                x: 400.0 - 312.0,
+                y: 300.0 - 142.0,
+                zoom: 1.0,
+            }
+        );
+
+        let temporary = FlowEdge::new("temp", "source", "target").temporary(true);
+        let mut temp_state = FlowState::new(vec![source, target], vec![temporary]);
+        let before = temp_state.viewport;
+        assert!(!temp_state.focus_edge_animated("temp", 800.0, 600.0, false));
+        assert_eq!(temp_state.viewport, before);
+        assert!(!temp_state.focus_edge_animated("missing", 800.0, 600.0, false));
+        for (width, height) in [
+            (0.0, 600.0),
+            (800.0, -1.0),
+            (f32::NAN, 600.0),
+            (800.0, f32::INFINITY),
+        ] {
+            assert!(!temp_state.focus_edge_animated("temp", width, height, false));
+        }
+        assert!(temp_state.viewport_transition.is_none());
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -1646,6 +1982,8 @@ pub struct FlowState {
     pub bookmarks: Vec<ViewportBookmark>,
     /// Ephemeral collaborator presence (not part of document history).
     pub collaborators: Vec<CollaboratorPresence>,
+    /// Ephemeral search highlight (not part of document history).
+    pub search_highlight: SearchHighlight,
     pub(crate) canvas_size: Option<(f32, f32)>,
     pub handle_bounds: HashMap<HandleKey, ResolvedHandle>,
     // Interaction state
@@ -1737,6 +2075,16 @@ impl FlowState {
         self.semantic_zoom
     }
 
+    /// Replace the ephemeral search highlight without touching undo history.
+    pub fn set_search_highlight(&mut self, highlight: SearchHighlight) {
+        self.search_highlight = highlight;
+    }
+
+    /// Clear the ephemeral search highlight without touching undo history.
+    pub fn clear_search_highlight(&mut self) {
+        self.search_highlight.clear();
+    }
+
     pub fn new(nodes: Vec<FlowNode>, edges: Vec<FlowEdge>) -> Self {
         let mut node_lookup = HashMap::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -1753,6 +2101,7 @@ impl FlowState {
             paper: Paper::default(),
             bookmarks: Vec::new(),
             collaborators: Vec::new(),
+            search_highlight: SearchHighlight::default(),
             canvas_size: None,
             handle_bounds: HashMap::new(),
             drag_state: None,
@@ -1838,6 +2187,7 @@ impl FlowState {
         self.paper = Paper::default();
         self.bookmarks.clear();
         self.collaborators.clear();
+        self.search_highlight.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -3612,6 +3962,48 @@ impl FlowState {
         (!node.hidden).then(|| node.id.clone())
     }
 
+    /// Resolve highlighted hidden endpoints and internal edges to their
+    /// outermost collapsed boundary proxies for rendering.
+    pub(crate) fn search_proxy_nodes(&self) -> (HashSet<NodeId>, Option<NodeId>) {
+        let highlight = &self.search_highlight;
+        if !highlight.is_active() {
+            return (HashSet::new(), None);
+        }
+        let mut proxy_matches: HashSet<NodeId> = HashSet::new();
+        let mut proxy_active: Option<NodeId> = None;
+        for id in &highlight.nodes {
+            if let Some(proxy) = self.resolved_endpoint_id(id.as_str())
+                && proxy != *id
+            {
+                proxy_matches.insert(proxy);
+            }
+        }
+        if let Some(id) = &highlight.active_node
+            && let Some(proxy) = self.resolved_endpoint_id(id.as_str())
+            && proxy != *id
+        {
+            proxy_matches.insert(proxy.clone());
+            proxy_active = Some(proxy);
+        }
+        for eid in &highlight.edges {
+            if let Some(edge) = self.edges.iter().find(|edge| edge.id == *eid)
+                && edge.hidden
+                && let Some(proxy) = self.resolved_endpoint_id(edge.source.as_str())
+            {
+                proxy_matches.insert(proxy);
+            }
+        }
+        if let Some(eid) = &highlight.active_edge
+            && let Some(edge) = self.edges.iter().find(|edge| edge.id == *eid)
+            && edge.hidden
+            && let Some(proxy) = self.resolved_endpoint_id(edge.source.as_str())
+        {
+            proxy_matches.insert(proxy.clone());
+            proxy_active = Some(proxy);
+        }
+        (proxy_matches, proxy_active)
+    }
+
     /// Whether an edge now connects a collapsed boundary proxy to another
     /// resolved endpoint rather than its raw endpoints.
     pub fn is_edge_proxied(&self, edge: &FlowEdge) -> bool {
@@ -3692,6 +4084,49 @@ impl FlowState {
             cursor = ancestor.parent_id.clone();
         }
         false
+    }
+
+    /// Collapsed ancestors of a node, ordered outermost-first.
+    pub fn collapsed_boundary_ancestors(&self, node_id: &str) -> Vec<NodeId> {
+        let Some(node) = self.get_node(&node_id.into()) else {
+            return Vec::new();
+        };
+        let mut ancestors: Vec<NodeId> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        seen.insert(node.id.clone());
+        let mut cursor = node.parent_id.clone();
+        let mut steps = 0;
+        while let Some(parent_id) = cursor {
+            if steps >= 32 || !seen.insert(parent_id.clone()) {
+                break;
+            }
+            steps += 1;
+            let Some(ancestor) = self.get_node(&parent_id) else {
+                break;
+            };
+            if ancestor.collapsed {
+                ancestors.push(ancestor.id.clone());
+            }
+            cursor = ancestor.parent_id.clone();
+        }
+        ancestors.reverse();
+        ancestors
+    }
+
+    /// Expand every collapsed ancestor of a node as a single undoable edit.
+    pub fn expand_collapsed_ancestors(&mut self, node_id: &str) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let ancestors = self.collapsed_boundary_ancestors(node_id);
+        if ancestors.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        for ancestor in ancestors {
+            self.set_boundary_collapsed(ancestor.as_str(), false);
+        }
+        true
     }
 
     /// Recompute node and edge visibility from all collapsed boundaries.
@@ -4372,6 +4807,102 @@ impl FlowState {
         self.collaborators
             .retain(|collaborator| collaborator.id != id);
         self.collaborators.len() != before
+    }
+
+    /// Center the camera on a search result node (or its collapsed proxy).
+    pub fn focus_search_node(
+        &mut self,
+        node_id: &str,
+        width: f32,
+        height: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        let Some(visible_id) = self.resolved_endpoint_id(node_id) else {
+            return false;
+        };
+        let Some(node) = self.get_node(&visible_id) else {
+            return false;
+        };
+        let (nw, nh) = node.dimensions();
+        let cx = node.position.x + nw * 0.5;
+        let cy = node.position.y + nh * 0.5;
+        let zoom = if nw > 260.0 || nh > 180.0 {
+            ((width / (nw + 112.0)).min(height / (nh + 112.0)))
+                .clamp(self.min_zoom, self.max_zoom.min(1.25))
+        } else if (0.85..=1.35).contains(&self.viewport.zoom) {
+            self.viewport.zoom
+        } else {
+            1.0_f32.clamp(self.min_zoom, self.max_zoom)
+        };
+        let target = Viewport {
+            x: width * 0.5 - cx * zoom,
+            y: height * 0.5 - cy * zoom,
+            zoom,
+        };
+        let duration_ms = if reduce_motion {
+            0
+        } else {
+            CAMERA_TRANSITION_MS
+        };
+        self.animate_viewport_to(target, duration_ms);
+        true
+    }
+
+    /// Center the camera on a search result edge, or on the collapsed proxy
+    /// boundary for a hidden internal edge.
+    pub fn focus_edge_animated(
+        &mut self,
+        edge_id: &str,
+        width: f32,
+        height: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return false;
+        }
+        let Some(edge) = self.edges.iter().find(|edge| edge.id.as_str() == edge_id) else {
+            return false;
+        };
+        if edge.temporary {
+            return false;
+        }
+        if edge.hidden {
+            let Some(proxy) = self.resolved_endpoint_id(edge.source.as_str()) else {
+                return false;
+            };
+            return self.focus_search_node(proxy.as_str(), width, height, reduce_motion);
+        }
+        let Some(bounds) = crate::edges::edge_world_bounds(self, edge) else {
+            return false;
+        };
+        let bw = (bounds.max_x - bounds.min_x).max(40.0);
+        let bh = (bounds.max_y - bounds.min_y).max(40.0);
+        let cx = (bounds.min_x + bounds.max_x) * 0.5;
+        let cy = (bounds.min_y + bounds.max_y) * 0.5;
+        let zoom = if (0.8..=1.35).contains(&self.viewport.zoom)
+            && bw * self.viewport.zoom <= (width - 120.0).max(40.0)
+            && bh * self.viewport.zoom <= (height - 120.0).max(40.0)
+        {
+            self.viewport.zoom
+        } else {
+            ((width / (bw + 128.0)).min(height / (bh + 128.0)))
+                .clamp(self.min_zoom, self.max_zoom.min(1.25))
+        };
+        let target = Viewport {
+            x: width * 0.5 - cx * zoom,
+            y: height * 0.5 - cy * zoom,
+            zoom,
+        };
+        let duration_ms = if reduce_motion {
+            0
+        } else {
+            CAMERA_TRANSITION_MS
+        };
+        self.animate_viewport_to(target, duration_ms);
+        true
     }
 
     /// Focus a visible named region node, fitting its bounds with padding.

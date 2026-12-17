@@ -165,6 +165,14 @@ fn place_floating_toolbar(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum NodeSearchState {
+    None,
+    Dimmed,
+    Matched,
+    Active,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Chrome {
     Standard,
     Card,
@@ -439,6 +447,7 @@ impl FlowGraph {
         &self,
         node: &FlowNode,
         opacity: f32,
+        search_state: NodeSearchState,
         viewport: &Viewport,
         is_connecting: bool,
         is_intersecting: bool,
@@ -739,6 +748,34 @@ impl FlowGraph {
                         .bg(gpui::rgba(0xf59e0b14)),
                 )
             })
+            .when(
+                search_state == NodeSearchState::Active,
+                |el: Stateful<Div>| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset(px(-3.0))
+                            .rounded(px(12.0))
+                            .border_2()
+                            .border_color(gpui::rgb(0x2563eb))
+                            .bg(gpui::rgba(0x2563eb14)),
+                    )
+                },
+            )
+            .when(
+                search_state == NodeSearchState::Matched,
+                |el: Stateful<Div>| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset(px(-2.0))
+                            .rounded(px(12.0))
+                            .border_2()
+                            .border_color(gpui::rgb(0xf59e0b))
+                            .bg(gpui::rgba(0xf59e0b12)),
+                    )
+                },
+            )
             .on_mouse_down(MouseButton::Right, {
                 let node_id = node_id.clone();
                 let state = state.clone();
@@ -1367,6 +1404,7 @@ impl Render for FlowGraph {
             selection_box,
             visible_nodes,
             intersecting_nodes,
+            node_search_states,
             edge_label_elements,
             reconnect_anchors,
             helper_lines,
@@ -1387,6 +1425,9 @@ impl Render for FlowGraph {
             let connecting_draft = state.connecting.clone();
             let selection_box = state.selection_box;
             let detail_level = state.detail_level();
+            let search = &state.search_highlight;
+            let search_active = search.is_active();
+            let (proxy_matches, proxy_active) = state.search_proxy_nodes();
 
             // Build visible node indices
             let mut visible_indices: Vec<usize> = Vec::new();
@@ -1423,6 +1464,23 @@ impl Render for FlowGraph {
                 .iter()
                 .map(|&i| state.nodes[i].clone())
                 .collect();
+            let node_search_states: HashMap<NodeId, NodeSearchState> = visible_nodes
+                .iter()
+                .map(|node| {
+                    let search_state = if !search_active {
+                        NodeSearchState::None
+                    } else if search.is_active_node(&node.id)
+                        || proxy_active.as_ref() == Some(&node.id)
+                    {
+                        NodeSearchState::Active
+                    } else if search.matches_node(&node.id) || proxy_matches.contains(&node.id) {
+                        NodeSearchState::Matched
+                    } else {
+                        NodeSearchState::Dimmed
+                    };
+                    (node.id.clone(), search_state)
+                })
+                .collect();
 
             // Reuse one screen-space obstacle list for labels and toolbars.
             obstacles.extend(
@@ -1450,8 +1508,13 @@ impl Render for FlowGraph {
                 let edge_focused =
                     state.focused_element.as_ref() == Some(&FocusedElement::Edge(edge.id.clone()));
                 let hovered = self.hovered_edge.borrow().as_ref() == Some(&edge.id);
-                let show_label =
-                    detail_level != DetailLevel::System || edge.selected || hovered || edge_focused;
+                let edge_matched = search_active && search.matches_edge(&edge.id);
+                let edge_active = search_active && search.is_active_edge(&edge.id);
+                let show_label = detail_level != DetailLevel::System
+                    || edge.selected
+                    || hovered
+                    || edge_focused
+                    || edge_matched;
                 if show_label && let Some(ref label) = edge.label {
                     let label = SharedString::from(label.replace('\n', " "));
                     let width = window
@@ -1507,12 +1570,17 @@ impl Render for FlowGraph {
                             )
                             .absolute()
                             .left(px(placement.x))
-                            .opacity(
-                                trace
+                            .opacity({
+                                let opacity = trace
                                     .as_ref()
                                     .filter(|path| !path.edges.contains(&edge.id))
-                                    .map_or(1.0, |path| 1.0 - 0.7 * path.strength),
-                            )
+                                    .map_or(1.0, |path| 1.0 - 0.7 * path.strength);
+                                if search_active && !edge_matched {
+                                    opacity.min(0.24)
+                                } else {
+                                    opacity
+                                }
+                            })
                             .top(px(placement.y))
                             .w(px(width))
                             .h(px(24.0))
@@ -1523,7 +1591,11 @@ impl Render for FlowGraph {
                             .px_2()
                             .bg(gpui::rgb(bg))
                             .border_1()
-                            .border_color(gpui::rgb(if edge.selected {
+                            .border_color(gpui::rgb(if search_active && edge_active {
+                                0x2563eb
+                            } else if search_active && edge_matched {
+                                0xf59e0b
+                            } else if edge.selected {
                                 0x3b82f6
                             } else {
                                 self.node_border_color
@@ -1588,6 +1660,7 @@ impl Render for FlowGraph {
                 selection_box,
                 visible_nodes,
                 intersecting_nodes,
+                node_search_states,
                 edge_label_elements,
                 reconnect_anchors,
                 helper_lines,
@@ -1720,13 +1793,21 @@ impl Render for FlowGraph {
             );
         }
         for node in &visible_nodes {
-            let opacity = trace
+            let search_state = node_search_states
+                .get(&node.id)
+                .copied()
+                .unwrap_or(NodeSearchState::None);
+            let mut opacity = trace
                 .as_ref()
                 .filter(|p| !p.nodes.contains(&node.id))
                 .map_or(1.0, |p| 1.0 - 0.7 * p.strength);
+            if search_state == NodeSearchState::Dimmed {
+                opacity = opacity.min(0.24);
+            }
             let el = self.render_node(
                 node,
                 opacity,
+                search_state,
                 &viewport,
                 is_connecting,
                 intersecting_nodes.contains(&node.id),
