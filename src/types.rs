@@ -104,12 +104,133 @@ pub enum ConnectionMode {
 }
 
 /// Background grid pattern style.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackgroundPattern {
     #[default]
     Dots,
     Lines,
     Cross,
+    Plain,
+}
+
+/// User-selectable paper backdrop pattern.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperPattern {
+    #[default]
+    Dots,
+    Lines,
+    Plain,
+}
+
+impl PaperPattern {
+    pub const ALL: [Self; 3] = [Self::Dots, Self::Lines, Self::Plain];
+
+    pub fn background_pattern(self) -> BackgroundPattern {
+        match self {
+            Self::Dots => BackgroundPattern::Dots,
+            Self::Lines => BackgroundPattern::Cross,
+            Self::Plain => BackgroundPattern::Plain,
+        }
+    }
+}
+
+/// User-selectable paper color tone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PaperTone {
+    #[default]
+    Theme,
+    Warm,
+    Cool,
+}
+
+impl PaperTone {
+    pub const ALL: [Self; 3] = [Self::Theme, Self::Warm, Self::Cool];
+}
+
+/// Paper backdrop configuration stored on the document state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Paper {
+    #[serde(default)]
+    pub pattern: PaperPattern,
+    #[serde(default)]
+    pub tone: PaperTone,
+}
+
+impl Paper {
+    pub fn is_default(self) -> bool {
+        self == Self::default()
+    }
+
+    /// Resolve `(background, major_grid, minor_grid)` colors against the host theme's canvas colors.
+    pub fn resolve_colors(self, theme_bg: u32, theme_grid: u32) -> (u32, u32, u32) {
+        let r = f32::from(((theme_bg >> 16) & 0xff) as u8);
+        let g = f32::from(((theme_bg >> 8) & 0xff) as u8);
+        let b = f32::from((theme_bg & 0xff) as u8);
+        let dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128.0;
+        match self.tone {
+            PaperTone::Theme => (theme_bg, theme_grid, blend_rgb(theme_bg, theme_grid, 0.45)),
+            PaperTone::Warm => {
+                if dark {
+                    (0x231d16, 0x4c4031, 0x342c22)
+                } else {
+                    (0xf6ecd8, 0xd0bfa3, 0xe5dac4)
+                }
+            }
+            PaperTone::Cool => {
+                if dark {
+                    (0x131b26, 0x2e435e, 0x1e2c3f)
+                } else {
+                    (0xecf3fb, 0xb6cce4, 0xd4e2f2)
+                }
+            }
+        }
+    }
+}
+
+/// Blend two `0xRRGGBB` colors channel-wise.
+pub fn blend_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |shift: u32| -> u32 {
+        let from = ((a >> shift) & 0xff) as f32;
+        let to = ((b >> shift) & 0xff) as f32;
+        ((from + (to - from) * t).round() as i32).clamp(0, 255) as u32
+    };
+    (mix(16) << 16) | (mix(8) << 8) | mix(0)
+}
+
+/// Base world-space spacing of the adaptive canvas grid.
+pub const GRID_BASE_WORLD: f32 = 20.0;
+
+/// Screen-space grid metrics for one viewport zoom level.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridStep {
+    pub world_major: f32,
+    pub screen_major: f32,
+    pub screen_minor: f32,
+    pub minor_alpha: f32,
+}
+
+/// Pick a power-of-two world grid spacing so major lines stay comfortably spaced on screen.
+pub fn adaptive_grid_step(zoom: f32) -> GridStep {
+    let z = if zoom.is_finite() && zoom > 0.0 {
+        zoom.clamp(1e-3, 1e3)
+    } else {
+        1.0
+    };
+    let level = (-z.log2()).ceil() as i32;
+    let world_major = GRID_BASE_WORLD * 2.0_f32.powi(level);
+    let screen_major = world_major * z;
+    let screen_minor = screen_major * 0.5;
+    let minor_alpha = ((screen_major - 22.0) / 18.0).clamp(0.0, 1.0) * 0.55;
+    GridStep {
+        world_major,
+        screen_major,
+        screen_minor,
+        minor_alpha,
+    }
 }
 
 /// The visual type and parameters of an edge.
@@ -858,5 +979,190 @@ mod tests {
         let decoded_sketch_edge: FlowEdge =
             serde_json::from_str(&sketch_edge_json).expect("decode sketch edge");
         assert!(decoded_sketch_edge.sketch);
+    }
+
+    #[test]
+    fn adaptive_grid_step_keeps_major_spacing_readable_across_zoom_levels() {
+        let zooms = [0.05, 0.25, 0.5, 0.75, 1.0, 1.1, 1.5, 1.99, 2.0, 2.5, 5.0];
+        let mut previous: Option<(f32, f32)> = None;
+        for zoom in zooms {
+            let step = adaptive_grid_step(zoom);
+            assert!(
+                (20.0..40.001).contains(&step.screen_major),
+                "zoom {zoom} produced screen_major {}",
+                step.screen_major
+            );
+            assert!((step.screen_minor - step.screen_major * 0.5).abs() < 1e-4);
+            assert!((0.0..=0.55).contains(&step.minor_alpha));
+            let expected_alpha = ((step.screen_major - 22.0) / 18.0).clamp(0.0, 1.0) * 0.55;
+            assert!((step.minor_alpha - expected_alpha).abs() < 1e-6);
+            if let Some((previous_world, previous_alpha)) = previous {
+                if (previous_world - step.world_major).abs() < 1e-4 {
+                    assert!(
+                        step.minor_alpha >= previous_alpha - 1e-6,
+                        "minor_alpha should grow smoothly with major spacing within one grid level"
+                    );
+                } else {
+                    assert!(step.world_major < previous_world);
+                }
+            }
+            previous = Some((step.world_major, step.minor_alpha));
+        }
+
+        // Exact power-of-two promotion: screen spacing stays at 20 while world spacing changes.
+        for (zoom, world) in [(0.5, 40.0), (1.0, 20.0), (2.0, 10.0)] {
+            let step = adaptive_grid_step(zoom);
+            assert_eq!(step.world_major, world);
+            assert!((step.screen_major - 20.0).abs() < 1e-4);
+            assert!((step.screen_minor - 10.0).abs() < 1e-4);
+            assert_eq!(step.minor_alpha, 0.0);
+        }
+
+        // Invalid zooms fall back to 1.0.
+        let fallback = adaptive_grid_step(1.0);
+        for invalid in [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -2.0] {
+            assert_eq!(adaptive_grid_step(invalid), fallback);
+        }
+
+        // Very large and small finite zooms clamp instead of producing non-finite spacing.
+        assert!(adaptive_grid_step(1e9).screen_major.is_finite());
+        assert!(adaptive_grid_step(1e-9).screen_major.is_finite());
+    }
+
+    #[test]
+    fn paper_tone_resolves_theme_warm_and_cool_colors_for_light_and_dark_canvases() {
+        let light_bg = 0xf8f8f8;
+        let light_grid = 0xd4d4d4;
+        let dark_bg = 0x16181d;
+        let dark_grid = 0x334155;
+
+        let theme = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Theme,
+        };
+        assert_eq!(
+            theme.resolve_colors(light_bg, light_grid),
+            (light_bg, light_grid, blend_rgb(light_bg, light_grid, 0.45))
+        );
+        assert_eq!(
+            theme.resolve_colors(dark_bg, dark_grid),
+            (dark_bg, dark_grid, blend_rgb(dark_bg, dark_grid, 0.45))
+        );
+
+        let warm = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        assert_eq!(
+            warm.resolve_colors(light_bg, light_grid),
+            (0xf6ecd8, 0xd0bfa3, 0xe5dac4)
+        );
+        assert_eq!(
+            warm.resolve_colors(dark_bg, dark_grid),
+            (0x231d16, 0x4c4031, 0x342c22)
+        );
+
+        let cool = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Cool,
+        };
+        assert_eq!(
+            cool.resolve_colors(light_bg, light_grid),
+            (0xecf3fb, 0xb6cce4, 0xd4e2f2)
+        );
+        assert_eq!(
+            cool.resolve_colors(dark_bg, dark_grid),
+            (0x131b26, 0x2e435e, 0x1e2c3f)
+        );
+
+        let warm_light = warm.resolve_colors(light_bg, light_grid);
+        let cool_light = cool.resolve_colors(light_bg, light_grid);
+        let warm_dark = warm.resolve_colors(dark_bg, dark_grid);
+        let cool_dark = cool.resolve_colors(dark_bg, dark_grid);
+        assert_ne!(warm_light, cool_light);
+        assert_ne!(warm_dark, cool_dark);
+        for (bg, major, minor) in [warm_light, cool_light, warm_dark, cool_dark] {
+            assert_ne!(bg, major);
+            assert_ne!(bg, minor);
+        }
+    }
+
+    #[test]
+    fn paper_serde_round_trips_lowercase_names_defaults_and_rejects_unknown_fields() {
+        assert!(Paper::default().is_default());
+        assert_eq!(
+            Paper::default(),
+            Paper {
+                pattern: PaperPattern::Dots,
+                tone: PaperTone::Theme,
+            }
+        );
+        assert!(
+            !Paper {
+                pattern: PaperPattern::Plain,
+                tone: PaperTone::Theme,
+            }
+            .is_default()
+        );
+
+        assert_eq!(
+            PaperPattern::ALL.map(PaperPattern::background_pattern),
+            [
+                BackgroundPattern::Dots,
+                BackgroundPattern::Cross,
+                BackgroundPattern::Plain,
+            ]
+        );
+        assert_eq!(PaperPattern::ALL.len(), 3);
+        assert_eq!(PaperTone::ALL.len(), 3);
+
+        let paper = Paper {
+            pattern: PaperPattern::Lines,
+            tone: PaperTone::Cool,
+        };
+        let json = serde_json::to_string(&paper).unwrap();
+        assert_eq!(json, r#"{"pattern":"lines","tone":"cool"}"#);
+        let decoded: Paper = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, paper);
+
+        for pattern in PaperPattern::ALL {
+            let encoded = serde_json::to_string(&pattern).unwrap();
+            assert_eq!(
+                encoded,
+                format!(r#""{}""#, format!("{pattern:?}").to_lowercase())
+            );
+            let decoded: PaperPattern = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, pattern);
+        }
+        for tone in PaperTone::ALL {
+            let encoded = serde_json::to_string(&tone).unwrap();
+            assert_eq!(
+                encoded,
+                format!(r#""{}""#, format!("{tone:?}").to_lowercase())
+            );
+            let decoded: PaperTone = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, tone);
+        }
+
+        let from_empty: Paper = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, Paper::default());
+        let partial: Paper = serde_json::from_str(r#"{"pattern":"plain"}"#).unwrap();
+        assert_eq!(
+            partial,
+            Paper {
+                pattern: PaperPattern::Plain,
+                tone: PaperTone::Theme,
+            }
+        );
+        let partial_tone: Paper = serde_json::from_str(r#"{"tone":"warm"}"#).unwrap();
+        assert_eq!(
+            partial_tone,
+            Paper {
+                pattern: PaperPattern::Dots,
+                tone: PaperTone::Warm,
+            }
+        );
+
+        assert!(serde_json::from_str::<Paper>(r#"{"pattern":"dots","extra":true}"#).is_err());
     }
 }

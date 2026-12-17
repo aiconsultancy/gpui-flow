@@ -915,6 +915,38 @@ mod remediation_tests {
         assert_eq!(s.edges[0].color, Some(0xff0000));
         assert_eq!(s.edges[0].label.as_deref(), Some("hi"));
     }
+
+    #[test]
+    fn paper_participates_in_undo_redo_and_resets_when_opening_a_document() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        assert_eq!(state.paper, Paper::default());
+
+        let warm_lines = Paper {
+            pattern: PaperPattern::Lines,
+            tone: PaperTone::Warm,
+        };
+        state.push_undo();
+        state.paper = warm_lines;
+        state.push_undo();
+        state.paper = Paper {
+            pattern: PaperPattern::Plain,
+            tone: PaperTone::Cool,
+        };
+
+        assert!(state.undo());
+        assert_eq!(state.paper, warm_lines);
+        assert!(state.undo());
+        assert_eq!(state.paper, Paper::default());
+        assert!(state.redo());
+        assert_eq!(state.paper, warm_lines);
+
+        state.open_document(
+            vec![FlowNode::new("b", 0.0, 0.0)],
+            vec![],
+            Viewport::default(),
+        );
+        assert_eq!(state.paper, Paper::default());
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -939,6 +971,7 @@ struct HistoryEntry {
     collapse_node_visibility: HashMap<NodeId, bool>,
     collapse_edge_visibility: HashMap<EdgeId, bool>,
     viewport: Option<Viewport>,
+    paper: Paper,
 }
 
 /// The central state store for a flow graph. Wrapped in `Entity<FlowState>`.
@@ -948,6 +981,7 @@ pub struct FlowState {
     node_lookup: HashMap<NodeId, usize>,
     next_id: Cell<u64>,
     pub viewport: Viewport,
+    pub paper: Paper,
     pub(crate) canvas_size: Option<(f32, f32)>,
     pub handle_bounds: HashMap<HandleKey, ResolvedHandle>,
     // Interaction state
@@ -1035,6 +1069,7 @@ impl FlowState {
             node_lookup,
             next_id: Cell::new(1),
             viewport: Viewport::default(),
+            paper: Paper::default(),
             canvas_size: None,
             handle_bounds: HashMap::new(),
             drag_state: None,
@@ -1113,6 +1148,7 @@ impl FlowState {
         self.set_edges(edges);
         self.clear_selection();
         self.set_viewport(viewport);
+        self.paper = Paper::default();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -1144,6 +1180,7 @@ impl FlowState {
             collapse_node_visibility: self.collapse_node_visibility.clone(),
             collapse_edge_visibility: self.collapse_edge_visibility.clone(),
             viewport: None,
+            paper: self.paper,
         }
     }
 
@@ -1153,6 +1190,7 @@ impl FlowState {
         self.collapsed_nodes = entry.collapsed_nodes;
         self.collapse_node_visibility = entry.collapse_node_visibility;
         self.collapse_edge_visibility = entry.collapse_edge_visibility;
+        self.paper = entry.paper;
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
