@@ -5,6 +5,11 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Compact width of a collapsed boundary container in flow pixels.
+pub const COLLAPSED_BOUNDARY_WIDTH: f32 = 224.0;
+/// Compact height of a collapsed boundary container in flow pixels.
+pub const COLLAPSED_BOUNDARY_HEIGHT: f32 = 84.0;
+
 /// Unique identifier for a node.
 pub type NodeId = SharedString;
 
@@ -340,6 +345,12 @@ pub struct FlowNode {
     /// Appearance used by accent card renderers, in logical screen pixels.
     #[serde(default, skip_serializing_if = "crate::CardStyle::is_default")]
     pub card_style: crate::CardStyle,
+    /// Whether this boundary container is collapsed to a compact proxy card.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub collapsed: bool,
+    /// Size of the boundary before it was collapsed, restored on expansion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expanded_size: Option<(f32, f32)>,
     /// Explicit width override (e.g. from Node Resizer).
     pub width: Option<f32>,
     /// Explicit height override (e.g. from Node Resizer).
@@ -461,6 +472,8 @@ impl FlowNode {
             shape_style: ShapeStyle::default(),
             sketch: false,
             card_style: Default::default(),
+            collapsed: false,
+            expanded_size: None,
             width: None,
             height: None,
             min_width: None,
@@ -563,9 +576,10 @@ impl FlowNode {
     /// this node is allowed to initiate dragging.
     pub fn can_start_drag_at(&self, local_y: f32) -> bool {
         self.draggable
-            && self
-                .drag_handle_height
-                .is_none_or(|h| local_y >= 0.0 && local_y <= h)
+            && (self.collapsed
+                || self
+                    .drag_handle_height
+                    .is_none_or(|h| local_y >= 0.0 && local_y <= h))
     }
 }
 
@@ -1169,6 +1183,32 @@ mod tests {
         let decoded_sketch_edge: FlowEdge =
             serde_json::from_str(&sketch_edge_json).expect("decode sketch edge");
         assert!(decoded_sketch_edge.sketch);
+    }
+
+    #[test]
+    fn collapsed_boundary_fields_default_omitted_and_round_trip_when_set() {
+        let default_node = FlowNode::new("n", 0.0, 0.0);
+        assert!(!default_node.collapsed);
+        assert!(default_node.expanded_size.is_none());
+        let default_json = serde_json::to_string(&default_node).expect("serialize node");
+        assert!(!default_json.contains("\"collapsed\""));
+        assert!(!default_json.contains("\"expanded_size\""));
+        let decoded: FlowNode = serde_json::from_str(&default_json).expect("decode node");
+        assert!(!decoded.collapsed);
+        assert!(decoded.expanded_size.is_none());
+
+        let mut collapsed = FlowNode::new("b", 10.0, 20.0);
+        collapsed.width = Some(COLLAPSED_BOUNDARY_WIDTH);
+        collapsed.height = Some(COLLAPSED_BOUNDARY_HEIGHT);
+        collapsed.collapsed = true;
+        collapsed.expanded_size = Some((640.0, 420.0));
+        let collapsed_json = serde_json::to_string(&collapsed).expect("serialize collapsed");
+        assert!(collapsed_json.contains("\"collapsed\":true"));
+        assert!(collapsed_json.contains("\"expanded_size\":[640.0,420.0]"));
+        let decoded: FlowNode = serde_json::from_str(&collapsed_json).expect("decode collapsed");
+        assert!(decoded.collapsed);
+        assert_eq!(decoded.expanded_size, Some((640.0, 420.0)));
+        assert_eq!(decoded, collapsed);
     }
 
     #[test]

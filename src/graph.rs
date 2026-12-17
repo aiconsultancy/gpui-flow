@@ -526,7 +526,7 @@ impl FlowGraph {
         let is_resizable = node.resizable;
 
         let mut resizer_elements: Vec<AnyElement> = Vec::new();
-        if is_resizable && selected && state.read(cx).interactive {
+        if is_resizable && selected && !node.collapsed && state.read(cx).interactive {
             let (w, h) = (node_w * viewport.zoom, node_h * viewport.zoom);
             let origin_position = node.position;
             if state
@@ -617,7 +617,11 @@ impl FlowGraph {
                             cx.stop_propagation();
                             let origin_mouse = local_point(&origin_resize, event.position);
                             state_resize.update(cx, |state, cx| {
-                                if !state.interactive {
+                                if !state.interactive
+                                    || state
+                                        .get_node(&nid_resize)
+                                        .is_some_and(|node| node.collapsed)
+                                {
                                     return;
                                 }
                                 state.begin_gesture();
@@ -775,6 +779,7 @@ impl FlowGraph {
                         // A frame's interior belongs to its children, wires and canvas.
                         if let Some(frame) = state.get_node(&node_id)
                             && frame.z_index < 0
+                            && !frame.collapsed
                             && let Some(height) = frame.drag_handle_height
                         {
                             let local_y =
@@ -1546,6 +1551,7 @@ impl Render for FlowGraph {
                 }
                 if edge.selected
                     && !is_connecting
+                    && !state.is_edge_proxied(edge)
                     && let Some((src_pt, src_pos, dst_pt, dst_pos)) =
                         edges::edge_endpoints(state, edge)
                 {

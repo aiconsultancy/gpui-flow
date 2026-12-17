@@ -931,6 +931,25 @@ fn pan_to_minimap_point(
     });
 }
 
+/// Resolve an edge's visible minimap endpoints, mapping collapsed children to
+/// their outermost collapsed boundary proxy.
+fn minimap_edge_nodes<'a>(
+    state: &'a FlowState,
+    edge: &crate::FlowEdge,
+) -> Option<(&'a FlowNode, &'a FlowNode)> {
+    if edge.hidden {
+        return None;
+    }
+    let src_id = state.resolved_endpoint_id(&edge.source)?;
+    let tgt_id = state.resolved_endpoint_id(&edge.target)?;
+    if src_id == tgt_id {
+        return None;
+    }
+    let source = state.get_node(&src_id)?;
+    let target = state.get_node(&tgt_id)?;
+    (!source.hidden && !target.hidden).then_some((source, target))
+}
+
 /// Paint the minimap contents.
 fn paint_minimap(
     bounds: &Bounds<Pixels>,
@@ -978,35 +997,28 @@ fn paint_minimap(
         });
     }
 
-    // 2. Edges as 1px lines between visible node centers.
+    // 2. Edges as 1px lines between visible (or proxied) node centers.
     for edge in &state.edges {
-        if edge.hidden {
+        let Some((src, tgt)) = minimap_edge_nodes(state, edge) else {
             continue;
-        }
-        let source = state.get_node(&edge.source);
-        let target = state.get_node(&edge.target);
-        if let (Some(src), Some(tgt)) = (source, target)
-            && !src.hidden
-            && !tgt.hidden
-        {
-            let (sw, sh) = src.dimensions();
-            let (tw, th) = tgt.dimensions();
-            let sx = offset_x + (src.position.x + sw / 2.0 - graph_bounds.0) * scale;
-            let sy = offset_y + (src.position.y + sh / 2.0 - graph_bounds.1) * scale;
-            let tx = offset_x + (tgt.position.x + tw / 2.0 - graph_bounds.0) * scale;
-            let ty = offset_y + (tgt.position.y + th / 2.0 - graph_bounds.1) * scale;
-            let edge_rgba = if src.selected || tgt.selected {
-                0x3b82f688
-            } else {
-                (ink << 8) | 0x44
-            };
-            let edge_color: Background = gpui::rgba(edge_rgba).into();
-            let mut builder = PathBuilder::stroke(px(1.0));
-            builder.move_to(Point::new(px(sx), px(sy)));
-            builder.line_to(Point::new(px(tx), px(ty)));
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, edge_color);
-            }
+        };
+        let (sw, sh) = src.dimensions();
+        let (tw, th) = tgt.dimensions();
+        let sx = offset_x + (src.position.x + sw / 2.0 - graph_bounds.0) * scale;
+        let sy = offset_y + (src.position.y + sh / 2.0 - graph_bounds.1) * scale;
+        let tx = offset_x + (tgt.position.x + tw / 2.0 - graph_bounds.0) * scale;
+        let ty = offset_y + (tgt.position.y + th / 2.0 - graph_bounds.1) * scale;
+        let edge_rgba = if src.selected || tgt.selected {
+            0x3b82f688
+        } else {
+            (ink << 8) | 0x44
+        };
+        let edge_color: Background = gpui::rgba(edge_rgba).into();
+        let mut builder = PathBuilder::stroke(px(1.0));
+        builder.move_to(Point::new(px(sx), px(sy)));
+        builder.line_to(Point::new(px(tx), px(ty)));
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, edge_color);
         }
     }
 
@@ -1114,10 +1126,12 @@ fn paint_minimap(
 mod tests {
     use super::{
         MINIMAP_HEIGHT, MINIMAP_WIDTH, bookmark_world_center, compute_minimap_bounds,
-        graph_fits_view, is_region_node, minimap_ink, project_bookmarks, project_collaborators,
-        project_regions, region_label, viewport_matches_bookmark,
+        graph_fits_view, is_region_node, minimap_edge_nodes, minimap_ink, project_bookmarks,
+        project_collaborators, project_regions, region_label, viewport_matches_bookmark,
     };
-    use crate::{CollaboratorPresence, FlowNode, FlowPoint, FlowState, Viewport, ViewportBookmark};
+    use crate::{
+        CollaboratorPresence, FlowEdge, FlowNode, FlowPoint, FlowState, Viewport, ViewportBookmark,
+    };
 
     #[test]
     fn compact_map_follows_visible_geometry_and_zoom() {
@@ -1134,6 +1148,38 @@ mod tests {
         assert!(!graph_fits_view(&state, (300.0, 200.0)));
         state.nodes[0].hidden = true;
         assert!(graph_fits_view(&state, (300.0, 200.0)));
+    }
+
+    #[test]
+    fn minimap_resolves_proxied_edges_to_collapsed_boundary() {
+        let mut boundary = FlowNode::new("boundary", 0.0, 0.0).size(400.0, 300.0);
+        boundary.node_type = Some("Boundary".into());
+        let mut child = FlowNode::new("child", 40.0, 60.0).size(100.0, 60.0);
+        child.parent_id = Some("boundary".into());
+        let mut peer = FlowNode::new("peer", 600.0, 0.0).size(100.0, 60.0);
+        peer.node_type = Some("Service".into());
+        let mut state = FlowState::new(
+            vec![boundary, child, peer],
+            vec![
+                FlowEdge::new("external", "child", "peer"),
+                FlowEdge::new("internal", "child", "boundary"),
+            ],
+        );
+        assert!(state.set_boundary_collapsed("boundary", true));
+        let external = &state.edges[0];
+        let (source, target) = minimap_edge_nodes(&state, external).expect("proxied endpoints");
+        assert_eq!(source.id.as_ref(), "boundary");
+        assert_eq!(target.id.as_ref(), "peer");
+        assert!(minimap_edge_nodes(&state, &state.edges[1]).is_none());
+
+        let (bounds, has_any) = compute_minimap_bounds(&state, (300.0, 200.0));
+        assert!(has_any);
+        let (_, _, max_x, max_y) = bounds;
+        assert_eq!(
+            (max_x, max_y),
+            (800.0, 184.0),
+            "hidden child should not expand minimap bounds"
+        );
     }
 
     #[test]

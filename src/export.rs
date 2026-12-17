@@ -430,6 +430,53 @@ mod tests {
     }
 
     #[test]
+    fn svg_export_renders_proxied_external_edges_and_omits_hidden_internal_edges() {
+        let boundary = FlowNode::new("boundary", 0.0, 0.0)
+            .size(600.0, 400.0)
+            .node_type("Boundary");
+        let mut child = FlowNode::new("child", 400.0, 300.0)
+            .size(120.0, 60.0)
+            .label("HiddenChild");
+        child.parent_id = Some("boundary".into());
+        let mut other_child = FlowNode::new("other", 40.0, 60.0)
+            .size(120.0, 60.0)
+            .label("HiddenOther");
+        other_child.parent_id = Some("boundary".into());
+        let outside = FlowNode::new("out", 900.0, 0.0)
+            .size(120.0, 60.0)
+            .label("Outside");
+        let external = FlowEdge::new("external", "child", "out")
+            .edge_type(EdgeType::Straight)
+            .label("External RPC");
+        let internal = FlowEdge::new("internal", "child", "other")
+            .edge_type(EdgeType::Straight)
+            .label("Internal RPC");
+        let mut state = FlowState::new(
+            vec![boundary, child, other_child, outside],
+            vec![external, internal],
+        );
+        assert!(state.set_boundary_collapsed("boundary", true));
+
+        let svg = state.export_svg_with_nodes(false, |_| None);
+        assert!(svg.contains("External RPC"));
+        assert!(!svg.contains("Internal RPC"));
+        assert!(!svg.contains("HiddenChild"));
+        assert!(!svg.contains("HiddenOther"));
+        assert!(svg.contains("Outside"));
+
+        let (source_point, _, target_point, _) =
+            crate::edges::edge_endpoints(&state, &state.edges[0]).expect("proxied endpoints");
+        assert!(
+            source_point.0 > 223.0
+                && source_point.0 <= 224.001
+                && (0.0..=84.0).contains(&source_point.1),
+            "proxied source should attach to collapsed boundary perimeter, got {source_point:?}"
+        );
+        assert!((source_point.0 - 400.0).abs() > 1.0);
+        assert_eq!(target_point, (900.0, 30.0));
+    }
+
+    #[test]
     fn edge_label_text_elements_carry_service_detail_marker() {
         let source = FlowNode::new("source", 0.0, 0.0).size(120.0, 40.0);
         let target = FlowNode::new("target", 300.0, 100.0).size(120.0, 40.0);
