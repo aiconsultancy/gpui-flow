@@ -1,4 +1,7 @@
-use std::{cell::Cell, collections::HashMap};
+use std::{
+    cell::Cell,
+    collections::{HashMap, HashSet},
+};
 
 use gpui::{Bounds, Pixels, SharedString};
 
@@ -300,6 +303,254 @@ mod remediation_tests {
         assert!(state.redo());
         assert_eq!(state.edges.len(), 1);
         assert_eq!(state.nodes[0].position, FlowPoint::new(80.0, 80.0));
+    }
+
+    #[test]
+    fn boundary_collapse_hides_descendants_proxies_external_edges_and_restores_size() {
+        let boundary = FlowNode::new("b", 0.0, 0.0)
+            .size(640.0, 420.0)
+            .node_type("Boundary");
+        let mut child = FlowNode::new("child", 40.0, 60.0).size(120.0, 60.0);
+        child.parent_id = Some("b".into());
+        let mut grandchild = FlowNode::new("grandchild", 80.0, 140.0).size(100.0, 50.0);
+        grandchild.parent_id = Some("child".into());
+        let outside = FlowNode::new("out", 900.0, 0.0).size(120.0, 60.0);
+        let mut state = FlowState::new(
+            vec![boundary, child, grandchild, outside],
+            vec![
+                FlowEdge::new("external", "child", "out"),
+                FlowEdge::new("incoming", "out", "grandchild"),
+                FlowEdge::new("internal", "child", "grandchild"),
+            ],
+        );
+        assert!(state.is_boundary_container("b"));
+        assert!(!state.is_boundary_container("out"));
+        assert_eq!(state.boundary_descendant_count("b"), 2);
+
+        assert!(state.set_boundary_collapsed("b", true));
+        assert!(state.get_node(&"b".into()).unwrap().collapsed);
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().dimensions(),
+            (COLLAPSED_BOUNDARY_WIDTH, COLLAPSED_BOUNDARY_HEIGHT)
+        );
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().expanded_size,
+            Some((640.0, 420.0))
+        );
+        for id in ["child", "grandchild"] {
+            let node = state.get_node(&id.into()).unwrap();
+            assert!(node.hidden, "{id} should be hidden");
+            assert!(!node.selected);
+        }
+        assert!(!state.get_node(&"out".into()).unwrap().hidden);
+        assert_eq!(state.boundary_descendant_count("b"), 2);
+        assert_eq!(state.boundary_proxy_edge_count("b"), 2);
+
+        let external = state
+            .edges
+            .iter()
+            .find(|edge| edge.id == "external")
+            .unwrap();
+        assert!(!external.hidden);
+        assert!(state.is_edge_proxied(external));
+        let incoming = state
+            .edges
+            .iter()
+            .find(|edge| edge.id == "incoming")
+            .unwrap();
+        assert!(!incoming.hidden);
+        assert!(state.is_edge_proxied(incoming));
+        let internal = state
+            .edges
+            .iter()
+            .find(|edge| edge.id == "internal")
+            .unwrap();
+        assert!(internal.hidden);
+        assert!(!state.is_edge_proxied(internal));
+
+        assert!(state.set_boundary_collapsed("b", false));
+        let expanded = state.get_node(&"b".into()).unwrap();
+        assert!(!expanded.collapsed);
+        assert_eq!(expanded.dimensions(), (640.0, 420.0));
+        assert_eq!(expanded.expanded_size, None);
+        for id in ["child", "grandchild"] {
+            assert!(!state.get_node(&id.into()).unwrap().hidden);
+        }
+        for edge in &state.edges {
+            assert!(
+                !edge.hidden,
+                "{} should be visible after expanding",
+                edge.id
+            );
+            assert!(!state.is_edge_proxied(edge));
+        }
+        assert!(!state.set_boundary_collapsed("b", false));
+
+        // Undo/redo restores collapse geometry, descendant visibility and edges atomically.
+        assert!(state.toggle_boundary_collapse("b"));
+        assert!(state.get_node(&"b".into()).unwrap().collapsed);
+        assert!(state.undo());
+        let restored = state.get_node(&"b".into()).unwrap();
+        assert!(!restored.collapsed);
+        assert_eq!(restored.dimensions(), (640.0, 420.0));
+        assert!(!state.get_node(&"child".into()).unwrap().hidden);
+        assert!(state.edges.iter().all(|edge| !edge.hidden));
+        assert!(state.redo());
+        assert!(state.get_node(&"b".into()).unwrap().collapsed);
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().dimensions(),
+            (COLLAPSED_BOUNDARY_WIDTH, COLLAPSED_BOUNDARY_HEIGHT)
+        );
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert!(
+            state
+                .edges
+                .iter()
+                .find(|edge| edge.id == "internal")
+                .unwrap()
+                .hidden
+        );
+        assert!(
+            !state
+                .edges
+                .iter()
+                .find(|edge| edge.id == "external")
+                .unwrap()
+                .hidden
+        );
+    }
+
+    #[test]
+    fn nested_boundaries_proxy_to_outermost_collapsed_and_preserve_inner_state() {
+        let outer = FlowNode::new("outer", 0.0, 0.0)
+            .size(800.0, 600.0)
+            .node_type("Boundary");
+        let mut inner = FlowNode::new("inner", 40.0, 60.0)
+            .size(300.0, 200.0)
+            .node_type("Boundary");
+        inner.parent_id = Some("outer".into());
+        let mut deep = FlowNode::new("deep", 80.0, 120.0).size(100.0, 50.0);
+        deep.parent_id = Some("inner".into());
+        let outside = FlowNode::new("out", 1000.0, 0.0).size(120.0, 60.0);
+        let mut state = FlowState::new(
+            vec![outer, inner, deep, outside],
+            vec![FlowEdge::new("deep-out", "deep", "out")],
+        );
+
+        assert!(state.set_boundary_collapsed("inner", true));
+        assert!(state.is_edge_proxied(&state.edges[0]));
+        assert_eq!(state.resolved_endpoint_id("deep").as_deref(), Some("inner"));
+        assert_eq!(state.boundary_proxy_edge_count("inner"), 1);
+
+        assert!(state.set_boundary_collapsed("outer", true));
+        assert!(state.get_node(&"inner".into()).unwrap().hidden);
+        assert!(state.get_node(&"deep".into()).unwrap().hidden);
+        // Inner boundary cannot be changed while hidden inside the collapsed outer boundary.
+        assert!(!state.set_boundary_collapsed("inner", false));
+        assert!(state.get_node(&"inner".into()).unwrap().collapsed);
+        assert_eq!(state.resolved_endpoint_id("deep").as_deref(), Some("outer"));
+        assert_eq!(state.boundary_proxy_edge_count("outer"), 1);
+        assert_eq!(state.boundary_proxy_edge_count("inner"), 0);
+        assert!(!state.edges[0].hidden);
+        assert!(state.is_edge_proxied(&state.edges[0]));
+
+        assert!(state.set_boundary_collapsed("outer", false));
+        assert!(!state.get_node(&"inner".into()).unwrap().hidden);
+        assert!(state.get_node(&"inner".into()).unwrap().collapsed);
+        assert!(state.get_node(&"deep".into()).unwrap().hidden);
+        assert_eq!(state.resolved_endpoint_id("deep").as_deref(), Some("inner"));
+        assert_eq!(state.boundary_proxy_edge_count("inner"), 1);
+        assert_eq!(state.boundary_proxy_edge_count("outer"), 0);
+        assert!(!state.edges[0].hidden);
+
+        assert!(state.set_boundary_collapsed("inner", false));
+        assert!(!state.get_node(&"deep".into()).unwrap().hidden);
+        assert!(!state.is_edge_proxied(&state.edges[0]));
+    }
+
+    #[test]
+    fn moving_collapsed_boundary_carries_hidden_children_until_expanded() {
+        let boundary = FlowNode::new("b", 100.0, 100.0)
+            .size(400.0, 300.0)
+            .node_type("Boundary");
+        let mut child = FlowNode::new("child", 140.0, 160.0).size(100.0, 50.0);
+        child.parent_id = Some("b".into());
+        let outside = FlowNode::new("out", 800.0, 0.0).size(120.0, 60.0);
+        let mut state = FlowState::new(
+            vec![boundary, child, outside],
+            vec![FlowEdge::new("external", "child", "out")],
+        );
+        assert!(state.set_boundary_collapsed("b", true));
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+
+        state.start_node_drag(&"b".into(), false, (110.0, 110.0));
+        assert!(state.update_node_drag((160.0, 160.0), true));
+        state.end_gesture();
+        let moved_boundary = state.get_node(&"b".into()).unwrap();
+        assert_eq!(moved_boundary.position, FlowPoint::new(150.0, 150.0));
+        let hidden_child = state.get_node(&"child".into()).unwrap();
+        assert!(hidden_child.hidden);
+        assert_eq!(hidden_child.position, FlowPoint::new(190.0, 210.0));
+
+        assert!(state.set_boundary_collapsed("b", false));
+        let child = state.get_node(&"child".into()).unwrap();
+        assert!(!child.hidden);
+        assert_eq!(child.position, FlowPoint::new(190.0, 210.0));
+
+        // Keyboard nudging follows the same hidden-descendant rule.
+        state.clear_selection();
+        state.get_node_mut(&"b".into()).unwrap().selected = true;
+        assert!(state.set_boundary_collapsed("b", true));
+        assert!(state.nudge_selected_nodes(10.0, -5.0));
+        assert!(state.set_boundary_collapsed("b", false));
+        assert_eq!(
+            state.get_node(&"child".into()).unwrap().position,
+            FlowPoint::new(200.0, 205.0)
+        );
+    }
+
+    #[test]
+    fn ungroup_expands_collapsed_parent_boundary_before_reparenting() {
+        let boundary = FlowNode::new("b", 0.0, 0.0).size(400.0, 300.0);
+        let mut child = FlowNode::new("child", 40.0, 60.0).size(100.0, 50.0);
+        child.parent_id = Some("b".into());
+        let mut state = FlowState::new(vec![boundary, child], vec![]);
+        assert!(state.is_boundary_container("b"));
+        assert!(state.set_boundary_collapsed("b", true));
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+
+        assert!(state.ungroup(&"b".into()));
+        assert!(state.get_node(&"b".into()).is_none());
+        let child = state.get_node(&"child".into()).unwrap();
+        assert!(!child.hidden);
+        assert!(child.parent_id.is_none());
+        assert!(child.selected);
+    }
+
+    #[test]
+    fn open_document_syncs_collapsed_boundaries_and_visibility() {
+        let mut boundary = FlowNode::new("b", 0.0, 0.0)
+            .size(COLLAPSED_BOUNDARY_WIDTH, COLLAPSED_BOUNDARY_HEIGHT)
+            .node_type("Boundary");
+        boundary.collapsed = true;
+        boundary.expanded_size = Some((488.0, 320.0));
+        let mut child = FlowNode::new("child", 40.0, 60.0).size(100.0, 50.0);
+        child.parent_id = Some("b".into());
+        let outside = FlowNode::new("out", 700.0, 0.0).size(120.0, 60.0);
+        let mut state = FlowState::new(vec![], vec![]);
+        state.open_document(
+            vec![boundary, child, outside],
+            vec![FlowEdge::new("external", "child", "out")],
+            Viewport::default(),
+        );
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert!(!state.edges[0].hidden);
+        assert!(state.is_edge_proxied(&state.edges[0]));
+
+        assert!(state.set_boundary_collapsed("b", false));
+        let expanded = state.get_node(&"b".into()).unwrap();
+        assert_eq!(expanded.dimensions(), (488.0, 320.0));
+        assert!(!state.get_node(&"child".into()).unwrap().hidden);
     }
 
     fn nodes() -> Vec<FlowNode> {
@@ -1578,6 +1829,9 @@ impl FlowState {
     ) {
         self.set_nodes(nodes);
         self.set_edges(edges);
+        if self.nodes.iter().any(|node| node.collapsed) {
+            self.sync_boundary_collapse();
+        }
         self.clear_selection();
         self.set_viewport(viewport);
         self.semantic_zoom = SemanticZoom::Auto;
@@ -1902,6 +2156,9 @@ impl FlowState {
         let Some(node) = self.get_node(&drag.node_id) else {
             return false;
         };
+        if node.collapsed {
+            return false;
+        }
         let (sx, sy) = drag.direction;
         let (w, h) = drag.origin_size;
         let p = drag.origin_position;
@@ -3038,7 +3295,11 @@ impl FlowState {
             return false;
         }
         let parent = group.parent_id.clone();
+        let was_collapsed = group.collapsed;
         self.push_undo();
+        if was_collapsed {
+            self.set_boundary_collapsed(id, false);
+        }
         self.clear_selection();
         for node in &mut self.nodes {
             if node.parent_id.as_ref() == Some(id) {
@@ -3311,6 +3572,254 @@ impl FlowState {
             }
         }
         visited
+    }
+
+    /// Whether `id` is a boundary container: either explicitly typed as a
+    /// Boundary or acting as the parent of at least one other node.
+    pub fn is_boundary_container(&self, id: &str) -> bool {
+        let Some(node) = self.get_node(&id.into()) else {
+            return false;
+        };
+        node.node_type.as_deref() == Some("Boundary")
+            || self
+                .nodes
+                .iter()
+                .any(|other| other.id.as_str() != id && other.parent_id.as_deref() == Some(id))
+    }
+
+    /// Resolve a node through its outermost collapsed, visible boundary ancestor.
+    pub fn resolved_endpoint_id(&self, node_id: &str) -> Option<NodeId> {
+        let node = self.get_node(&node_id.into())?;
+        let mut outermost_collapsed: Option<NodeId> = None;
+        let mut cursor = node.parent_id.clone();
+        let mut steps = 0;
+        while let Some(parent_id) = cursor {
+            if steps >= 32 {
+                break;
+            }
+            steps += 1;
+            let Some(ancestor) = self.get_node(&parent_id) else {
+                break;
+            };
+            if ancestor.collapsed && !ancestor.hidden {
+                outermost_collapsed = Some(ancestor.id.clone());
+            }
+            cursor = ancestor.parent_id.clone();
+        }
+        if outermost_collapsed.is_some() {
+            return outermost_collapsed;
+        }
+        (!node.hidden).then(|| node.id.clone())
+    }
+
+    /// Whether an edge now connects a collapsed boundary proxy to another
+    /// resolved endpoint rather than its raw endpoints.
+    pub fn is_edge_proxied(&self, edge: &FlowEdge) -> bool {
+        if edge.hidden || edge.temporary {
+            return false;
+        }
+        let (Some(s), Some(t)) = (
+            self.resolved_endpoint_id(&edge.source),
+            self.resolved_endpoint_id(&edge.target),
+        ) else {
+            return false;
+        };
+        s != t && (s != edge.source || t != edge.target)
+    }
+
+    /// Count non-boundary descendants beneath a boundary, including hidden ones.
+    pub fn boundary_descendant_count(&self, boundary_id: &str) -> usize {
+        self.nodes
+            .iter()
+            .filter(|node| {
+                node.id.as_str() != boundary_id
+                    && node.node_type.as_deref() != Some("Boundary")
+                    && self.has_ancestor(node, boundary_id)
+            })
+            .count()
+    }
+
+    fn has_ancestor(&self, node: &FlowNode, ancestor_id: &str) -> bool {
+        let mut cursor = node.parent_id.clone();
+        let mut steps = 0;
+        while let Some(parent_id) = cursor {
+            if steps >= 32 {
+                break;
+            }
+            steps += 1;
+            if parent_id.as_str() == ancestor_id {
+                return true;
+            }
+            cursor = self
+                .get_node(&parent_id)
+                .and_then(|ancestor| ancestor.parent_id.clone());
+        }
+        false
+    }
+
+    /// Count proxied edges currently touching a collapsed boundary.
+    pub fn boundary_proxy_edge_count(&self, boundary_id: &str) -> usize {
+        self.edges
+            .iter()
+            .filter(|edge| {
+                !edge.hidden
+                    && !edge.temporary
+                    && self.is_edge_proxied(edge)
+                    && (self.resolved_endpoint_id(&edge.source).as_deref() == Some(boundary_id)
+                        || self.resolved_endpoint_id(&edge.target).as_deref() == Some(boundary_id))
+            })
+            .count()
+    }
+
+    /// Whether any strictly enclosing parent of `node_id` is collapsed.
+    pub fn has_collapsed_boundary_ancestor(&self, node_id: &str) -> bool {
+        let Some(node) = self.get_node(&node_id.into()) else {
+            return false;
+        };
+        let mut cursor = node.parent_id.clone();
+        let mut steps = 0;
+        while let Some(parent_id) = cursor {
+            if steps >= 32 {
+                break;
+            }
+            steps += 1;
+            let Some(ancestor) = self.get_node(&parent_id) else {
+                break;
+            };
+            if ancestor.collapsed {
+                return true;
+            }
+            cursor = ancestor.parent_id.clone();
+        }
+        false
+    }
+
+    /// Recompute node and edge visibility from all collapsed boundaries.
+    pub fn sync_boundary_collapse(&mut self) {
+        if !self
+            .nodes
+            .iter()
+            .any(|node| node.collapsed || node.parent_id.is_some())
+        {
+            return;
+        }
+        let hidden_by_boundary: HashSet<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|node| self.has_collapsed_boundary_ancestor(node.id.as_str()))
+            .map(|node| node.id.clone())
+            .collect();
+        let mindmap_controlled: HashSet<NodeId> =
+            self.collapse_node_visibility.keys().cloned().collect();
+        for node in &mut self.nodes {
+            if hidden_by_boundary.contains(&node.id) {
+                node.hidden = true;
+                node.selected = false;
+            } else if node.parent_id.is_some() && !mindmap_controlled.contains(&node.id) {
+                node.hidden = false;
+            }
+        }
+        let boundary_related: HashSet<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.parent_id.is_some() || node.collapsed || hidden_by_boundary.contains(&node.id)
+            })
+            .map(|node| node.id.clone())
+            .collect();
+        let mut next_edge_hidden: Vec<Option<bool>> = Vec::with_capacity(self.edges.len());
+        for edge in &self.edges {
+            if !boundary_related.contains(&edge.source) && !boundary_related.contains(&edge.target)
+            {
+                next_edge_hidden.push(None);
+                continue;
+            }
+            let src = self.resolved_endpoint_id(&edge.source);
+            let tgt = self.resolved_endpoint_id(&edge.target);
+            if src.is_some()
+                && src == tgt
+                && (hidden_by_boundary.contains(&edge.source)
+                    || hidden_by_boundary.contains(&edge.target))
+            {
+                next_edge_hidden.push(Some(true));
+            } else if let (Some(src), Some(tgt)) = (&src, &tgt)
+                && src != tgt
+            {
+                let mindmap_hidden = self
+                    .collapse_edge_visibility
+                    .get(&edge.id)
+                    .copied()
+                    .unwrap_or(false);
+                next_edge_hidden.push(Some(mindmap_hidden));
+            } else {
+                next_edge_hidden.push(None);
+            }
+        }
+        for (edge, hidden) in self.edges.iter_mut().zip(next_edge_hidden) {
+            if let Some(hidden) = hidden {
+                edge.hidden = hidden;
+                if hidden {
+                    edge.selected = false;
+                }
+            }
+        }
+    }
+
+    /// Collapse or expand a boundary container, hiding or restoring descendants.
+    /// Returns true when the collapse state changed.
+    pub fn set_boundary_collapsed(&mut self, id: &str, collapsed: bool) -> bool {
+        if !self.is_boundary_container(id) {
+            return false;
+        }
+        let Some(idx) = self.node_index(&id.into()) else {
+            return false;
+        };
+        if self.nodes[idx].hidden {
+            return false;
+        }
+        if self.nodes[idx].collapsed == collapsed {
+            self.sync_boundary_collapse();
+            return false;
+        }
+        if collapsed {
+            let current = self.nodes[idx].dimensions();
+            if self.nodes[idx].expanded_size.is_none() {
+                self.nodes[idx].expanded_size = Some(current);
+            }
+            let node = &mut self.nodes[idx];
+            node.collapsed = true;
+            node.width = Some(COLLAPSED_BOUNDARY_WIDTH);
+            node.height = Some(COLLAPSED_BOUNDARY_HEIGHT);
+            node.measured_width = None;
+            node.measured_height = None;
+        } else {
+            let node = &mut self.nodes[idx];
+            node.collapsed = false;
+            if let Some((expanded_width, expanded_height)) = node.expanded_size.take() {
+                node.width = Some(expanded_width);
+                node.height = Some(expanded_height);
+                node.measured_width = None;
+                node.measured_height = None;
+            }
+        }
+        self.sync_boundary_collapse();
+        true
+    }
+
+    /// Toggle a boundary container's collapsed state as one undoable edit.
+    pub fn toggle_boundary_collapse(&mut self, id: &str) -> bool {
+        if !self.interactive || !self.is_boundary_container(id) {
+            return false;
+        }
+        let Some(node) = self.get_node(&id.into()) else {
+            return false;
+        };
+        if node.hidden {
+            return false;
+        }
+        let want = !node.collapsed;
+        self.push_undo();
+        self.set_boundary_collapsed(id, want)
     }
 
     /// Toggle collapse/expand for all downstream descendants of `root_id`.

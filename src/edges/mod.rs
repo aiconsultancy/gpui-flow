@@ -77,15 +77,42 @@ pub fn edge_endpoints(
     state: &FlowState,
     edge: &FlowEdge,
 ) -> Option<((f32, f32), HandlePosition, (f32, f32), HandlePosition)> {
-    let source_node = state.get_node(&edge.source)?;
-    let target_node = state.get_node(&edge.target)?;
-    if source_node.hidden || target_node.hidden {
+    let src_id = state.resolved_endpoint_id(&edge.source)?;
+    let tgt_id = state.resolved_endpoint_id(&edge.target)?;
+    if src_id == tgt_id {
         return None;
     }
-    if edge.floating {
+    let source_node = state.get_node(&src_id)?;
+    let target_node = state.get_node(&tgt_id)?;
+    let src_proxied = src_id != edge.source;
+    let tgt_proxied = tgt_id != edge.target;
+    if edge.floating || (src_proxied && tgt_proxied) {
         let (src, src_pos) = floating_perimeter_point(source_node, target_node, &state.viewport);
         let (dst, dst_pos) = floating_perimeter_point(target_node, source_node, &state.viewport);
         return Some((src, src_pos, dst, dst_pos));
+    }
+    if src_proxied || tgt_proxied {
+        let (src, source_pos) = if src_proxied {
+            floating_perimeter_point(source_node, target_node, &state.viewport)
+        } else {
+            let (source_handle, source_pos) =
+                resolve_handle(source_node, &edge.source_handle, HandleType::Source);
+            (
+                state.find_handle_center(&src_id, source_handle, source_pos)?,
+                source_pos,
+            )
+        };
+        let (dst, target_pos) = if tgt_proxied {
+            floating_perimeter_point(target_node, source_node, &state.viewport)
+        } else {
+            let (target_handle, target_pos) =
+                resolve_handle(target_node, &edge.target_handle, HandleType::Target);
+            (
+                state.find_handle_center(&tgt_id, target_handle, target_pos)?,
+                target_pos,
+            )
+        };
+        return Some((src, source_pos, dst, target_pos));
     }
     let (source_handle, source_pos) =
         resolve_handle(source_node, &edge.source_handle, HandleType::Source);
@@ -416,8 +443,12 @@ fn outside_route(
     edge: &FlowEdge,
     (start, source_side, end, target_side): Endpoints,
 ) -> Option<EdgeRoute> {
-    let source = state.get_node(&edge.source)?;
-    let target = state.get_node(&edge.target)?;
+    let source = state
+        .resolved_endpoint_id(&edge.source)
+        .and_then(|id| state.get_node(&id))?;
+    let target = state
+        .resolved_endpoint_id(&edge.target)
+        .and_then(|id| state.get_node(&id))?;
     let (sw, sh) = source.dimensions();
     let (tw, th) = target.dimensions();
     let gap = 24.0;
@@ -540,8 +571,14 @@ pub(crate) fn paint_paths(
         let is_connected_to_selected = traced
             || highlight_mode
                 && trace.is_none()
-                && (state.get_node(&edge.source).is_some_and(|n| n.selected)
-                    || state.get_node(&edge.target).is_some_and(|n| n.selected));
+                && (state
+                    .resolved_endpoint_id(&edge.source)
+                    .and_then(|id| state.get_node(&id))
+                    .is_some_and(|n| n.selected)
+                    || state
+                        .resolved_endpoint_id(&edge.target)
+                        .and_then(|id| state.get_node(&id))
+                        .is_some_and(|n| n.selected));
         let is_dimmed =
             (trace.is_some() || highlight_mode) && !is_connected_to_selected && !edge.selected;
         moving |= (edge.animated || edge.particle)
