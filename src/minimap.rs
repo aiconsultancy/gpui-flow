@@ -977,6 +977,11 @@ fn paint_minimap(
 
     let search = &state.search_highlight;
     let search_active = search.is_active();
+    let isolated = if search_active {
+        None
+    } else {
+        state.isolated_layer_set()
+    };
     let (proxy_matches, proxy_active) = state.search_proxy_nodes();
     let node_search_state = |node: &FlowNode| -> (bool, bool) {
         if !search_active {
@@ -1006,6 +1011,11 @@ fn paint_minimap(
             } else {
                 ((tint << 8) | 0x28, (ink << 8) | 0x36, 1.0)
             }
+        } else if isolated
+            .as_ref()
+            .is_some_and(|isolated| !isolated.contains(&node.id))
+        {
+            ((tint << 8) | 0x28, (ink << 8) | 0x24, 1.0)
         } else {
             let border_rgba = if node.selected {
                 0x3b82f6dd
@@ -1037,6 +1047,9 @@ fn paint_minimap(
         let sy = offset_y + (src.position.y + sh / 2.0 - graph_bounds.1) * scale;
         let tx = offset_x + (tgt.position.x + tw / 2.0 - graph_bounds.0) * scale;
         let ty = offset_y + (tgt.position.y + th / 2.0 - graph_bounds.1) * scale;
+        let edge_isolated = isolated
+            .as_ref()
+            .is_some_and(|isolated| isolated.contains(&src.id) || isolated.contains(&tgt.id));
         let edge_rgba = if search_active {
             if search.is_active_edge(&edge.id) {
                 0x2563ebff
@@ -1045,6 +1058,8 @@ fn paint_minimap(
             } else {
                 (ink << 8) | 0x24
             }
+        } else if isolated.is_some() && !edge_isolated {
+            (ink << 8) | 0x24
         } else if src.selected || tgt.selected {
             0x3b82f688
         } else {
@@ -1088,6 +1103,22 @@ fn paint_minimap(
                 background: gpui::rgba(background).into(),
                 border_widths: Edges::all(px(border_width)),
                 border_color: gpui::rgba(border).into(),
+                border_style: BorderStyle::default(),
+            });
+        } else if isolated
+            .as_ref()
+            .is_some_and(|isolated| !isolated.contains(&node.id))
+        {
+            let base = node
+                .fill_color
+                .map(|color| (color & 0x00ff_ffff) << 8)
+                .unwrap_or(ink << 8);
+            window.paint_quad(PaintQuad {
+                bounds: rect,
+                corner_radii: Corners::default(),
+                background: gpui::rgba(base | 0x28).into(),
+                border_widths: Edges::all(px(1.0)),
+                border_color: gpui::rgba((ink << 8) | 0x24).into(),
                 border_style: BorderStyle::default(),
             });
         } else if node.selected {

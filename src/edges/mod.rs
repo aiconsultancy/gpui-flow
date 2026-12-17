@@ -555,6 +555,11 @@ pub(crate) fn paint_paths(
     let highlight_mode = state.highlight_connected_edges && any_node_selected && !any_edge_selected;
     let search = &state.search_highlight;
     let search_active = search.is_active();
+    let isolated = if search_active {
+        None
+    } else {
+        state.isolated_layer_set()
+    };
 
     for edge in &state.edges {
         if edge.hidden {
@@ -594,7 +599,22 @@ pub(crate) fn paint_paths(
         let is_search_active = search_active && search.is_active_edge(&edge.id);
         let is_search_match = search_active && search.matches_edge(&edge.id);
         let is_search_dimmed = search_active && !is_search_match;
-        let is_dimmed = base_dimmed || is_search_dimmed;
+        let (isolation_dimmed, isolation_soft) = if let Some(ref isolated) = isolated {
+            let source_isolated = state
+                .resolved_endpoint_id(&edge.source)
+                .is_some_and(|id| isolated.contains(&id));
+            let target_isolated = state
+                .resolved_endpoint_id(&edge.target)
+                .is_some_and(|id| isolated.contains(&id));
+            match (source_isolated, target_isolated) {
+                (false, false) => (true, false),
+                (true, false) | (false, true) => (false, true),
+                (true, true) => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+        let is_dimmed = base_dimmed || is_search_dimmed || isolation_dimmed;
         moving |= (edge.animated || edge.particle)
             && bounds.max_x >= ox
             && bounds.min_x <= ox + width
@@ -632,6 +652,10 @@ pub(crate) fn paint_paths(
             }
         } else if edge.temporary {
             gpui::rgba((color_rgb << 8) | 0x78).into()
+        } else if isolation_dimmed {
+            gpui::rgba((color_rgb << 8) | 0x2e).into()
+        } else if isolation_soft {
+            gpui::rgba((color_rgb << 8) | 0x99).into()
         } else if is_dimmed {
             let alpha = trace.map_or(0x4d, |p| (255. - 178. * p.strength) as u32);
             gpui::rgba((color_rgb << 8) | alpha).into()
@@ -654,6 +678,8 @@ pub(crate) fn paint_paths(
             } else {
                 (None, stroke + 6.0)
             }
+        } else if isolation_dimmed {
+            (None, stroke + 6.0)
         } else if is_kbd_focused {
             (Some(gpui::rgba(0xf59e0b66).into()), stroke + 6.0)
         } else if edge.selected || is_hovered {

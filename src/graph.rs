@@ -535,7 +535,8 @@ impl FlowGraph {
         let is_resizable = node.resizable;
 
         let mut resizer_elements: Vec<AnyElement> = Vec::new();
-        if is_resizable && selected && !node.collapsed && state.read(cx).interactive {
+        if is_resizable && selected && !node.collapsed && !node.locked && state.read(cx).interactive
+        {
             let (w, h) = (node_w * viewport.zoom, node_h * viewport.zoom);
             let origin_position = node.position;
             if state
@@ -629,7 +630,7 @@ impl FlowGraph {
                                 if !state.interactive
                                     || state
                                         .get_node(&nid_resize)
-                                        .is_some_and(|node| node.collapsed)
+                                        .is_some_and(|node| node.collapsed || node.locked)
                                 {
                                     return;
                                 }
@@ -1412,6 +1413,7 @@ impl Render for FlowGraph {
             bg_color,
             grid_color,
             bg_pattern,
+            isolated_layer,
         ) = {
             let state = self.state.read(cx);
             let paper = state.paper;
@@ -1428,6 +1430,7 @@ impl Render for FlowGraph {
             let search = &state.search_highlight;
             let search_active = search.is_active();
             let (proxy_matches, proxy_active) = state.search_proxy_nodes();
+            let isolated_layer = state.isolated_layer_set();
 
             // Build visible node indices
             let mut visible_indices: Vec<usize> = Vec::new();
@@ -1571,15 +1574,29 @@ impl Render for FlowGraph {
                             .absolute()
                             .left(px(placement.x))
                             .opacity({
-                                let opacity = trace
+                                let mut opacity = trace
                                     .as_ref()
                                     .filter(|path| !path.edges.contains(&edge.id))
                                     .map_or(1.0, |path| 1.0 - 0.7 * path.strength);
                                 if search_active && !edge_matched {
-                                    opacity.min(0.24)
-                                } else {
-                                    opacity
+                                    opacity = opacity.min(0.24);
                                 }
+                                if let Some(ref isolated) = isolated_layer {
+                                    let source_isolated = state
+                                        .resolved_endpoint_id(&edge.source)
+                                        .is_some_and(|id| isolated.contains(&id));
+                                    let target_isolated = state
+                                        .resolved_endpoint_id(&edge.target)
+                                        .is_some_and(|id| isolated.contains(&id));
+                                    match (source_isolated, target_isolated) {
+                                        (false, false) => opacity = opacity.min(0.18),
+                                        (true, false) | (false, true) => {
+                                            opacity = opacity.min(0.65);
+                                        }
+                                        (true, true) => {}
+                                    }
+                                }
+                                opacity
                             })
                             .top(px(placement.y))
                             .w(px(width))
@@ -1668,6 +1685,7 @@ impl Render for FlowGraph {
                 bg_color,
                 grid_color,
                 bg_pattern,
+                isolated_layer,
             )
         }; // state borrow ends here
 
@@ -1803,6 +1821,11 @@ impl Render for FlowGraph {
                 .map_or(1.0, |p| 1.0 - 0.7 * p.strength);
             if search_state == NodeSearchState::Dimmed {
                 opacity = opacity.min(0.24);
+            }
+            if let Some(ref isolated) = isolated_layer
+                && !isolated.contains(&node.id)
+            {
+                opacity = opacity.min(0.18);
             }
             let el = self.render_node(
                 node,
