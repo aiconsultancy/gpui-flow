@@ -136,7 +136,7 @@ pub(crate) enum EdgeRoute {
     },
 }
 
-pub(crate) struct RouteBounds {
+pub struct RouteBounds {
     pub min_x: f32,
     pub min_y: f32,
     pub max_x: f32,
@@ -438,6 +438,14 @@ pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRout
     }
 }
 
+/// Compute the world-space bounding box of a visible edge route.
+pub fn edge_world_bounds(state: &FlowState, edge: &FlowEdge) -> Option<RouteBounds> {
+    if edge.hidden || edge.temporary {
+        return None;
+    }
+    world_route(state, edge).map(|route| route.bounds())
+}
+
 fn outside_route(
     state: &FlowState,
     edge: &FlowEdge,
@@ -545,6 +553,8 @@ pub(crate) fn paint_paths(
         .iter()
         .any(|n| !n.hidden && n.z_index >= 0 && n.selected);
     let highlight_mode = state.highlight_connected_edges && any_node_selected && !any_edge_selected;
+    let search = &state.search_highlight;
+    let search_active = search.is_active();
 
     for edge in &state.edges {
         if edge.hidden {
@@ -579,8 +589,12 @@ pub(crate) fn paint_paths(
                         .resolved_endpoint_id(&edge.target)
                         .and_then(|id| state.get_node(&id))
                         .is_some_and(|n| n.selected));
-        let is_dimmed =
+        let base_dimmed =
             (trace.is_some() || highlight_mode) && !is_connected_to_selected && !edge.selected;
+        let is_search_active = search_active && search.is_active_edge(&edge.id);
+        let is_search_match = search_active && search.matches_edge(&edge.id);
+        let is_search_dimmed = search_active && !is_search_match;
+        let is_dimmed = base_dimmed || is_search_dimmed;
         moving |= (edge.animated || edge.particle)
             && bounds.max_x >= ox
             && bounds.min_x <= ox + width
@@ -588,20 +602,14 @@ pub(crate) fn paint_paths(
             && bounds.min_y <= oy + height;
 
         let is_hovered = hovered.as_ref() == Some(&edge.id);
-        let color_rgb = if edge.selected || is_hovered {
+        let base_color_rgb = edge.color.unwrap_or(default_edge_color);
+        let mut color_rgb = if edge.selected || is_hovered {
             selected_edge_color
         } else {
-            edge.color.unwrap_or(default_edge_color)
+            base_color_rgb
         };
-        let color: Background = if edge.temporary {
-            gpui::rgba((color_rgb << 8) | 0x78).into()
-        } else if is_dimmed {
-            let alpha = trace.map_or(0x4d, |p| (255. - 178. * p.strength) as u32);
-            gpui::rgba((color_rgb << 8) | alpha).into()
-        } else {
-            gpui::rgb(color_rgb).into()
-        };
-        let stroke = edge.stroke_width.unwrap_or(2.0)
+        let base_stroke = edge.stroke_width.unwrap_or(2.0);
+        let mut stroke = base_stroke
             + if edge.selected || is_hovered {
                 1.0
             } else if is_connected_to_selected {
@@ -609,6 +617,27 @@ pub(crate) fn paint_paths(
             } else {
                 0.0
             };
+        let color: Background = if search_active {
+            if is_search_active {
+                color_rgb = 0x2563eb;
+                stroke = base_stroke + 1.5;
+                gpui::rgb(color_rgb).into()
+            } else if is_search_match {
+                color_rgb = 0xd97706;
+                stroke = base_stroke + 1.0;
+                gpui::rgb(color_rgb).into()
+            } else {
+                color_rgb = base_color_rgb;
+                gpui::rgba((base_color_rgb << 8) | 0x38).into()
+            }
+        } else if edge.temporary {
+            gpui::rgba((color_rgb << 8) | 0x78).into()
+        } else if is_dimmed {
+            let alpha = trace.map_or(0x4d, |p| (255. - 178. * p.strength) as u32);
+            gpui::rgba((color_rgb << 8) | alpha).into()
+        } else {
+            gpui::rgb(color_rgb).into()
+        };
         let is_dashed = edge.animated || edge.dashed || edge.temporary;
         let phase = if edge.animated { anim_phase } else { 0.0 };
 
@@ -617,18 +646,32 @@ pub(crate) fn paint_paths(
             Some(FocusedElement::Edge(id)) if *id == edge.id
         );
         // Optional focus / selection halo behind focused, selected, or connected-path edges
-        let halo_color: Option<Background> = if is_kbd_focused {
-            Some(gpui::rgba(0xf59e0b66).into())
+        let (halo_color, halo_width): (Option<Background>, f32) = if search_active {
+            if is_search_active {
+                (Some(gpui::rgba(0x2563eb4d).into()), stroke + 8.0)
+            } else if is_search_match {
+                (Some(gpui::rgba(0xf59e0b40).into()), stroke + 6.0)
+            } else {
+                (None, stroke + 6.0)
+            }
+        } else if is_kbd_focused {
+            (Some(gpui::rgba(0xf59e0b66).into()), stroke + 6.0)
         } else if edge.selected || is_hovered {
-            Some(gpui::rgba((color_rgb << 8) | 0x38).into())
+            (
+                Some(gpui::rgba((color_rgb << 8) | 0x38).into()),
+                stroke + 6.0,
+            )
         } else if is_connected_to_selected {
-            Some(gpui::rgba((color_rgb << 8) | 0x2c).into())
+            (
+                Some(gpui::rgba((color_rgb << 8) | 0x2c).into()),
+                stroke + 6.0,
+            )
         } else {
-            None
+            (None, stroke + 6.0)
         };
 
         if let Some(halo) = halo_color {
-            route.paint_halo(stroke + 6.0, &halo, window);
+            route.paint_halo(halo_width, &halo, window);
         }
         if is_dashed {
             route.paint_dashed(stroke, phase, &color, window);

@@ -975,23 +975,52 @@ fn paint_minimap(
         offset_y,
     };
 
+    let search = &state.search_highlight;
+    let search_active = search.is_active();
+    let (proxy_matches, proxy_active) = state.search_proxy_nodes();
+    let node_search_state = |node: &FlowNode| -> (bool, bool) {
+        if !search_active {
+            return (false, false);
+        }
+        let active = search.is_active_node(&node.id) || proxy_active.as_ref() == Some(&node.id);
+        let matched = active || search.matches_node(&node.id) || proxy_matches.contains(&node.id);
+        (matched, active)
+    };
+    let active_ring = if light_surface {
+        0x1d4ed8ff
+    } else {
+        0x93c5fdff
+    };
+
     // 1. Named regions (subtle tinted fills and borders).
     for node in visible_region_nodes(state) {
         let (w, h) = node.dimensions();
         let rect = projection.rect(node.position.x, node.position.y, w, h);
         let tint = node.stroke_color.or(node.fill_color).unwrap_or(ink) & 0x00ff_ffff;
-        let border_rgba = if node.selected {
-            0x3b82f6dd
-        } else if let Some(stroke) = node.stroke_color {
-            ((stroke & 0x00ff_ffff) << 8) | 0x99
+        let (background_rgba, border_rgba, border_width) = if search_active {
+            let (matched, active) = node_search_state(node);
+            if active {
+                (0x2563ebff, active_ring, 1.5)
+            } else if matched {
+                (0xf59e0bdd, 0xd97706ff, 1.0)
+            } else {
+                ((tint << 8) | 0x28, (ink << 8) | 0x36, 1.0)
+            }
         } else {
-            (ink << 8) | 0x66
+            let border_rgba = if node.selected {
+                0x3b82f6dd
+            } else if let Some(stroke) = node.stroke_color {
+                ((stroke & 0x00ff_ffff) << 8) | 0x99
+            } else {
+                (ink << 8) | 0x66
+            };
+            ((tint << 8) | 0x1c, border_rgba, 1.0)
         };
         window.paint_quad(PaintQuad {
             bounds: rect,
             corner_radii: Corners::default(),
-            background: gpui::rgba((tint << 8) | 0x1c).into(),
-            border_widths: Edges::all(px(1.0)),
+            background: gpui::rgba(background_rgba).into(),
+            border_widths: Edges::all(px(border_width)),
             border_color: gpui::rgba(border_rgba).into(),
             border_style: BorderStyle::default(),
         });
@@ -1008,7 +1037,15 @@ fn paint_minimap(
         let sy = offset_y + (src.position.y + sh / 2.0 - graph_bounds.1) * scale;
         let tx = offset_x + (tgt.position.x + tw / 2.0 - graph_bounds.0) * scale;
         let ty = offset_y + (tgt.position.y + th / 2.0 - graph_bounds.1) * scale;
-        let edge_rgba = if src.selected || tgt.selected {
+        let edge_rgba = if search_active {
+            if search.is_active_edge(&edge.id) {
+                0x2563ebff
+            } else if search.matches_edge(&edge.id) {
+                0xf59e0bcc
+            } else {
+                (ink << 8) | 0x24
+            }
+        } else if src.selected || tgt.selected {
             0x3b82f688
         } else {
             (ink << 8) | 0x44
@@ -1032,7 +1069,28 @@ fn paint_minimap(
     for node in non_regions {
         let (w, h) = node.dimensions();
         let rect = projection.rect(node.position.x, node.position.y, w, h);
-        if node.selected {
+        if search_active {
+            let (matched, active) = node_search_state(node);
+            let (background, border, border_width) = if active {
+                (0x2563ebff, active_ring, 1.5)
+            } else if matched {
+                (0xf59e0bdd, 0xd97706ff, 1.0)
+            } else {
+                let base = node
+                    .fill_color
+                    .map(|color| (color & 0x00ff_ffff) << 8)
+                    .unwrap_or(ink << 8);
+                (base | 0x28, (ink << 8) | 0x36, 1.0)
+            };
+            window.paint_quad(PaintQuad {
+                bounds: rect,
+                corner_radii: Corners::default(),
+                background: gpui::rgba(background).into(),
+                border_widths: Edges::all(px(border_width)),
+                border_color: gpui::rgba(border).into(),
+                border_style: BorderStyle::default(),
+            });
+        } else if node.selected {
             let ring = if light_surface {
                 0x1d4ed8ff
             } else {

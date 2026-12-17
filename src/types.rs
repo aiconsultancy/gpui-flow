@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use gpui::{Pixels, SharedString};
 use serde::{Deserialize, Serialize};
 
@@ -1052,6 +1054,46 @@ impl ViewportBookmark {
     }
 }
 
+/// Ephemeral search highlight state rendered by the graph and minimap.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SearchHighlight {
+    pub active: bool,
+    pub nodes: HashSet<NodeId>,
+    pub edges: HashSet<EdgeId>,
+    pub active_node: Option<NodeId>,
+    pub active_edge: Option<EdgeId>,
+}
+
+impl SearchHighlight {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.nodes.clear();
+        self.edges.clear();
+        self.active_node = None;
+        self.active_edge = None;
+    }
+
+    pub fn matches_node(&self, id: &NodeId) -> bool {
+        self.nodes.contains(id) || self.active_node.as_ref() == Some(id)
+    }
+
+    pub fn matches_edge(&self, id: &EdgeId) -> bool {
+        self.edges.contains(id) || self.active_edge.as_ref() == Some(id)
+    }
+
+    pub fn is_active_node(&self, id: &NodeId) -> bool {
+        self.active_node.as_ref() == Some(id)
+    }
+
+    pub fn is_active_edge(&self, id: &EdgeId) -> bool {
+        self.active_edge.as_ref() == Some(id)
+    }
+}
+
 /// Ephemeral presence information for a remote collaborator.
 ///
 /// Presence is intentionally not part of document history: it is live session
@@ -1394,6 +1436,47 @@ mod tests {
         );
 
         assert!(serde_json::from_str::<Paper>(r#"{"pattern":"dots","extra":true}"#).is_err());
+    }
+
+    #[test]
+    fn search_highlight_tracks_matches_active_and_clears() {
+        let highlight = SearchHighlight::default();
+        assert!(!highlight.is_active());
+        assert!(!highlight.matches_node(&"node".into()));
+        assert!(!highlight.matches_edge(&"edge".into()));
+        assert!(!highlight.is_active_node(&"node".into()));
+        assert!(!highlight.is_active_edge(&"edge".into()));
+
+        let node: NodeId = "node".into();
+        let edge: EdgeId = "edge".into();
+        let active_node: NodeId = "active-node".into();
+        let active_edge: EdgeId = "active-edge".into();
+        let mut highlight = SearchHighlight {
+            active: true,
+            nodes: [node.clone()].into_iter().collect(),
+            edges: [edge.clone()].into_iter().collect(),
+            active_node: Some(active_node.clone()),
+            active_edge: Some(active_edge.clone()),
+        };
+        assert!(highlight.is_active());
+        assert!(highlight.matches_node(&node));
+        assert!(highlight.matches_node(&active_node));
+        assert!(!highlight.matches_node(&"other".into()));
+        assert!(highlight.matches_edge(&edge));
+        assert!(highlight.matches_edge(&active_edge));
+        assert!(!highlight.matches_edge(&"other".into()));
+        assert!(highlight.is_active_node(&active_node));
+        assert!(!highlight.is_active_node(&node));
+        assert!(highlight.is_active_edge(&active_edge));
+        assert!(!highlight.is_active_edge(&edge));
+
+        highlight.clear();
+        assert_eq!(highlight, SearchHighlight::default());
+        assert!(!highlight.is_active());
+        assert!(highlight.nodes.is_empty());
+        assert!(highlight.edges.is_empty());
+        assert!(highlight.active_node.is_none());
+        assert!(highlight.active_edge.is_none());
     }
 
     #[test]
