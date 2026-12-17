@@ -14,6 +14,7 @@ pub mod types;
 
 pub use card::{Accent, CardStyle, CornerCurve};
 pub use controls::Controls;
+pub use edges::{BRIDGE_RADIUS, SharedTrunk, TRUNK_LANE_GAP};
 pub use graph::FlowGraph;
 pub use layout::ForceLayoutConfig;
 pub use minimap::Minimap;

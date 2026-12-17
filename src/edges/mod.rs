@@ -1,11 +1,15 @@
 pub mod bezier;
+pub mod bridges;
 mod obstacle;
 mod sketch;
 pub mod smooth_step;
 pub mod straight;
+pub mod trunks;
 
+pub use self::bridges::BRIDGE_RADIUS;
 pub(crate) use self::sketch::sketch_stroke_widths;
 pub use self::sketch::sketch_strokes;
+pub use self::trunks::{SharedTrunk, TRUNK_LANE_GAP, detect_trunks, trunk_for_edge};
 
 use gpui::{Background, PathBuilder, Point, SharedString, Window, px};
 
@@ -127,6 +131,7 @@ pub fn edge_endpoints(
 type RoutePoint = (f32, f32);
 type Endpoints = (RoutePoint, HandlePosition, RoutePoint, HandlePosition);
 
+#[derive(Debug, Clone)]
 pub(crate) enum EdgeRoute {
     Cubic(bezier::BezierPath),
     Polyline(Vec<RoutePoint>),
@@ -462,7 +467,20 @@ pub(crate) fn edge_route(
 }
 
 pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
-    world_route_ignoring(state, edge, None)
+    let route = raw_world_route_ignoring(state, edge, None)?;
+    Some(if edge.sketch {
+        route.into_sketch()
+    } else {
+        route
+    })
+}
+
+pub(crate) fn raw_world_route_ignoring(
+    state: &FlowState,
+    edge: &FlowEdge,
+    ignore_obstacle: Option<&NodeId>,
+) -> Option<EdgeRoute> {
+    world_route_ignoring(state, edge, ignore_obstacle)
 }
 
 fn world_route_ignoring(
@@ -476,6 +494,16 @@ fn world_route_ignoring(
         (x, y)
     };
     let endpoints = (to_world(start), source_side, to_world(end), target_side);
+    route_between_endpoints(state, edge, endpoints, ignore_obstacle, None)
+}
+
+pub(crate) fn route_between_endpoints(
+    state: &FlowState,
+    edge: &FlowEdge,
+    endpoints: Endpoints,
+    ignore_obstacle: Option<&NodeId>,
+    bezier_shift: Option<(f32, f32)>,
+) -> Option<EdgeRoute> {
     let orthogonal = match edge.edge_type {
         EdgeType::SmoothStep {
             border_radius,
@@ -522,11 +550,238 @@ fn world_route_ignoring(
     } else {
         edge_route(edge, endpoints, |point| (point.x, point.y))
     };
-    if edge.sketch {
-        Some(route.into_sketch())
-    } else {
-        Some(route)
+    Some(match (route, bezier_shift) {
+        (EdgeRoute::Cubic(mut path), Some((shift_x, shift_y))) => {
+            path.source_control.0 += shift_x;
+            path.source_control.1 += shift_y;
+            path.target_control.0 += shift_x;
+            path.target_control.1 += shift_y;
+            path.label_x = path.source.0 * 0.125
+                + path.source_control.0 * 0.375
+                + path.target_control.0 * 0.375
+                + path.target.0 * 0.125;
+            path.label_y = path.source.1 * 0.125
+                + path.source_control.1 * 0.375
+                + path.target_control.1 * 0.375
+                + path.target.1 * 0.125;
+            EdgeRoute::Cubic(path)
+        }
+        (route, _) => route,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedEdge {
+    pub edge_id: EdgeId,
+    pub member_ids: Vec<EdgeId>,
+    pub trunk_id: Option<String>,
+    pub is_collapsed_trunk: bool,
+    pub route: EdgeRoute,
+    pub stroke_width: f32,
+    pub dashed: bool,
+    pub marker_start: MarkerType,
+    pub marker_end: MarkerType,
+    pub bridge_count: usize,
+    pub crossing_points: Vec<RoutePoint>,
+    pub color: Option<u32>,
+    pub selected: bool,
+    pub animated: bool,
+    pub particle: bool,
+    pub temporary: bool,
+    pub sketch: bool,
+    pub(crate) source_node: Option<NodeId>,
+    pub(crate) target_node: Option<NodeId>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResolvedScene {
+    pub edges: Vec<ResolvedEdge>,
+    pub trunks: Vec<SharedTrunk>,
+    pub crossing_points: Vec<RoutePoint>,
+}
+
+fn combine_markers(candidates: &[MarkerType]) -> MarkerType {
+    if candidates.contains(&MarkerType::ArrowClosed) {
+        return MarkerType::ArrowClosed;
     }
+    candidates
+        .iter()
+        .copied()
+        .find(|marker| *marker != MarkerType::None)
+        .unwrap_or(MarkerType::None)
+}
+
+pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>) -> ResolvedScene {
+    let trunks = trunks::detect_trunks(state);
+    let mut membership: std::collections::HashMap<EdgeId, (usize, usize)> =
+        std::collections::HashMap::new();
+    for (trunk_index, trunk) in trunks.iter().enumerate() {
+        for (slot, edge_id) in trunk.edge_ids.iter().enumerate() {
+            membership.insert(edge_id.clone(), (trunk_index, slot));
+        }
+    }
+    let mut resolved: Vec<ResolvedEdge> = Vec::new();
+    for edge in &state.edges {
+        if edge.hidden {
+            continue;
+        }
+        let source_node = state.resolved_endpoint_id(&edge.source);
+        let target_node = state.resolved_endpoint_id(&edge.target);
+        if let Some(&(trunk_index, slot)) = membership.get(&edge.id) {
+            let trunk = &trunks[trunk_index];
+            if trunk.expanded {
+                let route = trunks::geometry_for_edge(state, edge)
+                    .and_then(|geometry| {
+                        let offset = trunks::lane_offset(slot, trunk.edge_ids.len());
+                        trunks::lane_route(state, edge, &geometry, offset, ignore_obstacle)
+                    })
+                    .or_else(|| raw_world_route_ignoring(state, edge, ignore_obstacle));
+                let Some(route) = route else {
+                    continue;
+                };
+                resolved.push(ResolvedEdge {
+                    edge_id: edge.id.clone(),
+                    member_ids: vec![edge.id.clone()],
+                    trunk_id: Some(trunk.id.clone()),
+                    is_collapsed_trunk: false,
+                    route,
+                    stroke_width: edge.stroke_width.unwrap_or(2.0),
+                    dashed: edge.dashed || edge.animated,
+                    marker_start: edge.marker_start,
+                    marker_end: edge.marker_end,
+                    bridge_count: 0,
+                    crossing_points: Vec::new(),
+                    color: edge.color,
+                    selected: edge.selected,
+                    animated: edge.animated,
+                    particle: edge.particle,
+                    temporary: edge.temporary,
+                    sketch: edge.sketch,
+                    source_node,
+                    target_node,
+                });
+            } else if slot == 0 {
+                let lead_id = &trunk.edge_ids[0];
+                let Some(lead_edge) = state.edges.iter().find(|edge| edge.id == *lead_id) else {
+                    continue;
+                };
+                let Some(route) = raw_world_route_ignoring(state, lead_edge, ignore_obstacle)
+                else {
+                    continue;
+                };
+                let members: Vec<&FlowEdge> = trunk
+                    .edge_ids
+                    .iter()
+                    .filter_map(|id| state.edges.iter().find(|edge| edge.id == *id))
+                    .collect();
+                let max_stroke = members
+                    .iter()
+                    .map(|edge| edge.stroke_width.unwrap_or(2.0))
+                    .fold(0.0_f32, f32::max);
+                let stroke_width = (max_stroke + 1.2).min(4.0);
+                let dashed = members.iter().all(|edge| edge.dashed || edge.animated);
+                let lead_source = state.resolved_endpoint_id(&lead_edge.source);
+                let lead_target = state.resolved_endpoint_id(&lead_edge.target);
+                let mut end_candidates = Vec::with_capacity(members.len());
+                let mut start_candidates = Vec::with_capacity(members.len());
+                for member in &members {
+                    let member_source = state.resolved_endpoint_id(&member.source);
+                    let member_target = state.resolved_endpoint_id(&member.target);
+                    if member_source == lead_source && member_target == lead_target {
+                        end_candidates.push(member.marker_end);
+                        start_candidates.push(member.marker_start);
+                    } else {
+                        end_candidates.push(member.marker_start);
+                        start_candidates.push(member.marker_end);
+                    }
+                }
+                let marker_end = combine_markers(&end_candidates);
+                let marker_start = combine_markers(&start_candidates);
+                let color = lead_edge
+                    .color
+                    .or_else(|| members.iter().find_map(|edge| edge.color));
+                resolved.push(ResolvedEdge {
+                    edge_id: lead_edge.id.clone(),
+                    member_ids: trunk.edge_ids.clone(),
+                    trunk_id: Some(trunk.id.clone()),
+                    is_collapsed_trunk: true,
+                    route,
+                    stroke_width,
+                    dashed,
+                    marker_start,
+                    marker_end,
+                    bridge_count: 0,
+                    crossing_points: Vec::new(),
+                    color,
+                    selected: members.iter().any(|edge| edge.selected),
+                    animated: members.iter().any(|edge| edge.animated),
+                    particle: members.iter().any(|edge| edge.particle),
+                    temporary: false,
+                    sketch: lead_edge.sketch,
+                    source_node: lead_source,
+                    target_node: lead_target,
+                });
+            }
+        } else {
+            let Some(route) = raw_world_route_ignoring(state, edge, ignore_obstacle) else {
+                continue;
+            };
+            resolved.push(ResolvedEdge {
+                edge_id: edge.id.clone(),
+                member_ids: vec![edge.id.clone()],
+                trunk_id: None,
+                is_collapsed_trunk: false,
+                route,
+                stroke_width: edge.stroke_width.unwrap_or(2.0),
+                dashed: edge.dashed || edge.animated,
+                marker_start: edge.marker_start,
+                marker_end: edge.marker_end,
+                bridge_count: 0,
+                crossing_points: Vec::new(),
+                color: edge.color,
+                selected: edge.selected,
+                animated: edge.animated,
+                particle: edge.particle,
+                temporary: edge.temporary,
+                sketch: edge.sketch,
+                source_node,
+                target_node,
+            });
+        }
+    }
+    bridges::inject_bridges(state, &mut resolved);
+    let mut crossing_points = Vec::new();
+    for edge in &mut resolved {
+        crossing_points.extend(edge.crossing_points.iter().copied());
+        if edge.sketch {
+            let route = std::mem::replace(&mut edge.route, EdgeRoute::Polyline(Vec::new()));
+            edge.route = route.into_sketch();
+        }
+    }
+    ResolvedScene {
+        edges: resolved,
+        trunks,
+        crossing_points,
+    }
+}
+
+fn resolved_route_for_edge(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
+    let scene = resolve_edges(state, None);
+    if let Some(resolved) = scene
+        .edges
+        .iter()
+        .find(|resolved| resolved.edge_id == edge.id && !resolved.is_collapsed_trunk)
+    {
+        return Some(resolved.route.clone());
+    }
+    if let Some(resolved) = scene
+        .edges
+        .iter()
+        .find(|resolved| resolved.is_collapsed_trunk && resolved.member_ids.contains(&edge.id))
+    {
+        return Some(resolved.route.clone());
+    }
+    world_route(state, edge)
 }
 
 /// Resolve a connector label position along the world-space route.
@@ -537,7 +792,7 @@ pub fn edge_label_anchor(
     offset_x: f32,
     offset_y: f32,
 ) -> Option<FlowPoint> {
-    let route = world_route(state, edge)?;
+    let route = resolved_route_for_edge(state, edge)?;
     if (t - 0.5).abs() < 1e-4 && offset_x == 0.0 && offset_y == 0.0 {
         let (x, y) = route.label_position();
         return Some(FlowPoint::new(x, y));
@@ -553,7 +808,7 @@ pub fn project_point_to_edge(
     edge: &FlowEdge,
     point: FlowPoint,
 ) -> Option<EdgeLabelPlacement> {
-    let route = world_route(state, edge)?;
+    let route = resolved_route_for_edge(state, edge)?;
     let samples = route.samples();
     if samples.len() < 2 {
         return None;
@@ -654,9 +909,25 @@ impl LabelBox {
     }
 }
 
+fn route_label_anchor(
+    route: &EdgeRoute,
+    t: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> Option<FlowPoint> {
+    if (t - 0.5).abs() < 1e-4 && offset_x == 0.0 && offset_y == 0.0 {
+        let (x, y) = route.label_position();
+        return Some(FlowPoint::new(x, y));
+    }
+    let samples = route.samples();
+    let (x, y) = point_along_polyline(samples.as_ref(), t.clamp(0.02, 0.98))?;
+    Some(FlowPoint::new(x + offset_x, y + offset_y))
+}
+
 /// Resolve every connector label in world space, avoiding nodes, markers, and other labels.
 pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
-    let node_obstacles: Vec<LabelBox> = state
+    let scene = resolve_edges(state, None);
+    let mut node_obstacles: Vec<LabelBox> = state
         .nodes
         .iter()
         .filter(|n| !n.hidden && (n.z_index >= 0 || n.collapsed))
@@ -671,15 +942,28 @@ pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
             .inflate(6.0)
         })
         .collect();
+    node_obstacles.extend(
+        scene
+            .trunks
+            .iter()
+            .map(|trunk| LabelBox::centered(trunk.badge_center, (74.0, 24.0))),
+    );
+    node_obstacles.extend(
+        scene
+            .crossing_points
+            .iter()
+            .map(|&(x, y)| LabelBox::centered(FlowPoint::new(x, y), (20.0, 20.0))),
+    );
     let mut placed_rects: Vec<LabelBox> = Vec::new();
     let mut placed: Vec<PlacedEdgeLabel> = Vec::new();
-    for edge in &state.edges {
-        if edge.hidden || edge.temporary {
+    for resolved in &scene.edges {
+        if resolved.temporary || resolved.is_collapsed_trunk {
             continue;
         }
-        let Some(route) = world_route(state, edge) else {
+        let Some(edge) = state.edges.iter().find(|edge| edge.id == resolved.edge_id) else {
             continue;
         };
+        let route = &resolved.route;
         let samples = route.samples();
         let [start_marker, end_marker] = route.marker_anchors();
         let marker_boxes = [
@@ -719,13 +1003,9 @@ pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
         for (target, text, placement, pinned) in labels {
             let w = (text.replace('\n', " ").chars().count() as f32 * 7.2 + 18.0).max(28.0);
             let h = 22.0;
-            let Some(desired) = edge_label_anchor(
-                state,
-                edge,
-                placement.t,
-                placement.offset_x,
-                placement.offset_y,
-            ) else {
+            let Some(desired) =
+                route_label_anchor(route, placement.t, placement.offset_x, placement.offset_y)
+            else {
                 continue;
             };
             let overlaps_any = |center: FlowPoint| -> bool {
@@ -844,7 +1124,31 @@ pub fn edge_world_bounds(state: &FlowState, edge: &FlowEdge) -> Option<RouteBoun
     if edge.hidden || edge.temporary {
         return None;
     }
-    world_route(state, edge).map(|route| route.bounds())
+    resolved_route_for_edge(state, edge).map(|route| route.bounds())
+}
+
+/// Resolve the screen-space endpoints of an edge, using its expanded trunk lane when active.
+pub fn resolved_edge_endpoints(
+    state: &FlowState,
+    edge: &FlowEdge,
+) -> Option<((f32, f32), HandlePosition, (f32, f32), HandlePosition)> {
+    if let Some(trunk) = trunk_for_edge(state, &edge.id)
+        && trunk.expanded
+    {
+        let geometry = trunks::geometry_for_edge(state, edge)?;
+        let slot = trunk.edge_ids.iter().position(|id| *id == edge.id)?;
+        let offset = trunks::lane_offset(slot, trunk.edge_ids.len());
+        let (source_world, source_side, target_world, target_side) =
+            trunks::lane_endpoints_world(state, edge, geometry.perp, offset)?;
+        let source_screen = state
+            .viewport
+            .flow_to_screen(FlowPoint::new(source_world.0, source_world.1));
+        let target_screen = state
+            .viewport
+            .flow_to_screen(FlowPoint::new(target_world.0, target_world.1));
+        return Some((source_screen, source_side, target_screen, target_side));
+    }
+    edge_endpoints(state, edge)
 }
 
 fn outside_route(
@@ -912,10 +1216,13 @@ fn route_for_edge_ignoring(
     edge: &FlowEdge,
     ignore_obstacle: Option<&NodeId>,
 ) -> Option<EdgeRoute> {
-    Some(
-        world_route_ignoring(state, edge, ignore_obstacle)?
-            .map_points(|(x, y)| state.viewport.flow_to_screen(FlowPoint::new(x, y))),
-    )
+    let route = world_route_ignoring(state, edge, ignore_obstacle)?;
+    let route = if edge.sketch {
+        route.into_sketch()
+    } else {
+        route
+    };
+    Some(route.map_points(|(x, y)| state.viewport.flow_to_screen(FlowPoint::new(x, y))))
 }
 
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
@@ -948,6 +1255,7 @@ pub(crate) fn paint_paths(
         crate::readable_ink(background)
     };
     let selected_edge_color: u32 = 0x3b82f6;
+    let scene = resolve_edges(state, None);
     let mouse = window.mouse_position();
     let hovered = hit_test_edges(state, mouse.x.as_f32() - ox, mouse.y.as_f32() - oy, 9.0);
 
@@ -970,18 +1278,15 @@ pub(crate) fn paint_paths(
         state.isolated_layer_set()
     };
 
-    for edge in &state.edges {
-        if edge.hidden {
-            continue;
-        }
-        if reconnecting_id.is_some_and(|id| *id == edge.id) {
+    for resolved in &scene.edges {
+        if reconnecting_id.is_some_and(|id| resolved.member_ids.contains(id)) {
             continue;
         }
 
-        let Some(route) = route_for_edge(state, edge) else {
-            continue;
-        };
-        let route = route.map_points(|(x, y)| (x + ox, y + oy));
+        let route = resolved.route.clone().map_points(|(x, y)| {
+            let (sx, sy) = state.viewport.flow_to_screen(FlowPoint::new(x, y));
+            (sx + ox, sy + oy)
+        });
         let bounds = route.bounds();
         if bounds.max_x < -margin
             || bounds.min_x > win_w + margin
@@ -991,30 +1296,41 @@ pub(crate) fn paint_paths(
             continue;
         }
 
-        let traced = trace.is_some_and(|path| path.edges.contains(&edge.id));
+        let traced = trace.is_some_and(|path| {
+            resolved
+                .member_ids
+                .iter()
+                .any(|edge_id| path.edges.contains(edge_id))
+        });
+        let endpoints_selected = |node_id: Option<&NodeId>| {
+            node_id
+                .and_then(|id| state.get_node(id))
+                .is_some_and(|node| node.selected)
+        };
         let is_connected_to_selected = traced
             || highlight_mode
                 && trace.is_none()
-                && (state
-                    .resolved_endpoint_id(&edge.source)
-                    .and_then(|id| state.get_node(&id))
-                    .is_some_and(|n| n.selected)
-                    || state
-                        .resolved_endpoint_id(&edge.target)
-                        .and_then(|id| state.get_node(&id))
-                        .is_some_and(|n| n.selected));
+                && (endpoints_selected(resolved.source_node.as_ref())
+                    || endpoints_selected(resolved.target_node.as_ref()));
         let base_dimmed =
-            (trace.is_some() || highlight_mode) && !is_connected_to_selected && !edge.selected;
-        let is_search_active = search_active && search.is_active_edge(&edge.id);
-        let is_search_match = search_active && search.matches_edge(&edge.id);
+            (trace.is_some() || highlight_mode) && !is_connected_to_selected && !resolved.selected;
+        let is_search_active = search_active
+            && resolved
+                .member_ids
+                .iter()
+                .any(|id| search.is_active_edge(id));
+        let is_search_match =
+            search_active && resolved.member_ids.iter().any(|id| search.matches_edge(id));
         let is_search_dimmed = search_active && !is_search_match;
         let (isolation_dimmed, isolation_soft) = if let Some(ref isolated) = isolated {
-            let source_isolated = state
-                .resolved_endpoint_id(&edge.source)
-                .is_some_and(|id| isolated.contains(&id));
-            let target_isolated = state
-                .resolved_endpoint_id(&edge.target)
-                .is_some_and(|id| isolated.contains(&id));
+            let source_isolated = resolved
+                .source_node
+                .as_ref()
+                .is_some_and(|id| isolated.contains(id));
+            let target_isolated = resolved
+                .target_node
+                .as_ref()
+                .is_some_and(|id| isolated.contains(id));
             match (source_isolated, target_isolated) {
                 (false, false) => (true, false),
                 (true, false) | (false, true) => (false, true),
@@ -1024,22 +1340,24 @@ pub(crate) fn paint_paths(
             (false, false)
         };
         let is_dimmed = base_dimmed || is_search_dimmed || isolation_dimmed;
-        moving |= (edge.animated || edge.particle)
+        moving |= (resolved.animated || resolved.particle)
             && bounds.max_x >= ox
             && bounds.min_x <= ox + width
             && bounds.max_y >= oy
             && bounds.min_y <= oy + height;
 
-        let is_hovered = hovered.as_ref() == Some(&edge.id);
-        let base_color_rgb = edge.color.unwrap_or(default_edge_color);
-        let mut color_rgb = if edge.selected || is_hovered {
+        let is_hovered = hovered
+            .as_ref()
+            .is_some_and(|id| resolved.member_ids.contains(id));
+        let base_color_rgb = resolved.color.unwrap_or(default_edge_color);
+        let mut color_rgb = if resolved.selected || is_hovered {
             selected_edge_color
         } else {
             base_color_rgb
         };
-        let base_stroke = edge.stroke_width.unwrap_or(2.0);
+        let base_stroke = resolved.stroke_width;
         let mut stroke = base_stroke
-            + if edge.selected || is_hovered {
+            + if resolved.selected || is_hovered {
                 1.0
             } else if is_connected_to_selected {
                 0.8
@@ -1059,7 +1377,7 @@ pub(crate) fn paint_paths(
                 color_rgb = base_color_rgb;
                 gpui::rgba((base_color_rgb << 8) | 0x38).into()
             }
-        } else if edge.temporary {
+        } else if resolved.temporary {
             gpui::rgba((color_rgb << 8) | 0x78).into()
         } else if isolation_dimmed {
             gpui::rgba((color_rgb << 8) | 0x2e).into()
@@ -1071,12 +1389,12 @@ pub(crate) fn paint_paths(
         } else {
             gpui::rgb(color_rgb).into()
         };
-        let is_dashed = edge.animated || edge.dashed || edge.temporary;
-        let phase = if edge.animated { anim_phase } else { 0.0 };
+        let is_dashed = resolved.dashed || resolved.animated || resolved.temporary;
+        let phase = if resolved.animated { anim_phase } else { 0.0 };
 
         let is_kbd_focused = matches!(
             state.focused_element.as_ref(),
-            Some(FocusedElement::Edge(id)) if *id == edge.id
+            Some(FocusedElement::Edge(id)) if resolved.member_ids.contains(id)
         );
         // Optional focus / selection halo behind focused, selected, or connected-path edges
         let (halo_color, halo_width): (Option<Background>, f32) = if search_active {
@@ -1091,7 +1409,7 @@ pub(crate) fn paint_paths(
             (None, stroke + 6.0)
         } else if is_kbd_focused {
             (Some(gpui::rgba(0xf59e0b66).into()), stroke + 6.0)
-        } else if edge.selected || is_hovered {
+        } else if resolved.selected || is_hovered {
             (
                 Some(gpui::rgba((color_rgb << 8) | 0x38).into()),
                 stroke + 6.0,
@@ -1113,14 +1431,14 @@ pub(crate) fn paint_paths(
         } else {
             route.paint(stroke, &color, window);
         }
-        if edge.particle && !is_dimmed {
+        if resolved.particle && !is_dimmed {
             let samples = route.samples();
             paint_edge_particle(&samples, anim_phase, color_rgb, window);
         }
         let [(start, next), (end, previous)] = route.marker_anchors();
         for (marker, (x, y), (inner_x, inner_y)) in [
-            (edge.marker_start, start, next),
-            (edge.marker_end, end, previous),
+            (resolved.marker_start, start, next),
+            (resolved.marker_end, end, previous),
         ] {
             paint_marker(window, marker, x, y, inner_x, inner_y, stroke, color);
         }
@@ -1439,7 +1757,9 @@ fn paint_marker(
 
 /// Compute the label position (midpoint) for an edge.
 pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option<(f32, f32)> {
-    Some(route_for_edge(state, edge)?.label_position())
+    let route = resolved_route_for_edge(state, edge)?;
+    let (x, y) = route.label_position();
+    Some(state.viewport.flow_to_screen(FlowPoint::new(x, y)))
 }
 
 /// Find an unobstructed, centered label rectangle along the actual route.
@@ -1514,17 +1834,15 @@ pub fn hit_test_edges_ignoring(
 
     let mut best = threshold;
     let mut picked = None;
-    for edge in &state.edges {
-        if edge.hidden {
+    let scene = resolve_edges(state, ignore_obstacle);
+    for resolved in &scene.edges {
+        if reconnecting_id.is_some_and(|id| resolved.member_ids.contains(id)) {
             continue;
         }
-        if reconnecting_id.is_some_and(|id| *id == edge.id) {
-            continue;
-        }
-
-        let Some(route) = route_for_edge_ignoring(state, edge, ignore_obstacle) else {
-            continue;
-        };
+        let route = resolved
+            .route
+            .clone()
+            .map_points(|(x, y)| state.viewport.flow_to_screen(FlowPoint::new(x, y)));
         let bounds = route.bounds();
         if mx < bounds.min_x - threshold
             || mx > bounds.max_x + threshold
@@ -1536,7 +1854,7 @@ pub fn hit_test_edges_ignoring(
         let distance = route.distance_to_point(mx, my);
         if distance <= best {
             best = distance;
-            picked = Some(edge.id.clone());
+            picked = Some(resolved.edge_id.clone());
         }
     }
     picked

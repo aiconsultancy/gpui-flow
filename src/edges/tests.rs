@@ -848,3 +848,368 @@ fn layout_edge_labels_separates_siblings_and_neighboring_or_crossing_edges() {
     assert_eq!(crossing.len(), 2);
     assert_labels_clear_of_each_other_and_nodes(&crossing, &crossing_state);
 }
+#[test]
+fn horizontal_edge_bridges_over_vertical_crossing_and_keeps_endpoints_intact() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("h1", 0.0, 100.0).size(60.0, 40.0),
+            FlowNode::new("h2", 300.0, 100.0).size(60.0, 40.0),
+            FlowNode::new("v1", 150.0, 0.0).size(60.0, 60.0),
+            FlowNode::new("v2", 150.0, 300.0).size(60.0, 60.0),
+        ],
+        vec![
+            FlowEdge::new("horizontal", "h1", "h2").edge_type(EdgeType::Straight),
+            FlowEdge::new("vertical", "v1", "v2").floating(true),
+        ],
+    );
+    let scene = resolve_edges(&state, None);
+    let horizontal = scene
+        .edges
+        .iter()
+        .find(|edge| edge.edge_id == "horizontal")
+        .unwrap();
+    let vertical = scene
+        .edges
+        .iter()
+        .find(|edge| edge.edge_id == "vertical")
+        .unwrap();
+    assert_eq!(horizontal.bridge_count, 1);
+    assert_eq!(vertical.bridge_count, 0);
+    assert!(matches!(vertical.route, EdgeRoute::Cubic(_)));
+    assert_eq!(scene.crossing_points.len(), 1);
+    assert!((scene.crossing_points[0].0 - 180.0).abs() < 0.01);
+    assert!((scene.crossing_points[0].1 - 120.0).abs() < 0.01);
+
+    let EdgeRoute::Polyline(points) = &horizontal.route else {
+        panic!("bridged horizontal edge should be a polyline");
+    };
+    assert_eq!(points[0], (60.0, 120.0));
+    assert_eq!(points[points.len() - 1], (300.0, 120.0));
+    let min_y = points
+        .iter()
+        .map(|point| point.1)
+        .fold(f32::INFINITY, f32::min);
+    assert!(
+        min_y < 120.0 - BRIDGE_RADIUS + 0.5,
+        "horizontal edge should arch upward, min y {min_y}"
+    );
+    let [start, end] = horizontal.route.marker_anchors();
+    assert_eq!(start.0, (60.0, 120.0));
+    assert_eq!(end.0, (300.0, 120.0));
+    let [vertical_start, vertical_end] = vertical.route.marker_anchors();
+    assert_eq!(vertical_start.0, (180.0, 60.0));
+    assert_eq!(vertical_end.0, (180.0, 300.0));
+}
+
+#[test]
+fn shared_endpoint_junctions_do_not_get_false_bridges() {
+    let junction = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(100.0, 100.0),
+            FlowNode::new("b", 300.0, 0.0).size(100.0, 100.0),
+            FlowNode::new("c", 300.0, 200.0).size(100.0, 100.0),
+        ],
+        vec![
+            FlowEdge::new("e1", "a", "b").edge_type(EdgeType::Straight),
+            FlowEdge::new("e2", "a", "c").edge_type(EdgeType::Straight),
+        ],
+    );
+    let scene = resolve_edges(&junction, None);
+    assert!(scene.edges.iter().all(|edge| edge.bridge_count == 0));
+    assert!(scene.crossing_points.is_empty());
+
+    let mut node_a = FlowNode::new("a", 0.0, 0.0).size(100.0, 100.0);
+    node_a.handles = vec![
+        HandleDef::source(HandlePosition::Right),
+        HandleDef::source(HandlePosition::Top).id("top"),
+    ];
+    let near_junction = FlowState::new(
+        vec![
+            node_a,
+            FlowNode::new("b", 300.0, 0.0).size(100.0, 100.0),
+            FlowNode::new("c", 300.0, 200.0).size(100.0, 100.0),
+        ],
+        vec![
+            FlowEdge::new("e1", "a", "b").edge_type(EdgeType::Straight),
+            FlowEdge::new("e2", "a", "c")
+                .edge_type(EdgeType::Straight)
+                .source_handle("top")
+                .waypoints(vec![FlowPoint::new(190.0, 100.0)]),
+        ],
+    );
+    let scene = resolve_edges(&near_junction, None);
+    assert_eq!(scene.edges.len(), 2);
+    assert!(
+        scene.edges.iter().all(|edge| edge.bridge_count == 0),
+        "crossing within 24 units of a shared endpoint node must not bridge"
+    );
+    assert!(scene.crossing_points.is_empty());
+}
+
+#[test]
+fn shallow_near_parallel_crossings_do_not_get_bridges() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a1", 0.0, 100.0).size(60.0, 40.0),
+            FlowNode::new("b1", 600.0, 100.0).size(60.0, 40.0),
+            FlowNode::new("a2", 0.0, 30.0).size(60.0, 40.0),
+            FlowNode::new("b2", 600.0, 180.0).size(60.0, 40.0),
+        ],
+        vec![
+            FlowEdge::new("one", "a1", "b1").edge_type(EdgeType::Straight),
+            FlowEdge::new("two", "a2", "b2").edge_type(EdgeType::Straight),
+        ],
+    );
+    let scene = resolve_edges(&state, None);
+    assert_eq!(scene.edges.len(), 2);
+    assert!(scene.edges.iter().all(|edge| edge.bridge_count == 0));
+    assert!(scene.crossing_points.is_empty());
+}
+
+#[test]
+fn parallel_edges_form_one_bidirectional_trunk_with_fanned_out_lanes_and_clean_labels() {
+    let mut state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(140.0, 100.0),
+            FlowNode::new("b", 500.0, 0.0).size(140.0, 100.0),
+        ],
+        vec![
+            FlowEdge::new("e1", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .floating(true)
+                .label("Alpha"),
+            FlowEdge::new("e2", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .floating(true)
+                .stroke_width(3.5)
+                .dashed(true)
+                .label("Beta"),
+            FlowEdge::new("e3", "b", "a")
+                .edge_type(EdgeType::Straight)
+                .floating(true)
+                .label("Gamma"),
+        ],
+    );
+    let trunks = detect_trunks(&state);
+    assert_eq!(trunks.len(), 1);
+    let trunk = &trunks[0];
+    assert_eq!(trunk.edge_ids, vec!["e1", "e2", "e3"]);
+    assert!(!trunk.expanded);
+    assert!(trunk.bidirectional);
+    assert!(trunk.id.starts_with("trunk::a::b::"));
+
+    let collapsed = resolve_edges(&state, None);
+    assert_eq!(collapsed.edges.len(), 1);
+    let bundled = &collapsed.edges[0];
+    assert!(bundled.is_collapsed_trunk);
+    assert_eq!(bundled.edge_id, "e1");
+    assert_eq!(bundled.member_ids, vec!["e1", "e2", "e3"]);
+    assert_eq!(bundled.trunk_id.as_deref(), Some(trunk.id.as_str()));
+    assert!((bundled.stroke_width - 4.0).abs() < 0.001);
+    assert!(!bundled.dashed);
+    assert_eq!(bundled.marker_end, MarkerType::ArrowClosed);
+    assert_eq!(bundled.marker_start, MarkerType::ArrowClosed);
+    assert!(layout_edge_labels(&state).is_empty());
+    assert_eq!(hit_test_edges(&state, 320.0, 50.0, 6.0), Some("e1".into()));
+
+    assert!(state.toggle_trunk(trunk.id.clone()));
+    let expanded = resolve_edges(&state, None);
+    assert_eq!(expanded.trunks.len(), 1);
+    assert!(expanded.trunks[0].expanded);
+    assert_eq!(expanded.edges.len(), 3);
+    let mut lane_midpoints = Vec::new();
+    let mut lane_ids = Vec::new();
+    for resolved in &expanded.edges {
+        assert!(!resolved.is_collapsed_trunk);
+        assert_eq!(resolved.trunk_id.as_deref(), Some(trunk.id.as_str()));
+        let midpoint = resolved.route.label_position();
+        assert_eq!(
+            hit_test_edges(&state, midpoint.0, midpoint.1, 4.0),
+            Some(resolved.edge_id.clone())
+        );
+        lane_midpoints.push(midpoint);
+        lane_ids.push(resolved.edge_id.clone());
+    }
+    lane_ids.sort();
+    assert_eq!(lane_ids, vec!["e1", "e2", "e3"]);
+    let mut ys: Vec<f32> = lane_midpoints.iter().map(|point| point.1).collect();
+    ys.sort_by(f32::total_cmp);
+    assert!((ys[1] - ys[0] - TRUNK_LANE_GAP).abs() < 0.5);
+    assert!((ys[2] - ys[1] - TRUNK_LANE_GAP).abs() < 0.5);
+
+    let placed = layout_edge_labels(&state);
+    assert_eq!(placed.len(), 3);
+    assert_labels_clear_of_each_other_and_nodes(&placed, &state);
+    let badge = expanded.trunks[0].badge_center;
+    let badge_rect = (
+        badge.x - 37.0,
+        badge.y - 12.0,
+        badge.x + 37.0,
+        badge.y + 12.0,
+    );
+    for label in &placed {
+        assert!(
+            !rects_overlap(placed_label_rect(label), badge_rect),
+            "expanded trunk label {:?} overlaps trunk badge",
+            label.edge_id
+        );
+    }
+}
+
+#[test]
+fn crossing_connector_bridges_once_over_collapsed_trunk_and_three_times_when_expanded() {
+    let mut state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(140.0, 100.0),
+            FlowNode::new("b", 500.0, 0.0).size(140.0, 100.0),
+            FlowNode::new("c1", 290.0, -200.0).size(60.0, 60.0),
+            FlowNode::new("c2", 290.0, 250.0).size(60.0, 60.0),
+        ],
+        vec![
+            FlowEdge::new("t1", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .floating(true),
+            FlowEdge::new("t2", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .floating(true),
+            FlowEdge::new("t3", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .floating(true),
+            FlowEdge::new("cross", "c1", "c2")
+                .edge_type(EdgeType::Straight)
+                .floating(true),
+        ],
+    );
+    let trunk = detect_trunks(&state).remove(0);
+    assert_eq!(trunk.edge_ids.len(), 3);
+
+    let collapsed = resolve_edges(&state, None);
+    assert_eq!(collapsed.edges.len(), 2);
+    assert_eq!(collapsed.crossing_points.len(), 1);
+    assert_eq!(
+        collapsed
+            .edges
+            .iter()
+            .find(|edge| edge.edge_id == "t1")
+            .unwrap()
+            .bridge_count,
+        1
+    );
+    assert_eq!(
+        collapsed
+            .edges
+            .iter()
+            .find(|edge| edge.edge_id == "cross")
+            .unwrap()
+            .bridge_count,
+        0
+    );
+
+    assert!(state.toggle_trunk(trunk.id.clone()));
+    let expanded = resolve_edges(&state, None);
+    assert_eq!(expanded.edges.len(), 4);
+    assert_eq!(expanded.crossing_points.len(), 3);
+    for edge_id in ["t1", "t2", "t3"] {
+        let lane = expanded
+            .edges
+            .iter()
+            .find(|edge| edge.edge_id == edge_id)
+            .unwrap();
+        assert_eq!(lane.bridge_count, 1);
+    }
+    assert_eq!(
+        expanded
+            .edges
+            .iter()
+            .find(|edge| edge.edge_id == "cross")
+            .unwrap()
+            .bridge_count,
+        0
+    );
+    let mut points: Vec<(i32, i32)> = expanded
+        .crossing_points
+        .iter()
+        .map(|point| (point.0.round() as i32, point.1.round() as i32))
+        .collect();
+    points.sort();
+    points.dedup();
+    assert_eq!(points.len(), 3);
+    assert!(points.iter().all(|point| point.0 == 320));
+}
+
+#[test]
+fn manual_waypoints_and_named_port_edges_stay_out_of_shared_trunks() {
+    let mut node_a = FlowNode::new("a", 0.0, 0.0).size(120.0, 80.0);
+    node_a.handles = vec![HandleDef::source(HandlePosition::Right).id("out")];
+    let mut node_b = FlowNode::new("b", 400.0, 0.0).size(120.0, 80.0);
+    node_b.handles = vec![HandleDef::target(HandlePosition::Left).id("in")];
+    let state = FlowState::new(
+        vec![node_a, node_b],
+        vec![
+            FlowEdge::new("p1", "a", "b").edge_type(EdgeType::Straight),
+            FlowEdge::new("p2", "a", "b").edge_type(EdgeType::Straight),
+            FlowEdge::new("w1", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .waypoints(vec![FlowPoint::new(250.0, 100.0)]),
+            FlowEdge::new("h1", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .source_handle("out"),
+        ],
+    );
+    let trunks = detect_trunks(&state);
+    assert_eq!(trunks.len(), 1);
+    assert_eq!(trunks[0].edge_ids, vec!["p1", "p2"]);
+    assert!(!trunks[0].edge_ids.contains(&"w1".into()));
+    assert!(!trunks[0].edge_ids.contains(&"h1".into()));
+
+    let only_excluded = FlowState::new(
+        state.nodes.clone(),
+        vec![
+            FlowEdge::new("w1", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .waypoints(vec![FlowPoint::new(250.0, 100.0)]),
+            FlowEdge::new("w2", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .waypoints(vec![FlowPoint::new(250.0, 140.0)]),
+            FlowEdge::new("h1", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .source_handle("out"),
+            FlowEdge::new("h2", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .target_handle("in"),
+        ],
+    );
+    assert!(detect_trunks(&only_excluded).is_empty());
+}
+
+#[test]
+fn sketch_edge_hops_bridges_before_sketch_strokes_are_generated() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("h1", 0.0, 100.0).size(60.0, 40.0),
+            FlowNode::new("h2", 300.0, 100.0).size(60.0, 40.0),
+            FlowNode::new("v1", 150.0, 0.0).size(60.0, 60.0),
+            FlowNode::new("v2", 150.0, 300.0).size(60.0, 60.0),
+        ],
+        vec![
+            FlowEdge::new("horizontal", "h1", "h2")
+                .edge_type(EdgeType::Straight)
+                .sketch(true),
+            FlowEdge::new("vertical", "v1", "v2")
+                .edge_type(EdgeType::Straight)
+                .floating(true),
+        ],
+    );
+    let scene = resolve_edges(&state, None);
+    let horizontal = scene
+        .edges
+        .iter()
+        .find(|edge| edge.edge_id == "horizontal")
+        .unwrap();
+    assert_eq!(horizontal.bridge_count, 1);
+    let EdgeRoute::Sketch { markers, .. } = &horizontal.route else {
+        panic!("sketch edge should resolve to sketch strokes after bridge injection");
+    };
+    assert_eq!(markers[0].0, (60.0, 120.0));
+    assert_eq!(markers[1].0, (300.0, 120.0));
+}

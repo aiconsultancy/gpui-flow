@@ -18,6 +18,17 @@ pub type NodeId = SharedString;
 /// Unique identifier for an edge.
 pub type EdgeId = SharedString;
 
+/// Maximum number of expanded shared trunks persisted on a flow state.
+pub const MAX_EXPANDED_TRUNKS: usize = 256;
+
+/// Maximum accepted byte length of a shared trunk identifier.
+pub const MAX_TRUNK_ID_LEN: usize = 256;
+
+/// Whether `id` is a non-empty, bounded trunk identifier without control characters.
+pub fn is_valid_trunk_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= MAX_TRUNK_ID_LEN && !id.chars().any(char::is_control)
+}
+
 /// A 2D point in flow (graph) coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct FlowPoint {
@@ -2012,5 +2023,19 @@ mod tests {
         );
         assert!(serde_json::from_str::<EdgeLabelPlacement>(r#"{"t":0.5,"extra":1}"#).is_err());
         assert!(serde_json::from_str::<EdgeLabel>(r#"{"id":"x","text":"y","extra":1}"#).is_err());
+    }
+}
+#[cfg(test)]
+mod trunk_id_tests {
+    use super::*;
+
+    #[test]
+    fn trunk_id_validation_rejects_empty_oversized_and_control_characters() {
+        assert!(is_valid_trunk_id("trunk::a::b::right::left"));
+        assert!(!is_valid_trunk_id(""));
+        assert!(!is_valid_trunk_id("trunk\nid"));
+        assert!(!is_valid_trunk_id("trunk\u{7}id"));
+        assert!(is_valid_trunk_id(&"x".repeat(MAX_TRUNK_ID_LEN)));
+        assert!(!is_valid_trunk_id(&"x".repeat(MAX_TRUNK_ID_LEN + 1)));
     }
 }
