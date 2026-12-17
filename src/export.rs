@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use resvg::{tiny_skia, usvg};
 
 use crate::edges::{EdgeRoute, RouteBounds, sketch_stroke_widths, world_route};
-use crate::{FlowPoint, FlowState, MarkerType, NodeShape};
+use crate::{EdgeLabelTarget, FlowPoint, FlowState, MarkerType, NodeShape};
 
 impl FlowState {
     /// Export a standalone SVG of the document. Custom GPUI widgets are represented by
@@ -45,6 +45,7 @@ impl FlowState {
             (0xf8fafc, 0xcbd5e1, 0xffffff, 0xcbd5e1, 0x0f172a, 0x64748b)
         };
         let (background, _, _) = self.paper.resolve_colors(default_bg, default_grid);
+        let placed_labels = crate::edges::layout_edge_labels(self);
         let mut bounds: Option<RouteBounds> = None;
         let mut paths = String::new();
         let mut labels = String::new();
@@ -103,15 +104,30 @@ impl FlowState {
             write_marker(&mut edge_paths, edge.marker_start, start, color);
             write_marker(&mut edge_paths, edge.marker_end, end, color);
             let _ = writeln!(paths, r##"<g data-edge-id="{edge_attr}">{edge_paths}</g>"##);
-            if let Some(label) = &edge.label {
-                let (x, y) = route.label_position();
-                let _ = write!(
-                    labels,
-                    r##"<g data-edge-id="{edge_attr}" data-edge-label="1"><text x="{x}" y="{y}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="service">{}</text><text x="{x}" y="{y}" fill="#{text:06x}" data-detail="service">{}</text></g>"##,
-                    escape(label),
-                    escape(label)
-                );
-            }
+        }
+        for placed in &placed_labels {
+            let (w, h) = placed.size;
+            let cx = placed.center.x;
+            let cy = placed.center.y;
+            include_bounds(
+                &mut bounds,
+                RouteBounds {
+                    min_x: cx - w * 0.5,
+                    min_y: cy - h * 0.5,
+                    max_x: cx + w * 0.5,
+                    max_y: cy + h * 0.5,
+                },
+            );
+            let edge_attr = escape(placed.edge_id.as_ref());
+            let label_attr = match &placed.target {
+                EdgeLabelTarget::Primary => "primary".to_string(),
+                EdgeLabelTarget::Extra(id) => escape(id.as_ref()),
+            };
+            let label_text = escape(&placed.text);
+            let _ = write!(
+                labels,
+                r##"<g data-edge-id="{edge_attr}" data-edge-label="1" data-label-id="{label_attr}"><text x="{cx}" y="{cy}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="service">{label_text}</text><text x="{cx}" y="{cy}" fill="#{text:06x}" data-detail="service">{label_text}</text></g>"##
+            );
         }
         let mut nodes: Vec<_> = self.nodes.iter().filter(|node| !node.hidden).collect();
         nodes.sort_by_key(|node| node.z_index);
@@ -306,7 +322,7 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EdgeType, FlowEdge, FlowNode, Paper, PaperPattern, PaperTone};
+    use crate::{EdgeLabel, EdgeType, FlowEdge, FlowNode, Paper, PaperPattern, PaperTone};
 
     #[test]
     fn vector_and_raster_export_preserve_shape_labels_and_route() {
@@ -521,13 +537,79 @@ mod tests {
                 "route group should carry escaped data-edge-id"
             );
             assert_eq!(
-                svg.matches(r##"<g data-edge-id="edge &amp; &lt;id&gt;" data-edge-label="1">"##)
-                    .count(),
+                svg.matches(
+                    r##"<g data-edge-id="edge &amp; &lt;id&gt;" data-edge-label="1" data-label-id="primary">"##,
+                )
+                .count(),
                 1,
                 "label group should carry escaped data-edge-id and data-edge-label"
             );
             assert_eq!(svg.matches(r#"data-detail="service""#).count(), 2);
             assert!(svg.contains("RPC &lt;call&gt;"));
+        }
+    }
+
+    #[test]
+    fn export_svg_emits_all_connector_labels_without_overlap() {
+        let source = FlowNode::new("source", 0.0, 0.0).size(100.0, 50.0);
+        let target = FlowNode::new("target", 700.0, 0.0).size(100.0, 50.0);
+        let edge = FlowEdge::new("edge", "source", "target")
+            .edge_type(EdgeType::Straight)
+            .label("Primary")
+            .extra_labels(vec![
+                EdgeLabel::new("lbl-1", "1:N", 0.5),
+                EdgeLabel::new("lbl-2", "proto <x>", 0.5),
+            ]);
+        let state = FlowState::new(vec![source, target], vec![edge]);
+        let placed = crate::edges::layout_edge_labels(&state);
+        assert_eq!(placed.len(), 3);
+        let svg = state.export_svg(false);
+        assert_eq!(svg.matches(r#"data-edge-label="1""#).count(), 3);
+        assert_eq!(svg.matches(r#"data-label-id="primary""#).count(), 1);
+        assert_eq!(svg.matches(r#"data-label-id="lbl-1""#).count(), 1);
+        assert_eq!(svg.matches(r#"data-label-id="lbl-2""#).count(), 1);
+        assert_eq!(svg.matches(r#"data-detail="service""#).count(), 6);
+        assert!(svg.contains("Primary"));
+        assert!(svg.contains("proto &lt;x&gt;"));
+
+        let groups: Vec<&str> = svg
+            .split("<g ")
+            .skip(1)
+            .filter_map(|chunk| chunk.split("</g>").next())
+            .filter(|group| group.contains(r#"data-edge-label="1""#))
+            .collect();
+        assert_eq!(groups.len(), 3);
+        fn attr(text: &str, name: &str) -> f32 {
+            let needle = format!(r#"{name}=""#);
+            let start = text.find(&needle).unwrap() + needle.len();
+            let rest = &text[start..];
+            let end = rest.find('"').unwrap();
+            rest[..end].parse().unwrap()
+        }
+        let mut rects = Vec::new();
+        for (group, placed) in groups.iter().zip(&placed) {
+            let text_start = group.find("<text ").unwrap();
+            let first_text = &group[text_start..];
+            let x = attr(first_text, "x");
+            let y = attr(first_text, "y");
+            assert_eq!(x, placed.center.x);
+            assert_eq!(y, placed.center.y);
+            rects.push((
+                x - placed.size.0 * 0.5,
+                y - placed.size.1 * 0.5,
+                x + placed.size.0 * 0.5,
+                y + placed.size.1 * 0.5,
+            ));
+        }
+        for (index, rect) in rects.iter().enumerate() {
+            for other in &rects[index + 1..] {
+                let overlaps =
+                    rect.0 < other.2 && rect.2 > other.0 && rect.1 < other.3 && rect.3 > other.1;
+                assert!(
+                    !overlaps,
+                    "exported label rects overlap: {rect:?} {other:?}"
+                );
+            }
         }
     }
 }

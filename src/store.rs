@@ -2408,6 +2408,188 @@ mod remediation_tests {
         }
         assert!(temp_state.viewport_transition.is_none());
     }
+
+    #[test]
+    fn edge_label_apis_edit_placement_text_and_extra_labels_with_undo() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("b", 300.0, 0.0).size(100.0, 50.0),
+            ],
+            vec![FlowEdge::new("e", "a", "b").label("Old")],
+        );
+        assert_eq!(FlowState::next_edge_label_t(&state.edges[0]), 0.22);
+        assert_eq!(state.add_edge_extra_label("missing", "x", 0.5), None);
+        let first = state.add_edge_extra_label("e", "many", 0.22).unwrap();
+        assert_eq!(first.as_ref(), "lbl-1");
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.edges[0].extra_labels[0].t, 0.22);
+        let second = state.add_edge_extra_label("e", "card", 2.0).unwrap();
+        assert_eq!(second.as_ref(), "lbl-2");
+        assert_eq!(state.edges[0].extra_labels[1].t, 0.95);
+        assert_eq!(state.undo_depth(), 2);
+        let projected = FlowEdge::new("x", "a", "b").label("P").extra_labels(vec![
+            EdgeLabel::new("a", "x", 0.22),
+            EdgeLabel::new("b", "y", 0.95),
+        ]);
+        assert_eq!(FlowState::next_edge_label_t(&projected), 0.78);
+
+        let placement = EdgeLabelPlacement {
+            t: 0.3,
+            offset_x: 40.0,
+            offset_y: -12.0,
+        };
+        assert!(state.set_edge_label_placement("e", &EdgeLabelTarget::Primary, placement));
+        assert_eq!(state.edges[0].label_placement, Some(placement));
+        assert!(!state.set_edge_label_placement("e", &EdgeLabelTarget::Primary, placement));
+        assert!(!state.set_edge_label_placement(
+            "e",
+            &EdgeLabelTarget::Primary,
+            EdgeLabelPlacement {
+                t: 2.0,
+                ..Default::default()
+            }
+        ));
+        let depth = state.undo_depth();
+        assert!(state.set_edge_label_text("e", &EdgeLabelTarget::Primary, Some("New".into())));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(!state.set_edge_label_text("e", &EdgeLabelTarget::Primary, Some("New".into())));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert_eq!(state.edges[0].label.as_deref(), Some("New"));
+        assert_eq!(state.edges[0].label_placement, Some(placement));
+
+        let extra_target = EdgeLabelTarget::Extra(first.clone());
+        assert!(state.set_edge_label_text("e", &extra_target, Some("1:N".into())));
+        assert_eq!(state.edges[0].extra_labels[0].text.as_ref(), "1:N");
+        assert!(state.set_edge_label_placement("e", &extra_target, placement));
+        assert_eq!(state.edges[0].extra_labels[0].offset_x, 40.0);
+        assert!(!state.set_edge_label_placement("e", &extra_target, placement));
+
+        let before_clear = state.undo_depth();
+        assert!(state.set_edge_label_text("e", &EdgeLabelTarget::Primary, None));
+        assert_eq!(state.edges[0].label, None);
+        assert_eq!(state.edges[0].label_placement, None);
+        assert_eq!(state.undo_depth(), before_clear + 1);
+        assert!(!state.set_edge_label_text("e", &EdgeLabelTarget::Primary, None));
+        assert!(state.undo());
+        assert_eq!(state.edges[0].label.as_deref(), Some("New"));
+        assert_eq!(state.edges[0].label_placement, Some(placement));
+        assert!(state.redo());
+        assert_eq!(state.edges[0].label, None);
+        assert!(state.undo());
+
+        let before_remove = state.undo_depth();
+        assert!(state.set_edge_label_text("e", &extra_target, None));
+        assert_eq!(state.edges[0].extra_labels.len(), 1);
+        assert_eq!(state.undo_depth(), before_remove + 1);
+        assert!(!state.set_edge_label_text("e", &extra_target, None));
+        assert!(state.undo());
+        assert_eq!(state.edges[0].extra_labels.len(), 2);
+
+        for _ in 0..3 {
+            assert!(state.add_edge_extra_label("e", "x", 0.5).is_some());
+        }
+        assert_eq!(state.edges[0].extra_labels.len(), MAX_EDGE_EXTRA_LABELS);
+        let depth = state.undo_depth();
+        assert_eq!(state.add_edge_extra_label("e", "overflow", 0.5), None);
+        assert_eq!(state.undo_depth(), depth);
+
+        state.interactive = false;
+        assert_eq!(state.add_edge_extra_label("e", "x", 0.5), None);
+        assert!(!state.set_edge_label_text("e", &EdgeLabelTarget::Primary, Some("X".into())));
+        assert!(!state.set_edge_label_placement("e", &extra_target, placement));
+        state.interactive = true;
+    }
+
+    #[test]
+    fn label_drag_gesture_records_one_undo_and_cancels_cleanly() {
+        let placement_a = EdgeLabelPlacement {
+            t: 0.3,
+            offset_x: 12.0,
+            offset_y: 0.0,
+        };
+        let placement_b = EdgeLabelPlacement {
+            t: 0.7,
+            offset_x: 25.0,
+            offset_y: 4.0,
+        };
+        let mut state = FlowState::new(
+            nodes(),
+            vec![
+                FlowEdge::new("e", "a", "b")
+                    .label("L")
+                    .label_placement(placement_a)
+                    .extra_labels(vec![EdgeLabel::new("lbl-1", "E", 0.4)]),
+            ],
+        );
+        state.begin_gesture();
+        state.label_drag = Some(LabelDragState {
+            edge_id: "e".into(),
+            target: EdgeLabelTarget::Primary,
+            grab_offset: FlowPoint::new(2.0, -3.0),
+        });
+        assert!(state.cancel_active_gesture());
+        assert!(state.label_drag.is_none());
+        assert_eq!(state.undo_depth(), 0);
+        assert_eq!(state.edges[0].label_placement, Some(placement_a));
+
+        state.begin_gesture();
+        state.label_drag = Some(LabelDragState {
+            edge_id: "e".into(),
+            target: EdgeLabelTarget::Primary,
+            grab_offset: FlowPoint::new(2.0, -3.0),
+        });
+        state.record_gesture_change();
+        state.edges[0].label_placement = Some(placement_b);
+        state.record_gesture_change();
+        state.label_drag = None;
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.edges[0].label_placement, Some(placement_b));
+        assert!(state.undo());
+        assert_eq!(state.edges[0].label_placement, Some(placement_a));
+        assert!(state.redo());
+        assert_eq!(state.edges[0].label_placement, Some(placement_b));
+
+        let extra_target = EdgeLabelTarget::Extra("lbl-1".into());
+        state.begin_gesture();
+        state.label_drag = Some(LabelDragState {
+            edge_id: "e".into(),
+            target: extra_target.clone(),
+            grab_offset: FlowPoint::new(0.0, 0.0),
+        });
+        state.record_gesture_change();
+        state.edges[0].extra_labels[0].offset_x = 42.0;
+        assert!(state.cancel_active_gesture());
+        assert!(state.label_drag.is_none());
+        assert_eq!(state.edges[0].extra_labels[0].offset_x, 0.0);
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.redo_depth(), 0);
+
+        state.begin_gesture();
+        state.label_drag = Some(LabelDragState {
+            edge_id: "e".into(),
+            target: extra_target,
+            grab_offset: FlowPoint::new(0.0, 0.0),
+        });
+        state.record_gesture_change();
+        state.edges[0].extra_labels[0].t = 0.6;
+        state.edges[0].extra_labels[0].offset_x = 18.0;
+        state.label_drag = None;
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 2);
+        assert!(state.undo());
+        assert_eq!(state.edges[0].extra_labels[0].t, 0.4);
+        assert_eq!(state.edges[0].extra_labels[0].offset_x, 0.0);
+
+        state.label_drag = Some(LabelDragState {
+            edge_id: "e".into(),
+            target: EdgeLabelTarget::Primary,
+            grab_offset: FlowPoint::new(0.0, 0.0),
+        });
+        state.cancel_gestures();
+        assert!(state.label_drag.is_none());
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -2459,6 +2641,7 @@ pub struct FlowState {
     pub drag_state: Option<DragState>,
     pub resize_state: Option<ResizeState>,
     pub waypoint_drag: Option<WaypointDragState>,
+    pub label_drag: Option<LabelDragState>,
     pub pan_drag: Option<PanDragState>,
     pub connecting: Option<ConnectionDraft>,
     pub selection_box: Option<SelectionBox>,
@@ -2577,6 +2760,7 @@ impl FlowState {
             drag_state: None,
             resize_state: None,
             waypoint_drag: None,
+            label_drag: None,
             pan_drag: None,
             connecting: None,
             selection_box: None,
@@ -2731,6 +2915,7 @@ impl FlowState {
         self.drag_state = None;
         self.resize_state = None;
         self.waypoint_drag = None;
+        self.label_drag = None;
         self.pan_drag = None;
         self.connecting = None;
         self.selection_box = None;
@@ -2942,6 +3127,9 @@ impl FlowState {
                     .any(|(before, after)| {
                         before.id != after.id
                             || before.waypoints != after.waypoints
+                            || before.label != after.label
+                            || before.label_placement != after.label_placement
+                            || before.extra_labels != after.extra_labels
                             || before.source != after.source
                             || before.target != after.target
                             || before.source_handle != after.source_handle
@@ -2960,6 +3148,7 @@ impl FlowState {
         let active = self.drag_state.is_some()
             || self.resize_state.is_some()
             || self.waypoint_drag.is_some()
+            || self.label_drag.is_some()
             || self.connecting.is_some()
             || self.pan_drag.is_some()
             || self.selection_box.is_some()
@@ -4026,6 +4215,169 @@ impl FlowState {
     /// Update the midpoint label of an edge by id.
     pub fn set_edge_label(&mut self, id: &EdgeId, label: Option<SharedString>) -> bool {
         self.edit_edge(id, |edge| edge.label = label)
+    }
+
+    /// Pick a free position along an edge for a newly added extra label.
+    pub fn next_edge_label_t(edge: &FlowEdge) -> f32 {
+        let mut existing: Vec<f32> = Vec::new();
+        if edge.label.is_some() {
+            existing.push(edge.label_placement.map_or(0.5, |placement| placement.t));
+        }
+        existing.extend(edge.extra_labels.iter().map(|label| label.t));
+        [0.22, 0.78, 0.36, 0.64, 0.5]
+            .into_iter()
+            .find(|slot| existing.iter().all(|t| (t - slot).abs() >= 0.10))
+            .unwrap_or(0.5)
+    }
+
+    /// Add an additional positioned label to a connector, returning its generated id.
+    pub fn add_edge_extra_label(
+        &mut self,
+        edge_id: &str,
+        text: impl Into<SharedString>,
+        t: f32,
+    ) -> Option<SharedString> {
+        if !self.interactive {
+            return None;
+        }
+        let text = text.into();
+        let edge = self.edges.iter().find(|edge| edge.id.as_ref() == edge_id)?;
+        if edge.extra_labels.len() >= MAX_EDGE_EXTRA_LABELS {
+            return None;
+        }
+        let mut index = 1usize;
+        let id = loop {
+            let candidate = format!("lbl-{index}");
+            if !edge
+                .extra_labels
+                .iter()
+                .any(|label| label.id.as_ref() == candidate)
+            {
+                break candidate;
+            }
+            index += 1;
+        };
+        self.push_undo();
+        let id: SharedString = id.into();
+        if let Some(edge) = self
+            .edges
+            .iter_mut()
+            .find(|edge| edge.id.as_ref() == edge_id)
+        {
+            edge.extra_labels
+                .push(EdgeLabel::new(id.clone(), text, t.clamp(0.05, 0.95)));
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    /// Update or clear the text of a connector label. Returns true when changed.
+    pub fn set_edge_label_text(
+        &mut self,
+        edge_id: &str,
+        target: &EdgeLabelTarget,
+        text: Option<SharedString>,
+    ) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let next = text.filter(|text| !text.trim().is_empty());
+        let Some(edge) = self.edges.iter().find(|edge| edge.id.as_ref() == edge_id) else {
+            return false;
+        };
+        let changed = match target {
+            EdgeLabelTarget::Primary => {
+                edge.label != next || (next.is_none() && edge.label_placement.is_some())
+            }
+            EdgeLabelTarget::Extra(id) => {
+                let Some(extra) = edge.extra_labels.iter().find(|extra| extra.id == *id) else {
+                    return false;
+                };
+                match &next {
+                    Some(next) => extra.text != *next,
+                    None => true,
+                }
+            }
+        };
+        if !changed {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self
+            .edges
+            .iter_mut()
+            .find(|edge| edge.id.as_ref() == edge_id)
+        {
+            match target {
+                EdgeLabelTarget::Primary => {
+                    edge.label = next;
+                    if edge.label.is_none() {
+                        edge.label_placement = None;
+                    }
+                }
+                EdgeLabelTarget::Extra(id) => {
+                    if let Some(next) = next {
+                        if let Some(extra) =
+                            edge.extra_labels.iter_mut().find(|extra| extra.id == *id)
+                        {
+                            extra.text = next;
+                        }
+                    } else {
+                        edge.extra_labels.retain(|extra| extra.id != *id);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Update the persisted placement of a connector label. Returns true when changed.
+    pub fn set_edge_label_placement(
+        &mut self,
+        edge_id: &str,
+        target: &EdgeLabelTarget,
+        placement: EdgeLabelPlacement,
+    ) -> bool {
+        if !self.interactive || !placement.is_valid() {
+            return false;
+        }
+        let Some(edge) = self.edges.iter().find(|edge| edge.id.as_ref() == edge_id) else {
+            return false;
+        };
+        let changed = match target {
+            EdgeLabelTarget::Primary => edge.label_placement != Some(placement),
+            EdgeLabelTarget::Extra(id) => {
+                let Some(extra) = edge.extra_labels.iter().find(|extra| extra.id == *id) else {
+                    return false;
+                };
+                extra.t != placement.t
+                    || extra.offset_x != placement.offset_x
+                    || extra.offset_y != placement.offset_y
+            }
+        };
+        if !changed {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self
+            .edges
+            .iter_mut()
+            .find(|edge| edge.id.as_ref() == edge_id)
+        {
+            match target {
+                EdgeLabelTarget::Primary => edge.label_placement = Some(placement),
+                EdgeLabelTarget::Extra(id) => {
+                    if let Some(extra) = edge.extra_labels.iter_mut().find(|extra| extra.id == *id)
+                    {
+                        extra.t = placement.t;
+                        extra.offset_x = placement.offset_x;
+                        extra.offset_y = placement.offset_y;
+                    }
+                }
+            }
+        }
+        true
     }
 
     /// Nudge all selected draggable nodes (and their transitive Subflow

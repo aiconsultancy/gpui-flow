@@ -623,6 +623,85 @@ pub enum MarkerType {
     Diamond,
 }
 
+/// Maximum number of additional labels allowed on one connector.
+pub const MAX_EDGE_EXTRA_LABELS: usize = 5;
+
+fn is_zero_offset(v: &f32) -> bool {
+    *v == 0.0
+}
+
+fn default_label_t() -> f32 {
+    0.5
+}
+
+/// Optional persisted placement for a connector label along its route.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeLabelPlacement {
+    pub t: f32,
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub offset_x: f32,
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub offset_y: f32,
+}
+
+impl Default for EdgeLabelPlacement {
+    fn default() -> Self {
+        Self {
+            t: 0.5,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        }
+    }
+}
+
+impl EdgeLabelPlacement {
+    pub fn is_valid(&self) -> bool {
+        self.t.is_finite()
+            && (0.0..=1.0).contains(&self.t)
+            && self.offset_x.is_finite()
+            && self.offset_y.is_finite()
+            && self.offset_x.abs() <= 400.0
+            && self.offset_y.abs() <= 400.0
+    }
+}
+
+/// Additional positioned label on a connector (e.g. cardinality, protocol, role).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeLabel {
+    pub id: SharedString,
+    pub text: SharedString,
+    #[serde(default = "default_label_t")]
+    pub t: f32,
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub offset_x: f32,
+    #[serde(default, skip_serializing_if = "is_zero_offset")]
+    pub offset_y: f32,
+}
+
+impl EdgeLabel {
+    pub fn new(id: impl Into<SharedString>, text: impl Into<SharedString>, t: f32) -> Self {
+        Self {
+            id: id.into(),
+            text: text.into(),
+            t,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.id.is_empty()
+            && EdgeLabelPlacement {
+                t: self.t,
+                offset_x: self.offset_x,
+                offset_y: self.offset_y,
+            }
+            .is_valid()
+    }
+}
+
 /// An edge connecting two nodes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowEdge {
@@ -649,6 +728,12 @@ pub struct FlowEdge {
     pub floating: bool,
     /// Optional label displayed at the edge midpoint.
     pub label: Option<SharedString>,
+    /// Optional persisted placement for the primary label along the route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label_placement: Option<EdgeLabelPlacement>,
+    /// Additional positioned labels on this connector.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_labels: Vec<EdgeLabel>,
     /// Custom edge color as 0xRRGGBB. If None, uses the default.
     pub color: Option<u32>,
     /// Custom stroke width. If None, uses default (2.0).
@@ -686,6 +771,8 @@ impl FlowEdge {
             sketch: false,
             floating: false,
             label: None,
+            label_placement: None,
+            extra_labels: Vec::new(),
             color: None,
             stroke_width: None,
             marker_start: MarkerType::None,
@@ -697,6 +784,16 @@ impl FlowEdge {
 
     pub fn label(mut self, label: impl Into<SharedString>) -> Self {
         self.label = Some(label.into());
+        self
+    }
+
+    pub fn label_placement(mut self, placement: EdgeLabelPlacement) -> Self {
+        self.label_placement = Some(placement);
+        self
+    }
+
+    pub fn extra_labels(mut self, labels: Vec<EdgeLabel>) -> Self {
+        self.extra_labels = labels;
         self
     }
 
@@ -776,6 +873,21 @@ impl FlowEdge {
 pub struct WaypointDragState {
     pub edge_id: EdgeId,
     pub index: usize,
+}
+
+/// Identifies one of the labels rendered on a connector.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EdgeLabelTarget {
+    Primary,
+    Extra(SharedString),
+}
+
+/// Active drag state for a positioned connector label.
+#[derive(Debug, Clone)]
+pub struct LabelDragState {
+    pub edge_id: EdgeId,
+    pub target: EdgeLabelTarget,
+    pub grab_offset: FlowPoint,
 }
 
 /// Viewport state: pan offset and zoom level.
@@ -1823,5 +1935,82 @@ mod tests {
             let decoded: SemanticZoom = serde_json::from_str(&json).unwrap();
             assert_eq!(decoded, mode);
         }
+    }
+
+    #[test]
+    fn edge_label_placement_and_extra_labels_omit_defaults_and_round_trip() {
+        let edge = FlowEdge::new("e", "a", "b");
+        assert_eq!(edge.label_placement, None);
+        assert!(edge.extra_labels.is_empty());
+        let default_json = serde_json::to_string(&edge).unwrap();
+        assert!(!default_json.contains("label_placement"));
+        assert!(!default_json.contains("extra_labels"));
+        let decoded: FlowEdge = serde_json::from_str(&default_json).unwrap();
+        assert_eq!(decoded, edge);
+
+        assert_eq!(
+            EdgeLabelPlacement::default(),
+            EdgeLabelPlacement {
+                t: 0.5,
+                offset_x: 0.0,
+                offset_y: 0.0,
+            }
+        );
+        assert!(EdgeLabelPlacement::default().is_valid());
+        for invalid in [
+            EdgeLabelPlacement {
+                t: f32::NAN,
+                ..Default::default()
+            },
+            EdgeLabelPlacement {
+                t: 1.01,
+                ..Default::default()
+            },
+            EdgeLabelPlacement {
+                t: 0.5,
+                offset_x: 401.0,
+                offset_y: 0.0,
+            },
+            EdgeLabelPlacement {
+                t: 0.5,
+                offset_x: 0.0,
+                offset_y: f32::INFINITY,
+            },
+        ] {
+            assert!(!invalid.is_valid());
+        }
+
+        let extra = EdgeLabel::new("lbl-1", "1:N", 0.3);
+        assert!(extra.is_valid());
+        assert_eq!(extra.offset_x, 0.0);
+        assert_eq!(extra.offset_y, 0.0);
+        assert!(!EdgeLabel::new("", "x", 0.5).is_valid());
+        assert!(!EdgeLabel::new("lbl-2", "x", 2.0).is_valid());
+
+        let populated = edge
+            .label("RPC")
+            .label_placement(EdgeLabelPlacement {
+                t: 0.25,
+                offset_x: 12.0,
+                offset_y: -4.0,
+            })
+            .extra_labels(vec![extra.clone()]);
+        let json = serde_json::to_string(&populated).unwrap();
+        assert!(json.contains("label_placement"));
+        assert!(json.contains("extra_labels"));
+        let decoded: FlowEdge = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, populated);
+        assert_eq!(decoded.extra_labels, vec![extra]);
+
+        let decoded_label: EdgeLabel = serde_json::from_str(r#"{"id":"x","text":"y"}"#).unwrap();
+        assert_eq!(decoded_label.t, 0.5);
+        assert_eq!((decoded_label.offset_x, decoded_label.offset_y), (0.0, 0.0));
+        assert!(
+            !serde_json::to_string(&decoded_label)
+                .unwrap()
+                .contains("offset_x")
+        );
+        assert!(serde_json::from_str::<EdgeLabelPlacement>(r#"{"t":0.5,"extra":1}"#).is_err());
+        assert!(serde_json::from_str::<EdgeLabel>(r#"{"id":"x","text":"y","extra":1}"#).is_err());
     }
 }

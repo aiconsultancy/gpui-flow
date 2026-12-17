@@ -19,6 +19,7 @@ type EdgeToolbarFn =
 type ContextMenuFn =
     Box<dyn Fn(&ContextMenuState, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement>;
 type ViewportPortalFn = Box<dyn Fn(&Viewport, &mut Window, &mut App) -> AnyElement>;
+type EdgeLabelDoubleClickFn = Box<dyn Fn(&EdgeId, &EdgeLabelTarget, &mut Window, &mut App)>;
 type ConnectionCallback = Rc<dyn Fn(&Connection, &EdgeId, &mut FlowState)>;
 
 #[derive(Clone, Default)]
@@ -191,6 +192,8 @@ pub struct FlowGraph {
     node_toolbar_renderer: Option<NodeToolbarFn>,
     /// Optional floating toolbar rendered above a single selected edge midpoint (React Flow EdgeToolbar).
     edge_toolbar_renderer: Option<EdgeToolbarFn>,
+    /// Called when a connector label is double-clicked.
+    on_edge_label_double_click: Option<Rc<EdgeLabelDoubleClickFn>>,
     /// Optional right-click context menu renderer for nodes and canvas background.
     context_menu_renderer: Option<ContextMenuFn>,
     /// Optional flow-coordinate overlay portal rendered on top of the canvas (React Flow ViewportPortal).
@@ -244,6 +247,7 @@ impl FlowGraph {
             default_renderer: None,
             node_toolbar_renderer: None,
             edge_toolbar_renderer: None,
+            on_edge_label_double_click: None,
             context_menu_renderer: None,
             viewport_portal_renderer: None,
             connections: ConnectionCallbacks::default(),
@@ -309,6 +313,15 @@ impl FlowGraph {
         renderer: impl Fn(&FlowEdge, &Entity<FlowState>, &mut Window, &mut App) -> AnyElement + 'static,
     ) -> Self {
         self.edge_toolbar_renderer = Some(Box::new(renderer));
+        self
+    }
+
+    /// Called when a connector label is double-clicked.
+    pub fn on_edge_label_double_click(
+        mut self,
+        f: impl Fn(&EdgeId, &EdgeLabelTarget, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_edge_label_double_click = Some(Rc::new(Box::new(f)));
         self
     }
 
@@ -1492,6 +1505,7 @@ impl Render for FlowGraph {
                     .filter(|n| n.z_index >= 0)
                     .map(|node| crate::overlay::node_rect(node, &viewport, 10.0)),
             );
+            let placed_labels = edges::layout_edge_labels(state);
             // Edge labels & reconnectable endpoint handles for selected edges
             let bg = bg_color;
             let mut edge_label_elements: Vec<AnyElement> = Vec::new();
@@ -1507,136 +1521,6 @@ impl Render for FlowGraph {
             for edge in &state.edges {
                 if edge.hidden {
                     continue;
-                }
-                let edge_focused =
-                    state.focused_element.as_ref() == Some(&FocusedElement::Edge(edge.id.clone()));
-                let hovered = self.hovered_edge.borrow().as_ref() == Some(&edge.id);
-                let edge_matched = search_active && search.matches_edge(&edge.id);
-                let edge_active = search_active && search.is_active_edge(&edge.id);
-                let show_label = detail_level != DetailLevel::System
-                    || edge.selected
-                    || hovered
-                    || edge_focused
-                    || edge_matched;
-                if show_label && let Some(ref label) = edge.label {
-                    let label = SharedString::from(label.replace('\n', " "));
-                    let width = window
-                        .text_system()
-                        .shape_line(
-                            label.clone(),
-                            px(12.0),
-                            &[window.text_style().to_run(label.len())],
-                            None,
-                        )
-                        .width
-                        .as_f32()
-                        + 20.0
-                        + if edge.color.is_some() { 14.0 } else { 0.0 };
-                    let size = (width, 24.0);
-                    let placement = edges::label_rect(state, edge, size, &obstacles);
-                    let placement = placement.or_else(|| {
-                        if !hovered && !edge_focused {
-                            return None;
-                        }
-                        let point = edges::compute_edge_label_position(state, edge)?;
-                        let anchor = crate::overlay::Rect::centered(point, (0.0, 0.0));
-                        let (x, y) = crate::overlay::toolbar_position(
-                            anchor,
-                            size,
-                            (win_w, win_h),
-                            &obstacles,
-                        );
-                        Some(crate::overlay::Rect {
-                            x,
-                            y,
-                            w: width,
-                            h: 24.0,
-                        })
-                    });
-                    if let Some(placement) = placement {
-                        obstacles.push(placement);
-                        let pill = div()
-                            .id(SharedString::from(format!("edge-label-{}", edge.id)))
-                            .role(gpui::Role::Group)
-                            .aria_label(SharedString::from(format!(
-                                "Edge from {} to {}{}",
-                                edge.source,
-                                edge.target,
-                                edge.label
-                                    .as_ref()
-                                    .map_or(String::new(), |label| format!(": {label}"))
-                            )))
-                            .when(
-                                state.focused_element.as_ref()
-                                    == Some(&FocusedElement::Edge(edge.id.clone())),
-                                |element| element.aria_active_descendant(),
-                            )
-                            .absolute()
-                            .left(px(placement.x))
-                            .opacity({
-                                let mut opacity = trace
-                                    .as_ref()
-                                    .filter(|path| !path.edges.contains(&edge.id))
-                                    .map_or(1.0, |path| 1.0 - 0.7 * path.strength);
-                                if search_active && !edge_matched {
-                                    opacity = opacity.min(0.24);
-                                }
-                                if let Some(ref isolated) = isolated_layer {
-                                    let source_isolated = state
-                                        .resolved_endpoint_id(&edge.source)
-                                        .is_some_and(|id| isolated.contains(&id));
-                                    let target_isolated = state
-                                        .resolved_endpoint_id(&edge.target)
-                                        .is_some_and(|id| isolated.contains(&id));
-                                    match (source_isolated, target_isolated) {
-                                        (false, false) => opacity = opacity.min(0.18),
-                                        (true, false) | (false, true) => {
-                                            opacity = opacity.min(0.65);
-                                        }
-                                        (true, true) => {}
-                                    }
-                                }
-                                opacity
-                            })
-                            .top(px(placement.y))
-                            .w(px(width))
-                            .h(px(24.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .bg(gpui::rgb(bg))
-                            .border_1()
-                            .border_color(gpui::rgb(if search_active && edge_active {
-                                0x2563eb
-                            } else if search_active && edge_matched {
-                                0xf59e0b
-                            } else if edge.selected {
-                                0x3b82f6
-                            } else {
-                                self.node_border_color
-                            }))
-                            .rounded_sm()
-                            .text_size(px(12.0))
-                            .line_height(px(16.0))
-                            .whitespace_nowrap()
-                            .text_color(gpui::rgb(readable_ink(bg)))
-                            .when_some(edge.color, |pill, color| {
-                                pill.child(
-                                    div()
-                                        .size(px(8.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(gpui::rgb(color))
-                                        .border_1()
-                                        .border_color(gpui::rgb(self.node_border_color)),
-                                )
-                            })
-                            .child(label);
-
-                        edge_label_elements.push(pill.into_any_element());
-                    }
                 }
                 if edge.selected
                     && !is_connecting
@@ -1665,6 +1549,190 @@ impl Render for FlowGraph {
                         src_pt,
                     ));
                 }
+            }
+
+            for placed in &placed_labels {
+                let Some(edge) = state.edges.iter().find(|edge| edge.id == placed.edge_id) else {
+                    continue;
+                };
+                if edge.hidden {
+                    continue;
+                }
+                let edge_focused =
+                    state.focused_element.as_ref() == Some(&FocusedElement::Edge(edge.id.clone()));
+                let hovered = self.hovered_edge.borrow().as_ref() == Some(&edge.id);
+                let edge_matched = search_active && search.matches_edge(&edge.id);
+                let edge_active = search_active && search.is_active_edge(&edge.id);
+                let show_label = detail_level != DetailLevel::System
+                    || edge.selected
+                    || hovered
+                    || edge_focused
+                    || edge_matched;
+                if !show_label {
+                    continue;
+                }
+                let label = SharedString::from(placed.text.replace('\n', " "));
+                let width = window
+                    .text_system()
+                    .shape_line(
+                        label.clone(),
+                        px(12.0),
+                        &[window.text_style().to_run(label.len())],
+                        None,
+                    )
+                    .width
+                    .as_f32()
+                    + 20.0
+                    + if edge.color.is_some() { 14.0 } else { 0.0 };
+                let (sx, sy) = viewport.flow_to_screen(placed.center);
+                obstacles.push(crate::overlay::Rect::centered(
+                    (sx, sy),
+                    (width + 12.0, 32.0),
+                ));
+                let x = sx - width * 0.5;
+                let y = sy - 12.0;
+                let dragging_this = state.label_drag.as_ref().is_some_and(|drag| {
+                    drag.edge_id == placed.edge_id && drag.target == placed.target
+                });
+                let interactive = state.interactive;
+                let node_border = self.node_border_color;
+                let element_id = match &placed.target {
+                    EdgeLabelTarget::Primary => format!("edge-label-{}", placed.edge_id),
+                    EdgeLabelTarget::Extra(id) => format!("edge-label-{}-{id}", placed.edge_id),
+                };
+                let state_ref = self.state.clone();
+                let origin_ref = self.canvas_origin.clone();
+                let double_click = self.on_edge_label_double_click.clone();
+                let click_edge_id = placed.edge_id.clone();
+                let click_target = placed.target.clone();
+                let click_center = placed.center;
+                let half_w = (placed.size.0 * 0.5).clamp(12.0, 120.0);
+                let half_h = (placed.size.1 * 0.5).clamp(12.0, 120.0);
+                let pill = div()
+                    .id(SharedString::from(element_id))
+                    .role(gpui::Role::Group)
+                    .aria_label(SharedString::from(format!(
+                        "Edge from {} to {}: {}",
+                        edge.source, edge.target, placed.text
+                    )))
+                    .when(
+                        state.focused_element.as_ref()
+                            == Some(&FocusedElement::Edge(edge.id.clone())),
+                        |element| element.aria_active_descendant(),
+                    )
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .opacity({
+                        let mut opacity = trace
+                            .as_ref()
+                            .filter(|path| !path.edges.contains(&edge.id))
+                            .map_or(1.0, |path| 1.0 - 0.7 * path.strength);
+                        if search_active && !edge_matched {
+                            opacity = opacity.min(0.24);
+                        }
+                        if let Some(ref isolated) = isolated_layer {
+                            let source_isolated = state
+                                .resolved_endpoint_id(&edge.source)
+                                .is_some_and(|id| isolated.contains(&id));
+                            let target_isolated = state
+                                .resolved_endpoint_id(&edge.target)
+                                .is_some_and(|id| isolated.contains(&id));
+                            match (source_isolated, target_isolated) {
+                                (false, false) => opacity = opacity.min(0.18),
+                                (true, false) | (false, true) => {
+                                    opacity = opacity.min(0.65);
+                                }
+                                (true, true) => {}
+                            }
+                        }
+                        opacity
+                    })
+                    .w(px(width))
+                    .h(px(24.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .bg(gpui::rgb(bg))
+                    .border_1()
+                    .border_color(gpui::rgb(if search_active && edge_active {
+                        0x2563eb
+                    } else if search_active && edge_matched {
+                        0xf59e0b
+                    } else if edge.selected {
+                        0x3b82f6
+                    } else {
+                        node_border
+                    }))
+                    .rounded_sm()
+                    .text_size(px(12.0))
+                    .line_height(px(16.0))
+                    .whitespace_nowrap()
+                    .text_color(gpui::rgb(readable_ink(bg)))
+                    .cursor(if dragging_this {
+                        CursorStyle::ClosedHand
+                    } else if interactive {
+                        CursorStyle::OpenHand
+                    } else {
+                        CursorStyle::Arrow
+                    })
+                    .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+                        cx.stop_propagation();
+                        if event.click_count >= 2 {
+                            if let Some(callback) = double_click.as_ref() {
+                                callback(&click_edge_id, &click_target, window, cx);
+                            }
+                            return;
+                        }
+                        let (mx, my) = local_point(&origin_ref, event.position);
+                        let platform = event.modifiers.platform;
+                        let started = state_ref.update(cx, |state, _| {
+                            if !state.interactive {
+                                return false;
+                            }
+                            if !platform {
+                                state.clear_selection();
+                            }
+                            let Some(edge) = state
+                                .edges
+                                .iter_mut()
+                                .find(|edge| edge.id == *click_edge_id)
+                            else {
+                                return false;
+                            };
+                            edge.selected = true;
+                            state.begin_gesture();
+                            let mouse_flow = state.viewport.screen_to_flow(mx, my);
+                            let grab_offset = FlowPoint::new(
+                                (click_center.x - mouse_flow.x).clamp(-half_w, half_w),
+                                (click_center.y - mouse_flow.y).clamp(-half_h, half_h),
+                            );
+                            state.label_drag = Some(LabelDragState {
+                                edge_id: click_edge_id.clone(),
+                                target: click_target.clone(),
+                                grab_offset,
+                            });
+                            true
+                        });
+                        if started {
+                            cx.notify(entity_id);
+                        }
+                    })
+                    .when_some(edge.color, |pill, color| {
+                        pill.child(
+                            div()
+                                .size(px(8.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(gpui::rgb(color))
+                                .border_1()
+                                .border_color(gpui::rgb(node_border)),
+                        )
+                    })
+                    .child(label);
+                edge_label_elements.push(pill.into_any_element());
             }
 
             let helper_lines = state.helper_lines;
@@ -1868,7 +1936,11 @@ impl Render for FlowGraph {
         }
 
         // Optional floating EdgeToolbar above a single selected edge midpoint
-        if !is_connecting && trace.is_none() && self.state.read(cx).waypoint_drag.is_none() {
+        if !is_connecting
+            && trace.is_none()
+            && self.state.read(cx).waypoint_drag.is_none()
+            && self.state.read(cx).label_drag.is_none()
+        {
             let selected_edge_with_pos: Option<(FlowEdge, (f32, f32))> = {
                 let state = self.state.read(cx);
                 let mut selected = state.edges.iter().filter(|e| e.selected && !e.hidden);
@@ -2312,7 +2384,8 @@ impl Render for FlowGraph {
                             && (state.connecting.is_some()
                                 || state.drag_state.is_some()
                                 || state.resize_state.is_some()
-                                || state.waypoint_drag.is_some())
+                                || state.waypoint_drag.is_some()
+                                || state.label_drag.is_some())
                         {
                             state.cancel_active_gesture();
                         }
@@ -2353,6 +2426,63 @@ impl Render for FlowGraph {
                             draft.snap_target = snap;
                             state.connecting = Some(draft);
                             changed = true;
+                        }
+                        // Dragging a connector label along (or off) its route
+                        else if let Some(drag) = state.label_drag.clone() {
+                            let mouse_flow = state.viewport.screen_to_flow(mx, my);
+                            let pt = FlowPoint::new(
+                                mouse_flow.x + drag.grab_offset.x,
+                                mouse_flow.y + drag.grab_offset.y,
+                            );
+                            let eid = drag.edge_id.clone();
+                            let placement = state
+                                .edges
+                                .iter()
+                                .find(|edge| edge.id == eid)
+                                .and_then(|edge| edges::project_point_to_edge(state, edge, pt));
+                            if let Some(placement) = placement {
+                                let changed_label =
+                                    state.edges.iter().find(|edge| edge.id == eid).is_some_and(
+                                        |edge| match &drag.target {
+                                            EdgeLabelTarget::Primary => {
+                                                edge.label_placement != Some(placement)
+                                            }
+                                            EdgeLabelTarget::Extra(id) => edge
+                                                .extra_labels
+                                                .iter()
+                                                .find(|label| label.id == *id)
+                                                .is_some_and(|label| {
+                                                    label.t != placement.t
+                                                        || label.offset_x != placement.offset_x
+                                                        || label.offset_y != placement.offset_y
+                                                }),
+                                        },
+                                    );
+                                if changed_label {
+                                    state.record_gesture_change();
+                                    if let Some(edge) =
+                                        state.edges.iter_mut().find(|edge| edge.id == eid)
+                                    {
+                                        match &drag.target {
+                                            EdgeLabelTarget::Primary => {
+                                                edge.label_placement = Some(placement);
+                                            }
+                                            EdgeLabelTarget::Extra(id) => {
+                                                if let Some(label) = edge
+                                                    .extra_labels
+                                                    .iter_mut()
+                                                    .find(|label| label.id == *id)
+                                                {
+                                                    label.t = placement.t;
+                                                    label.offset_x = placement.offset_x;
+                                                    label.offset_y = placement.offset_y;
+                                                }
+                                            }
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            }
                         }
                         // Editable edge bend waypoint dragging
                         else if let Some(ref wp_drag) = state.waypoint_drag {
@@ -2479,6 +2609,7 @@ impl Render for FlowGraph {
                             changed = true;
                         }
                         changed |= state.waypoint_drag.take().is_some();
+                        changed |= state.label_drag.take().is_some();
                         if state.resize_state.take().is_some() {
                             state.helper_lines = HelperLines::default();
                             state_cx.notify();

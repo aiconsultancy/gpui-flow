@@ -631,3 +631,220 @@ fn straight_edges_and_unobstructed_smooth_step_keep_direct_paths() {
         expected
     );
 }
+
+fn distance_to_polyline(samples: &[(f32, f32)], point: FlowPoint) -> f32 {
+    samples
+        .windows(2)
+        .map(|segment| {
+            point_to_segment_distance(
+                point.x,
+                point.y,
+                segment[0].0,
+                segment[0].1,
+                segment[1].0,
+                segment[1].1,
+            )
+        })
+        .fold(f32::INFINITY, f32::min)
+}
+
+fn placed_label_rect(label: &PlacedEdgeLabel) -> (f32, f32, f32, f32) {
+    (
+        label.center.x - label.size.0 * 0.5,
+        label.center.y - label.size.1 * 0.5,
+        label.center.x + label.size.0 * 0.5,
+        label.center.y + label.size.1 * 0.5,
+    )
+}
+
+fn rects_overlap(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) -> bool {
+    a.0 < b.2 && a.2 > b.0 && a.1 < b.3 && a.3 > b.1
+}
+
+fn assert_labels_clear_of_each_other_and_nodes(placed: &[PlacedEdgeLabel], state: &FlowState) {
+    for (index, label) in placed.iter().enumerate() {
+        let rect = placed_label_rect(label);
+        for other in &placed[index + 1..] {
+            assert!(
+                !rects_overlap(rect, placed_label_rect(other)),
+                "labels {:?} and {:?} overlap",
+                label.target,
+                other.target
+            );
+        }
+        for node in &state.nodes {
+            if node.hidden {
+                continue;
+            }
+            let (w, h) = node.dimensions();
+            let node_rect = (
+                node.position.x,
+                node.position.y,
+                node.position.x + w,
+                node.position.y + h,
+            );
+            assert!(
+                !rects_overlap(rect, node_rect),
+                "label {:?} overlaps node {}",
+                label.target,
+                node.id
+            );
+        }
+    }
+}
+
+#[test]
+fn project_point_to_edge_snaps_and_preserves_offsets_across_route_types() {
+    let straight = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(100.0, 60.0),
+            FlowNode::new("b", 400.0, 0.0).size(100.0, 60.0),
+        ],
+        vec![FlowEdge::new("edge", "a", "b").edge_type(EdgeType::Straight)],
+    );
+    let snapped =
+        project_point_to_edge(&straight, &straight.edges[0], FlowPoint::new(250.0, 36.0)).unwrap();
+    assert!((snapped.t - 0.5).abs() < 1e-4);
+    assert_eq!((snapped.offset_x, snapped.offset_y), (0.0, 0.0));
+    let offset =
+        project_point_to_edge(&straight, &straight.edges[0], FlowPoint::new(250.0, 90.0)).unwrap();
+    assert!((offset.t - 0.5).abs() < 1e-4);
+    assert!((offset.offset_x).abs() < 1e-4);
+    assert!((offset.offset_y - 60.0).abs() < 1e-4);
+    assert!(offset.is_valid());
+    let clamped =
+        project_point_to_edge(&straight, &straight.edges[0], FlowPoint::new(250.0, 400.0)).unwrap();
+    assert!(clamped.offset_x.hypot(clamped.offset_y) <= 120.0 + 1e-3);
+    assert!(clamped.offset_y <= 120.0 + 1e-3);
+
+    for edge_type in [
+        EdgeType::Straight,
+        EdgeType::SmoothStep {
+            border_radius: 8.0,
+            offset: 20.0,
+        },
+        EdgeType::Bezier { curvature: 0.25 },
+    ] {
+        let state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(100.0, 60.0),
+                FlowNode::new("b", 600.0, 140.0).size(100.0, 60.0),
+            ],
+            vec![FlowEdge::new("edge", "a", "b").edge_type(edge_type)],
+        );
+        let edge = &state.edges[0];
+        let route = world_route(&state, edge).unwrap();
+        let samples = route.samples();
+        let segment = samples
+            .windows(2)
+            .find(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1) > 1.0)
+            .unwrap();
+        let dx = segment[1].0 - segment[0].0;
+        let dy = segment[1].1 - segment[0].1;
+        let len = dx.hypot(dy);
+        let midpoint = FlowPoint::new(
+            (segment[0].0 + segment[1].0) * 0.5,
+            (segment[0].1 + segment[1].1) * 0.5,
+        );
+        let normal = (-dy / len, dx / len);
+        let near = FlowPoint::new(midpoint.x + normal.0 * 5.0, midpoint.y + normal.1 * 5.0);
+        let near_placement = project_point_to_edge(&state, edge, near).unwrap();
+        assert_eq!(
+            (near_placement.offset_x, near_placement.offset_y),
+            (0.0, 0.0),
+            "expected magnetic snap for {edge_type:?}"
+        );
+        assert!((0.05..=0.95).contains(&near_placement.t));
+
+        let off_wire = FlowPoint::new(midpoint.x + normal.0 * 60.0, midpoint.y + normal.1 * 60.0);
+        let expected_distance = distance_to_polyline(&samples, off_wire);
+        assert!(expected_distance > 10.0);
+        let off_placement = project_point_to_edge(&state, edge, off_wire).unwrap();
+        let expected = expected_distance.min(120.0);
+        assert!(
+            (off_placement.offset_x.hypot(off_placement.offset_y) - expected).abs() < 0.05,
+            "expected residual {expected} for {edge_type:?}, got {:?}",
+            off_placement
+        );
+        assert!(off_placement.offset_x.abs() <= 120.0);
+        assert!(off_placement.offset_y.abs() <= 120.0);
+        assert!((0.05..=0.95).contains(&off_placement.t));
+        assert!(off_placement.is_valid());
+
+        let far = FlowPoint::new(midpoint.x + normal.0 * 500.0, midpoint.y + normal.1 * 500.0);
+        let far_placement = project_point_to_edge(&state, edge, far).unwrap();
+        assert!(far_placement.offset_x.hypot(far_placement.offset_y) <= 120.0 + 1e-3);
+        assert!(far_placement.is_valid());
+    }
+}
+
+#[test]
+fn layout_edge_labels_separates_siblings_and_neighboring_or_crossing_edges() {
+    let sibling_state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(100.0, 60.0),
+            FlowNode::new("b", 800.0, 0.0).size(100.0, 60.0),
+        ],
+        vec![
+            FlowEdge::new("edge", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .label("Primary")
+                .extra_labels(vec![
+                    EdgeLabel::new("lbl-1", "One", 0.5),
+                    EdgeLabel::new("lbl-2", "Two", 0.5),
+                    EdgeLabel::new("lbl-3", "Three", 0.5),
+                ]),
+        ],
+    );
+    let placed = layout_edge_labels(&sibling_state);
+    assert_eq!(placed.len(), 4);
+    assert_eq!(placed[0].target, EdgeLabelTarget::Primary);
+    let route = world_route(&sibling_state, &sibling_state.edges[0]).unwrap();
+    let midpoint = route.label_position();
+    assert_eq!(
+        placed[0].center,
+        FlowPoint::new(midpoint.0, midpoint.1),
+        "unobstructed primary label should keep the exact route midpoint"
+    );
+    assert_labels_clear_of_each_other_and_nodes(&placed, &sibling_state);
+
+    let parallel_state = FlowState::new(
+        vec![
+            FlowNode::new("a1", 0.0, 0.0).size(60.0, 40.0),
+            FlowNode::new("b1", 300.0, 0.0).size(60.0, 40.0),
+            FlowNode::new("a2", 0.0, 12.0).size(60.0, 40.0),
+            FlowNode::new("b2", 300.0, 12.0).size(60.0, 40.0),
+        ],
+        vec![
+            FlowEdge::new("upper", "a1", "b1")
+                .edge_type(EdgeType::Straight)
+                .label("Alpha"),
+            FlowEdge::new("lower", "a2", "b2")
+                .edge_type(EdgeType::Straight)
+                .label("Beta"),
+        ],
+    );
+    let parallel = layout_edge_labels(&parallel_state);
+    assert_eq!(parallel.len(), 2);
+    assert_labels_clear_of_each_other_and_nodes(&parallel, &parallel_state);
+
+    let crossing_state = FlowState::new(
+        vec![
+            FlowNode::new("c1", 0.0, 0.0).size(60.0, 40.0),
+            FlowNode::new("c2", 300.0, 300.0).size(60.0, 40.0),
+            FlowNode::new("c3", 0.0, 300.0).size(60.0, 40.0),
+            FlowNode::new("c4", 300.0, 0.0).size(60.0, 40.0),
+        ],
+        vec![
+            FlowEdge::new("diag-a", "c1", "c2")
+                .edge_type(EdgeType::Straight)
+                .label("Cross A"),
+            FlowEdge::new("diag-b", "c3", "c4")
+                .edge_type(EdgeType::Straight)
+                .label("Cross B"),
+        ],
+    );
+    let crossing = layout_edge_labels(&crossing_state);
+    assert_eq!(crossing.len(), 2);
+    assert_labels_clear_of_each_other_and_nodes(&crossing, &crossing_state);
+}
