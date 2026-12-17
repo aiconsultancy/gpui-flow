@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::FlowState;
 use crate::types::{
-    COLLAPSED_BOUNDARY_HEIGHT, COLLAPSED_BOUNDARY_WIDTH, FlowNode, FlowPoint, NodeId,
+    COLLAPSED_BOUNDARY_HEIGHT, COLLAPSED_BOUNDARY_WIDTH, ConstraintKind, FlowNode, FlowPoint,
+    NodeId,
 };
 
 /// Built-in deterministic graph layout presets.
@@ -102,8 +103,10 @@ pub struct LayoutPlan {
     pub sizes: HashMap<NodeId, (f32, f32)>,
     /// Number of movable items whose position changed by > 0.5 units.
     pub moved_count: usize,
-    /// Number of visible locked or non-draggable nodes kept pinned in place.
+    /// Number of visible locked, non-draggable, or explicitly pinned nodes kept in place.
     pub pinned_count: usize,
+    /// Number of active valid layout constraints enforced during this layout.
+    pub constraints_applied: usize,
 }
 
 /// Configuration for one step of the force-directed layout solver.
@@ -168,6 +171,8 @@ const ROOT_CLEARANCE_PADDING: f32 = 24.0;
 const ROOT_CLEARANCE_PASSES: usize = 16;
 const BOUNDARY_CHILD_CLEARANCE_PADDING: f32 = 24.0;
 const BOUNDARY_CHILD_CLEARANCE_PASSES: usize = 16;
+const CONSTRAINT_GAP: f32 = 48.0;
+const CONSTRAINT_ROUNDS: usize = 16;
 
 #[derive(Debug, Clone)]
 struct LayoutItem {
@@ -269,7 +274,11 @@ impl FlowState {
         // Gentle center gravity + clamped integration
         let mut max_disp = 0.0f32;
         for i in 0..n {
-            if self.nodes[i].hidden || self.nodes[i].dragging || !self.nodes[i].draggable {
+            if self.nodes[i].hidden
+                || self.nodes[i].dragging
+                || !self.nodes[i].draggable
+                || self.nodes[i].pinned
+            {
                 continue;
             }
             fx[i] += (config.center.0 - self.nodes[i].position.x) * config.center_gravity;
@@ -333,8 +342,10 @@ impl FlowState {
                 let overlap_y = (hi + hj) * 0.5 - dy.abs();
 
                 if overlap_x > 0.0 && overlap_y > 0.0 {
-                    let i_pinned = self.nodes[i].dragging || !self.nodes[i].draggable;
-                    let j_pinned = self.nodes[j].dragging || !self.nodes[j].draggable;
+                    let i_pinned =
+                        self.nodes[i].dragging || !self.nodes[i].draggable || self.nodes[i].pinned;
+                    let j_pinned =
+                        self.nodes[j].dragging || !self.nodes[j].draggable || self.nodes[j].pinned;
                     if i_pinned && j_pinned {
                         continue;
                     }
@@ -379,6 +390,7 @@ impl FlowState {
                 sizes: HashMap::new(),
                 moved_count: 0,
                 pinned_count: 0,
+                constraints_applied: 0,
             };
         }
 
@@ -400,7 +412,7 @@ impl FlowState {
                 .parent_id
                 .as_ref()
                 .and_then(|parent_id| part_by_id.get(parent_id).copied());
-            pinned[part] = node.locked || !node.draggable;
+            pinned[part] = node.locked || !node.draggable || node.pinned;
             if pinned[part] {
                 pinned_count += 1;
             }
@@ -437,12 +449,63 @@ impl FlowState {
             }
         }
 
+        let mut boundary_constraints: HashMap<usize, Vec<ConstraintSpec>> = HashMap::new();
+        let mut root_part_constraints: Vec<ConstraintSpec> = Vec::new();
+        let mut seen_constraints: HashSet<(usize, usize, ConstraintKind, Option<(u32, u32)>)> =
+            HashSet::new();
+        let mut constraints_applied = 0usize;
+        for constraint in &self.layout_constraints {
+            if !constraint.is_valid() {
+                continue;
+            }
+            let (Some(subject_id), Some(anchor_id)) = (
+                self.resolved_endpoint_id(constraint.subject.as_str()),
+                self.resolved_endpoint_id(constraint.anchor.as_str()),
+            ) else {
+                continue;
+            };
+            let (Some(&subject_part), Some(&anchor_part)) =
+                (part_by_id.get(&subject_id), part_by_id.get(&anchor_id))
+            else {
+                continue;
+            };
+            if subject_part == anchor_part {
+                continue;
+            }
+            let offset_key = constraint.offset.map(|p| (p.x.to_bits(), p.y.to_bits()));
+            if !seen_constraints.insert((subject_part, anchor_part, constraint.kind, offset_key)) {
+                continue;
+            }
+            let spec = ConstraintSpec {
+                subject: subject_part,
+                anchor: anchor_part,
+                kind: constraint.kind,
+                offset: constraint.offset,
+            };
+            let subject_parent = expanded_parent_of(subject_part, &parent_part, &expanded_boundary);
+            let anchor_parent = expanded_parent_of(anchor_part, &parent_part, &expanded_boundary);
+            if let (Some(subject_parent), Some(anchor_parent)) = (subject_parent, anchor_parent)
+                && subject_parent == anchor_parent
+            {
+                boundary_constraints
+                    .entry(subject_parent)
+                    .or_default()
+                    .push(spec);
+                constraints_applied += 1;
+            } else if root_ancestor(subject_part, &parent_part, &expanded_boundary)
+                != root_ancestor(anchor_part, &parent_part, &expanded_boundary)
+            {
+                root_part_constraints.push(spec);
+                constraints_applied += 1;
+            }
+        }
         let mut plan = LayoutPlan {
             preset,
             positions: HashMap::new(),
             sizes: HashMap::new(),
             moved_count: 0,
             pinned_count,
+            constraints_applied,
         };
 
         let mut boundary_layouts: Vec<Option<BoundaryLayout>> =
@@ -608,6 +671,31 @@ impl FlowState {
                 BOUNDARY_CHILD_CLEARANCE_PASSES,
             );
 
+            if let Some(specs) = boundary_constraints.get(&boundary_part) {
+                let child_index: HashMap<usize, usize> = children_parts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &part)| (part, index))
+                    .collect();
+                let local_specs: Vec<ConstraintSpec> = specs
+                    .iter()
+                    .filter_map(|spec| {
+                        Some(ConstraintSpec {
+                            subject: *child_index.get(&spec.subject)?,
+                            anchor: *child_index.get(&spec.anchor)?,
+                            ..*spec
+                        })
+                    })
+                    .collect();
+                enforce_constraints_with_overlaps(
+                    &resolved_items,
+                    &mut offsets,
+                    &local_specs,
+                    BOUNDARY_CHILD_CLEARANCE_PADDING,
+                    BOUNDARY_CHILD_CLEARANCE_PASSES,
+                );
+            }
+
             if boundary_pinned {
                 let (frame_w, frame_h) =
                     boundary_node.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
@@ -717,6 +805,30 @@ impl FlowState {
             ROOT_CLEARANCE_PADDING,
             ROOT_CLEARANCE_PASSES,
         );
+        if !root_part_constraints.is_empty() {
+            let root_specs: Vec<ConstraintSpec> = root_part_constraints
+                .iter()
+                .filter_map(|spec| {
+                    let subject_root =
+                        root_ancestor(spec.subject, &parent_part, &expanded_boundary);
+                    let anchor_root = root_ancestor(spec.anchor, &parent_part, &expanded_boundary);
+                    let subject = root_index_by_part.get(subject_root).copied().flatten()?;
+                    let anchor = root_index_by_part.get(anchor_root).copied().flatten()?;
+                    (subject != anchor).then_some(ConstraintSpec {
+                        subject,
+                        anchor,
+                        ..*spec
+                    })
+                })
+                .collect();
+            enforce_constraints_with_overlaps(
+                &root_items,
+                &mut root_positions,
+                &root_specs,
+                ROOT_CLEARANCE_PADDING,
+                ROOT_CLEARANCE_PASSES,
+            );
+        }
 
         for (root_idx, &part) in root_parts.iter().enumerate() {
             let node = &self.nodes[visible_indices[part]];
@@ -765,7 +877,7 @@ impl FlowState {
             let Some(node) = self.get_node(id) else {
                 continue;
             };
-            if node.locked {
+            if node.locked || node.pinned {
                 continue;
             }
             if (node.position.x - target.x).abs() > 0.5 || (node.position.y - target.y).abs() > 0.5
@@ -779,7 +891,7 @@ impl FlowState {
                 let Some(node) = self.get_node(id) else {
                     continue;
                 };
-                if node.locked || node.collapsed {
+                if node.locked || node.collapsed || node.pinned {
                     continue;
                 }
                 let (current_w, current_h) =
@@ -798,7 +910,7 @@ impl FlowState {
 
         let mut moved_collapsed: Vec<(NodeId, FlowPoint, FlowPoint)> = Vec::new();
         for node in &self.nodes {
-            if node.locked || !node.collapsed {
+            if node.locked || node.pinned || !node.collapsed {
                 continue;
             }
             let Some(&target) = plan.positions.get(&node.id) else {
@@ -813,7 +925,7 @@ impl FlowState {
             let Some(&target) = plan.positions.get(&node.id) else {
                 continue;
             };
-            if node.locked {
+            if node.locked || node.pinned {
                 continue;
             }
             node.position = target;
@@ -822,7 +934,7 @@ impl FlowState {
             let Some(&(width, height)) = plan.sizes.get(&node.id) else {
                 continue;
             };
-            if node.locked || node.collapsed {
+            if node.locked || node.collapsed || node.pinned {
                 continue;
             }
             node.width = Some(width);
@@ -1071,11 +1183,213 @@ fn finalize_positions(
     positions
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ConstraintSpec {
+    subject: usize,
+    anchor: usize,
+    kind: ConstraintKind,
+    offset: Option<FlowPoint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlapAxis {
+    PreferX,
+    PreferY,
+}
+
+fn enforce_constraints(
+    items: &[LayoutItem],
+    positions: &mut [FlowPoint],
+    constraints: &[ConstraintSpec],
+) -> bool {
+    let mut moved = false;
+    for constraint in constraints {
+        let s = constraint.subject;
+        let a = constraint.anchor;
+        if s >= items.len() || a >= items.len() || s == a {
+            continue;
+        }
+        let s_pinned = items[s].pinned;
+        let a_pinned = items[a].pinned;
+        if s_pinned && a_pinned {
+            continue;
+        }
+        let (sw, sh) = items[s].size;
+        let (aw, ah) = items[a].size;
+        let sx = positions[s].x;
+        let sy = positions[s].y;
+        let ax = positions[a].x;
+        let ay = positions[a].y;
+        match constraint.kind {
+            ConstraintKind::LeftOf => {
+                if sx + sw + CONSTRAINT_GAP > ax {
+                    if !s_pinned {
+                        positions[s].x = ax - sw - CONSTRAINT_GAP;
+                    } else {
+                        positions[a].x = sx + sw + CONSTRAINT_GAP;
+                    }
+                    moved = true;
+                }
+            }
+            ConstraintKind::RightOf => {
+                if sx < ax + aw + CONSTRAINT_GAP {
+                    if !s_pinned {
+                        positions[s].x = ax + aw + CONSTRAINT_GAP;
+                    } else {
+                        positions[a].x = sx - aw - CONSTRAINT_GAP;
+                    }
+                    moved = true;
+                }
+            }
+            ConstraintKind::Above => {
+                if sy + sh + CONSTRAINT_GAP > ay {
+                    if !s_pinned {
+                        positions[s].y = ay - sh - CONSTRAINT_GAP;
+                    } else {
+                        positions[a].y = sy + sh + CONSTRAINT_GAP;
+                    }
+                    moved = true;
+                }
+            }
+            ConstraintKind::Below => {
+                if sy < ay + ah + CONSTRAINT_GAP {
+                    if !s_pinned {
+                        positions[s].y = ay + ah + CONSTRAINT_GAP;
+                    } else {
+                        positions[a].y = sy - ah - CONSTRAINT_GAP;
+                    }
+                    moved = true;
+                }
+            }
+            ConstraintKind::SameRow => {
+                let center_y = if s_pinned {
+                    let target = sy + sh * 0.5 - ah * 0.5;
+                    if (target - ay).abs() > 0.001 {
+                        moved = true;
+                    }
+                    target
+                } else {
+                    let target = ay + ah * 0.5 - sh * 0.5;
+                    if (target - sy).abs() > 0.001 {
+                        moved = true;
+                    }
+                    target
+                };
+                if s_pinned {
+                    positions[a].y = center_y;
+                } else {
+                    positions[s].y = center_y;
+                }
+            }
+            ConstraintKind::SameColumn => {
+                let center_x = if s_pinned {
+                    let target = sx + sw * 0.5 - aw * 0.5;
+                    if (target - ax).abs() > 0.001 {
+                        moved = true;
+                    }
+                    target
+                } else {
+                    let target = ax + aw * 0.5 - sw * 0.5;
+                    if (target - sx).abs() > 0.001 {
+                        moved = true;
+                    }
+                    target
+                };
+                if s_pinned {
+                    positions[a].x = center_x;
+                } else {
+                    positions[s].x = center_x;
+                }
+            }
+            ConstraintKind::RelativeOffset => {
+                let Some(offset) = constraint.offset else {
+                    continue;
+                };
+                if s_pinned {
+                    let target = FlowPoint::new(sx - offset.x, sy - offset.y);
+                    if (target.x - ax).abs() > 0.001 || (target.y - ay).abs() > 0.001 {
+                        moved = true;
+                    }
+                    positions[a] = target;
+                } else {
+                    let target = FlowPoint::new(ax + offset.x, ay + offset.y);
+                    if (target.x - sx).abs() > 0.001 || (target.y - sy).abs() > 0.001 {
+                        moved = true;
+                    }
+                    positions[s] = target;
+                }
+            }
+        }
+    }
+    moved
+}
+
+fn constraint_axis_hints(constraints: &[ConstraintSpec]) -> HashMap<(usize, usize), OverlapAxis> {
+    let mut hints = HashMap::new();
+    for constraint in constraints {
+        let axis = match constraint.kind {
+            ConstraintKind::LeftOf | ConstraintKind::RightOf | ConstraintKind::SameRow => {
+                OverlapAxis::PreferX
+            }
+            ConstraintKind::Above | ConstraintKind::Below | ConstraintKind::SameColumn => {
+                OverlapAxis::PreferY
+            }
+            ConstraintKind::RelativeOffset => continue,
+        };
+        let key = if constraint.subject < constraint.anchor {
+            (constraint.subject, constraint.anchor)
+        } else {
+            (constraint.anchor, constraint.subject)
+        };
+        hints.insert(key, axis);
+    }
+    hints
+}
+
+fn enforce_constraints_with_overlaps(
+    items: &[LayoutItem],
+    positions: &mut [FlowPoint],
+    constraints: &[ConstraintSpec],
+    padding: f32,
+    clearance_passes: usize,
+) -> bool {
+    if constraints.is_empty() {
+        return false;
+    }
+    if items.len() < 2 {
+        return enforce_constraints(items, positions, constraints);
+    }
+    let hints = constraint_axis_hints(constraints);
+    let mut moved_any = false;
+    for _ in 0..CONSTRAINT_ROUNDS {
+        moved_any |= enforce_constraints(items, positions, constraints);
+        let resolved =
+            resolve_overlaps_preferred(items, positions, padding, clearance_passes, &hints);
+        if !resolved {
+            moved_any |= enforce_constraints(items, positions, constraints);
+            return moved_any;
+        }
+        moved_any = true;
+    }
+    moved_any |= enforce_constraints(items, positions, constraints);
+    moved_any
+}
+
 fn resolve_overlaps(
     items: &[LayoutItem],
     positions: &mut [FlowPoint],
     padding: f32,
     max_passes: usize,
+) -> bool {
+    resolve_overlaps_preferred(items, positions, padding, max_passes, &HashMap::new())
+}
+
+fn resolve_overlaps_preferred(
+    items: &[LayoutItem],
+    positions: &mut [FlowPoint],
+    padding: f32,
+    max_passes: usize,
+    hints: &HashMap<(usize, usize), OverlapAxis>,
 ) -> bool {
     let n = items.len();
     let mut moved_any = false;
@@ -1100,10 +1414,16 @@ fn resolve_overlaps(
                 if overlap_x <= 0.0 || overlap_y <= 0.0 {
                     continue;
                 }
-                let push_x_axis = if alternate_axis {
-                    overlap_x >= overlap_y
-                } else {
-                    overlap_x < overlap_y
+                let push_x_axis = match hints.get(&(i, j)) {
+                    Some(OverlapAxis::PreferX) => true,
+                    Some(OverlapAxis::PreferY) => false,
+                    None => {
+                        if alternate_axis {
+                            overlap_x >= overlap_y
+                        } else {
+                            overlap_x < overlap_y
+                        }
+                    }
                 };
                 let (push_x, push_y) = if push_x_axis {
                     let sign = if dx >= 0.0 { 1.0 } else { -1.0 };
@@ -2015,7 +2335,7 @@ fn layout_organic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FlowEdge, FlowNode};
+    use crate::types::{FlowEdge, FlowNode, LayoutConstraint};
 
     #[test]
     fn force_step_separates_nodes_and_respects_pinned_dragging_nodes() {
@@ -2594,8 +2914,321 @@ mod tests {
             sizes: HashMap::new(),
             moved_count: 0,
             pinned_count: 0,
+            constraints_applied: 0,
         };
         assert!(!state.apply_layout_plan(&empty_plan));
         assert_eq!(state.undo_depth(), 0);
+    }
+
+    #[test]
+    fn pinned_unlocked_nodes_stay_fixed_and_draggable_across_all_presets() {
+        for preset in LayoutPreset::ALL {
+            let mut state = branching_cycle_state();
+            let pinned_id: NodeId = "c".into();
+            let pinned_index = state.node_index(&pinned_id).expect("pinned node");
+            state.nodes[pinned_index].pinned = true;
+            let pinned_orig = state.nodes[pinned_index].position;
+            assert!(!state.nodes[pinned_index].locked);
+            assert!(state.nodes[pinned_index].draggable);
+            assert!(state.nodes[pinned_index].can_start_drag_at(0.0));
+
+            let plan = state.compute_layout(preset);
+            assert_eq!(plan.pinned_count, 1, "preset {preset:?}");
+            assert_eq!(plan.constraints_applied, 0);
+            assert!(!plan.positions.contains_key(&pinned_id));
+            assert_eq!(plan.positions.len(), state.nodes.len() - 1);
+            assert!(state.apply_layout_plan(&plan), "preset {preset:?}");
+            assert_eq!(state.nodes[pinned_index].position, pinned_orig);
+
+            let dims = |index: usize| {
+                state.nodes[index].dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT)
+            };
+            for (index, node) in state.nodes.iter().enumerate() {
+                if index == pinned_index {
+                    continue;
+                }
+                assert!(
+                    !rects_overlap(node.position, dims(index), pinned_orig, dims(pinned_index)),
+                    "preset {preset:?}: {} overlaps pinned node",
+                    node.id
+                );
+            }
+        }
+
+        let mut state = branching_cycle_state();
+        let pinned_id: NodeId = "c".into();
+        let pinned_index = state.node_index(&pinned_id).expect("pinned node");
+        state.nodes[pinned_index].pinned = true;
+        let pinned_orig = state.nodes[pinned_index].position;
+        state.start_node_drag(
+            &pinned_id,
+            false,
+            (pinned_orig.x + 5.0, pinned_orig.y + 5.0),
+        );
+        assert!(state.drag_state.is_some());
+        assert_eq!(state.nodes[pinned_index].position, pinned_orig);
+        state.cancel_gestures();
+    }
+
+    #[test]
+    fn force_step_and_collision_resolution_keep_pinned_nodes_fixed() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("pinned", 100.0, 100.0).pinned(true),
+                FlowNode::new("free", 120.0, 105.0),
+            ],
+            vec![FlowEdge::new("e", "pinned", "free")],
+        );
+        let pinned_orig = state.nodes[0].position;
+        let free_orig = state.nodes[1].position;
+        let displacement = state.apply_force_step(&ForceLayoutConfig::default());
+        assert!(displacement > 0.0);
+        assert_eq!(state.nodes[0].position, pinned_orig);
+        assert_ne!(state.nodes[1].position, free_orig);
+
+        let mut collision_state = FlowState::new(
+            vec![
+                FlowNode::new("pinned", 100.0, 100.0).pinned(true),
+                FlowNode::new("other", 110.0, 105.0),
+            ],
+            vec![],
+        );
+        assert!(collision_state.resolve_collisions(20.0));
+        assert_eq!(collision_state.nodes[0].position, pinned_orig);
+        assert_ne!(
+            collision_state.nodes[1].position,
+            FlowPoint::new(110.0, 105.0)
+        );
+    }
+
+    fn assert_constraint_satisfied(
+        state: &FlowState,
+        constraint: &LayoutConstraint,
+        tolerance: f32,
+        context: &str,
+    ) {
+        let subject = state.get_node(&constraint.subject).expect("subject node");
+        let anchor = state.get_node(&constraint.anchor).expect("anchor node");
+        let (sw, sh) = subject.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
+        let (aw, ah) = anchor.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
+        let s = subject.position;
+        let a = anchor.position;
+        match constraint.kind {
+            ConstraintKind::LeftOf => assert!(
+                s.x + sw + CONSTRAINT_GAP <= a.x + tolerance,
+                "{context}: left_of gap {}",
+                a.x - (s.x + sw)
+            ),
+            ConstraintKind::RightOf => assert!(
+                a.x + aw + CONSTRAINT_GAP <= s.x + tolerance,
+                "{context}: right_of gap {}",
+                s.x - (a.x + aw)
+            ),
+            ConstraintKind::Above => assert!(
+                s.y + sh + CONSTRAINT_GAP <= a.y + tolerance,
+                "{context}: above gap {}",
+                a.y - (s.y + sh)
+            ),
+            ConstraintKind::Below => assert!(
+                a.y + ah + CONSTRAINT_GAP <= s.y + tolerance,
+                "{context}: below gap {}",
+                s.y - (a.y + ah)
+            ),
+            ConstraintKind::SameRow => assert!(
+                ((s.y + sh * 0.5) - (a.y + ah * 0.5)).abs() <= tolerance,
+                "{context}: same_row center delta {}",
+                (s.y + sh * 0.5) - (a.y + ah * 0.5)
+            ),
+            ConstraintKind::SameColumn => assert!(
+                ((s.x + sw * 0.5) - (a.x + aw * 0.5)).abs() <= tolerance,
+                "{context}: same_column center delta {}",
+                (s.x + sw * 0.5) - (a.x + aw * 0.5)
+            ),
+            ConstraintKind::RelativeOffset => {
+                let offset = constraint.offset.expect("offset");
+                assert!(
+                    ((s.x - a.x) - offset.x).abs() <= tolerance
+                        && ((s.y - a.y) - offset.y).abs() <= tolerance,
+                    "{context}: relative offset {:?} vs {offset:?}",
+                    FlowPoint::new(s.x - a.x, s.y - a.y)
+                );
+            }
+        }
+    }
+
+    fn assert_no_overlaps(state: &FlowState, context: &str) {
+        let dims = |index: usize| {
+            state.nodes[index].dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT)
+        };
+        for i in 0..state.nodes.len() {
+            for j in (i + 1)..state.nodes.len() {
+                assert!(
+                    !rects_overlap(
+                        state.nodes[i].position,
+                        dims(i),
+                        state.nodes[j].position,
+                        dims(j)
+                    ),
+                    "{context}: {} and {} overlap",
+                    state.nodes[i].id,
+                    state.nodes[j].id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn all_constraint_kinds_hold_without_overlaps_across_all_presets() {
+        for kind in ConstraintKind::ALL {
+            for preset in LayoutPreset::ALL {
+                let mut state = branching_cycle_state();
+                let subject_id: NodeId = "d".into();
+                let anchor_id: NodeId = "b".into();
+                let added = state
+                    .add_layout_constraint("d", "b", kind)
+                    .expect("constraint added");
+                let constraint = state
+                    .layout_constraints
+                    .iter()
+                    .find(|constraint| constraint.id == added)
+                    .expect("stored constraint")
+                    .clone();
+                assert_eq!(state.undo_depth(), 1);
+                if kind == ConstraintKind::RelativeOffset {
+                    let subject_pos = state.get_node(&subject_id).unwrap().position;
+                    let anchor_pos = state.get_node(&anchor_id).unwrap().position;
+                    assert_eq!(
+                        constraint.offset,
+                        Some(FlowPoint::new(
+                            subject_pos.x - anchor_pos.x,
+                            subject_pos.y - anchor_pos.y
+                        ))
+                    );
+                }
+
+                let plan = state.compute_layout(preset);
+                assert_eq!(
+                    plan.constraints_applied, 1,
+                    "{kind:?} on {preset:?} constraint count"
+                );
+                assert_eq!(plan.pinned_count, 0);
+                assert_eq!(plan, state.compute_layout(preset));
+                assert!(
+                    state.apply_layout_plan(&plan),
+                    "{kind:?} on {preset:?} should move nodes"
+                );
+                assert_eq!(
+                    state.undo_depth(),
+                    2,
+                    "{kind:?} on {preset:?} single layout undo"
+                );
+                assert_constraint_satisfied(
+                    &state,
+                    &constraint,
+                    0.05,
+                    &format!("{kind:?}/{preset:?}"),
+                );
+                assert_no_overlaps(&state, &format!("{kind:?}/{preset:?}"));
+
+                assert!(state.undo());
+                assert_eq!(state.undo_depth(), 1);
+                assert_eq!(state.layout_constraints, vec![constraint]);
+            }
+        }
+    }
+
+    #[test]
+    fn apply_layout_preset_with_constraint_is_single_undo_and_preserves_constraint() {
+        let mut state = branching_cycle_state();
+        state
+            .add_layout_constraint("a", "b", ConstraintKind::RightOf)
+            .expect("constraint");
+        let before: Vec<FlowPoint> = state.nodes.iter().map(|node| node.position).collect();
+        assert!(state.apply_layout_preset(LayoutPreset::Grid));
+        assert_eq!(state.undo_depth(), 2);
+        let constraint = state.layout_constraints[0].clone();
+        assert_constraint_satisfied(&state, &constraint, 0.05, "grid apply preset");
+        assert!(state.undo());
+        assert_eq!(state.undo_depth(), 1);
+        let after_undo: Vec<FlowPoint> = state.nodes.iter().map(|node| node.position).collect();
+        assert_eq!(after_undo, before);
+        assert_eq!(state.layout_constraints, vec![constraint]);
+    }
+
+    #[test]
+    fn boundary_local_constraints_enforce_inside_expanded_boundary_and_resize_it() {
+        for preset in LayoutPreset::ALL {
+            let mut state = boundary_state(false);
+            let box_id: NodeId = "box".into();
+            let box_index = state.node_index(&box_id).expect("box node");
+            state.nodes[box_index].width = Some(MIN_BOUNDARY_WIDTH);
+            state.nodes[box_index].height = Some(MIN_BOUNDARY_HEIGHT);
+            let added = state
+                .add_layout_constraint("c4", "c1", ConstraintKind::Below)
+                .expect("boundary constraint");
+            let constraint = state
+                .layout_constraints
+                .iter()
+                .find(|constraint| constraint.id == added)
+                .expect("stored constraint")
+                .clone();
+            let plan = state.compute_layout(preset);
+            assert_eq!(plan.constraints_applied, 1, "preset {preset:?}");
+            assert_eq!(plan.pinned_count, 0);
+            assert!(
+                plan.sizes.contains_key(&box_id),
+                "preset {preset:?}: boundary should resize to enclose constrained children"
+            );
+            assert!(state.apply_layout_plan(&plan), "preset {preset:?}");
+            assert_eq!(state.undo_depth(), 2);
+            assert_constraint_satisfied(&state, &constraint, 0.05, &format!("boundary/{preset:?}"));
+
+            let box_node = &state.nodes[box_index];
+            let box_pos = box_node.position;
+            let box_w = box_node.width.expect("resized width");
+            let box_h = box_node.height.expect("resized height");
+            assert!(box_w >= MIN_BOUNDARY_WIDTH);
+            assert!(box_h >= MIN_BOUNDARY_HEIGHT);
+            let children = ["c1", "c2", "c3", "c4"];
+            let mut child_positions = Vec::new();
+            for id in children {
+                let index = state.node_index(&NodeId::from(id)).expect("child");
+                let child = &state.nodes[index];
+                let (child_w, child_h) =
+                    child.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
+                assert!(
+                    child.position.x >= box_pos.x + BOUNDARY_PAD_LEFT - 0.05,
+                    "preset {preset:?}: {id} left out of boundary"
+                );
+                assert!(
+                    child.position.y >= box_pos.y + BOUNDARY_PAD_TOP - 0.05,
+                    "preset {preset:?}: {id} top out of boundary"
+                );
+                assert!(
+                    child.position.x + child_w <= box_pos.x + box_w - BOUNDARY_PAD_RIGHT + 0.05,
+                    "preset {preset:?}: {id} right out of boundary"
+                );
+                assert!(
+                    child.position.y + child_h <= box_pos.y + box_h - BOUNDARY_PAD_BOTTOM + 0.05,
+                    "preset {preset:?}: {id} bottom out of boundary"
+                );
+                child_positions.push((child.position, (child_w, child_h), child.id.clone()));
+            }
+            for i in 0..child_positions.len() {
+                for j in (i + 1)..child_positions.len() {
+                    assert!(
+                        !rects_overlap(
+                            child_positions[i].0,
+                            child_positions[i].1,
+                            child_positions[j].0,
+                            child_positions[j].1
+                        ),
+                        "preset {preset:?}: {} and {} overlap inside boundary",
+                        child_positions[i].2,
+                        child_positions[j].2
+                    );
+                }
+            }
+        }
     }
 }
