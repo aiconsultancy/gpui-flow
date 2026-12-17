@@ -20,11 +20,31 @@ impl FlowState {
         dark_theme: bool,
         render: impl Fn(&crate::FlowNode) -> Option<String>,
     ) -> String {
-        let (background, fill, border, text, edge_color) = if dark_theme {
-            (0x16181d, 0x22262f, 0x475569, 0xf8fafc, 0x94a3b8)
+        self.export_svg_inner(dark_theme, true, render)
+    }
+
+    /// Export an SVG without a background rectangle, while keeping the resolved
+    /// paper color behind edge label halos.
+    pub fn export_svg_transparent(
+        &self,
+        dark_theme: bool,
+        render: impl Fn(&crate::FlowNode) -> Option<String>,
+    ) -> String {
+        self.export_svg_inner(dark_theme, false, render)
+    }
+
+    fn export_svg_inner(
+        &self,
+        dark_theme: bool,
+        include_background: bool,
+        render: impl Fn(&crate::FlowNode) -> Option<String>,
+    ) -> String {
+        let (default_bg, default_grid, fill, border, text, edge_color) = if dark_theme {
+            (0x16181d, 0x334155, 0x22262f, 0x475569, 0xf8fafc, 0x94a3b8)
         } else {
-            (0xf8fafc, 0xffffff, 0xcbd5e1, 0x0f172a, 0x64748b)
+            (0xf8fafc, 0xcbd5e1, 0xffffff, 0xcbd5e1, 0x0f172a, 0x64748b)
         };
+        let (background, _, _) = self.paper.resolve_colors(default_bg, default_grid);
         let mut bounds: Option<RouteBounds> = None;
         let mut paths = String::new();
         let mut labels = String::new();
@@ -177,10 +197,16 @@ impl FlowState {
         let y = min_y - 36.0;
         let width = (max_x - min_x + 72.0).max(1.0);
         let height = (max_y - min_y + 72.0).max(1.0);
+        let background_rect = if include_background {
+            format!(
+                "<rect x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" fill=\"#{background:06x}\"/>\n"
+            )
+        } else {
+            String::new()
+        };
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}">
-<rect x="{x}" y="{y}" width="{width}" height="{height}" fill="#{background:06x}"/>
-<g font-family="sans-serif" font-size="13" text-anchor="middle">{frames}{paths}{shapes}{labels}</g>
+{background_rect}<g font-family="sans-serif" font-size="13" text-anchor="middle">{frames}{paths}{shapes}{labels}</g>
 </svg>"##
         )
     }
@@ -277,7 +303,7 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EdgeType, FlowEdge, FlowNode};
+    use crate::{EdgeType, FlowEdge, FlowNode, Paper, PaperPattern, PaperTone};
 
     #[test]
     fn vector_and_raster_export_preserve_shape_labels_and_route() {
@@ -350,5 +376,56 @@ mod tests {
         let sketch_png =
             tiny_skia::Pixmap::decode_png(&sketch_state.export_png(false)).expect("sketch PNG");
         assert_ne!(plain_png.data(), sketch_png.data());
+    }
+
+    #[test]
+    fn export_svg_uses_paper_tone_background_and_transparent_export_keeps_halo() {
+        let source = FlowNode::new("source", 0.0, 0.0)
+            .size(120.0, 40.0)
+            .shape(NodeShape::Ellipse);
+        let target = FlowNode::new("target", 300.0, 100.0)
+            .size(120.0, 40.0)
+            .shape(NodeShape::Ellipse);
+        let edge = FlowEdge::new("edge", "source", "target")
+            .edge_type(EdgeType::Straight)
+            .label("Paper");
+        let mut state = FlowState::new(vec![source, target], vec![edge]);
+
+        let default_light = state.export_svg(false);
+        assert!(default_light.contains(r##"fill="#f8fafc"/>"##));
+        let default_dark = state.export_svg(true);
+        assert!(default_dark.contains(r##"fill="#16181d"/>"##));
+
+        state.paper = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        let warm_light = state.export_svg(false);
+        assert!(warm_light.contains(r##"fill="#f6ecd8"/>"##));
+        assert!(!warm_light.contains(r##"fill="#f8fafc"/>"##));
+        let warm_dark = state.export_svg(true);
+        assert!(warm_dark.contains(r##"fill="#231d16"/>"##));
+
+        state.paper = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Cool,
+        };
+        let cool_light = state.export_svg(false);
+        assert!(cool_light.contains(r##"fill="#ecf3fb"/>"##));
+        let cool_dark = state.export_svg(true);
+        assert!(cool_dark.contains(r##"fill="#131b26"/>"##));
+
+        state.paper = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        let transparent = state.export_svg_transparent(false, |_| None);
+        assert!(!transparent.contains("<rect"));
+        assert!(!transparent.contains(r##"fill="#f6ecd8""##));
+        assert!(transparent.contains(r##"stroke="#f6ecd8" stroke-width="3""##));
+        let opaque = state.export_svg_with_nodes(false, |_| None);
+        assert_eq!(opaque.matches("<rect").count(), 1);
+        assert!(opaque.contains(r##"fill="#f6ecd8"/>"##));
+        assert!(opaque.contains(r##"stroke="#f6ecd8" stroke-width="3""##));
     }
 }

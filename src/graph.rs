@@ -201,8 +201,8 @@ pub struct FlowGraph {
     bg_color: u32,
     /// Dot grid color (default: 0xd4d4d4).
     grid_color: u32,
-    /// Background pattern style.
-    bg_pattern: BackgroundPattern,
+    /// Background pattern style override; `None` follows the document paper pattern.
+    bg_pattern: Option<BackgroundPattern>,
     /// Node wrapper background color.
     node_bg_color: u32,
     /// Node wrapper border color.
@@ -246,7 +246,7 @@ impl FlowGraph {
             quiet_ports: false,
             bg_color: 0xf8f8f8,
             grid_color: 0xd4d4d4,
-            bg_pattern: BackgroundPattern::Dots,
+            bg_pattern: None,
             node_bg_color: 0xffffff,
             node_border_color: 0xe2e2e2,
             measured: false,
@@ -395,15 +395,15 @@ impl FlowGraph {
         self
     }
 
-    /// Set the background pattern (Dots, Lines, Cross).
+    /// Set the background pattern (Dots, Lines, Cross, Plain).
     pub fn bg_pattern(mut self, pattern: BackgroundPattern) -> Self {
-        self.bg_pattern = pattern;
+        self.bg_pattern = Some(pattern);
         self
     }
 
     /// Update the background pattern at runtime.
     pub fn set_bg_pattern(&mut self, pattern: BackgroundPattern) {
-        self.bg_pattern = pattern;
+        self.bg_pattern = Some(pattern);
     }
 
     /// Update canvas and node chrome colors at runtime (e.g. to match a host theme).
@@ -1115,75 +1115,129 @@ impl FlowGraph {
             .into_any_element()
     }
 
-    /// Paint the background dot grid.
+    /// Paint the adaptive background grid.
     fn paint_grid(
         bounds: &Bounds<Pixels>,
         viewport: &Viewport,
+        bg_color: u32,
         grid_color: u32,
         pattern: BackgroundPattern,
         window: &mut Window,
     ) {
-        let color = gpui::rgb(grid_color);
-        let spacing = 20.0 * viewport.zoom;
-
-        if spacing < 5.0 {
+        if pattern == BackgroundPattern::Plain {
+            return;
+        }
+        let step = adaptive_grid_step(viewport.zoom);
+        if !step.screen_major.is_finite() || step.screen_major < 4.0 {
             return;
         }
 
-        let start_x = viewport.x % spacing;
-        let start_y = viewport.y % spacing;
         let bw = bounds.size.width.as_f32();
         let bh = bounds.size.height.as_f32();
         let ox = bounds.origin.x;
         let oy = bounds.origin.y;
 
+        let major_x = viewport.x.rem_euclid(step.screen_major);
+        let major_y = viewport.y.rem_euclid(step.screen_major);
+        let minor_x = (viewport.x + step.screen_minor).rem_euclid(step.screen_major);
+        let minor_y = (viewport.y + step.screen_minor).rem_euclid(step.screen_major);
+        let major_color = gpui::rgb(grid_color);
+        let draw_minor = step.minor_alpha > 0.01;
+        let minor_color = gpui::rgb(blend_rgb(bg_color, grid_color, step.minor_alpha));
+
         match pattern {
             BackgroundPattern::Dots => {
-                let dot_size = px(1.5 * viewport.zoom.min(1.0));
-                let mut x = start_x;
+                let mut dot = |x: f32, y: f32, size: Pixels, color: gpui::Rgba| {
+                    let dot_bounds = Bounds::new(
+                        Point::new(ox + px(x) - size / 2.0, oy + px(y) - size / 2.0),
+                        Size {
+                            width: size,
+                            height: size,
+                        },
+                    );
+                    window.paint_quad(gpui::fill(dot_bounds, color));
+                };
+                let major_dot = px(1.8);
+                let mut x = major_x;
                 while x < bw {
-                    let mut y = start_y;
+                    let mut y = major_y;
                     while y < bh {
-                        let dot_bounds = Bounds::new(
-                            Point::new(ox + px(x) - dot_size / 2.0, oy + px(y) - dot_size / 2.0),
-                            Size {
-                                width: dot_size,
-                                height: dot_size,
-                            },
-                        );
-                        window.paint_quad(gpui::fill(dot_bounds, color));
-                        y += spacing;
+                        dot(x, y, major_dot, major_color);
+                        y += step.screen_major;
                     }
-                    x += spacing;
+                    x += step.screen_major;
+                }
+                if draw_minor {
+                    let minor_dot = px(1.3);
+                    for (base_x, base_y) in
+                        [(minor_x, major_y), (major_x, minor_y), (minor_x, minor_y)]
+                    {
+                        let mut x = base_x;
+                        while x < bw {
+                            let mut y = base_y;
+                            while y < bh {
+                                dot(x, y, minor_dot, minor_color);
+                                y += step.screen_major;
+                            }
+                            x += step.screen_major;
+                        }
+                    }
                 }
             }
             BackgroundPattern::Lines | BackgroundPattern::Cross => {
-                let line_w = px(0.5);
-                let mut x = start_x;
+                let line_w = px(1.0);
+                if draw_minor {
+                    let mut x = minor_x;
+                    while x < bw {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(
+                                Point::new(ox + px(x), oy),
+                                Size::new(line_w, bounds.size.height),
+                            ),
+                            minor_color,
+                        ));
+                        x += step.screen_major;
+                    }
+                    if pattern == BackgroundPattern::Cross {
+                        let mut y = minor_y;
+                        while y < bh {
+                            window.paint_quad(gpui::fill(
+                                Bounds::new(
+                                    Point::new(ox, oy + px(y)),
+                                    Size::new(bounds.size.width, line_w),
+                                ),
+                                minor_color,
+                            ));
+                            y += step.screen_major;
+                        }
+                    }
+                }
+                let mut x = major_x;
                 while x < bw {
                     window.paint_quad(gpui::fill(
                         Bounds::new(
                             Point::new(ox + px(x), oy),
                             Size::new(line_w, bounds.size.height),
                         ),
-                        color,
+                        major_color,
                     ));
-                    x += spacing;
+                    x += step.screen_major;
                 }
                 if pattern == BackgroundPattern::Cross {
-                    let mut y = start_y;
+                    let mut y = major_y;
                     while y < bh {
                         window.paint_quad(gpui::fill(
                             Bounds::new(
                                 Point::new(ox, oy + px(y)),
                                 Size::new(bounds.size.width, line_w),
                             ),
-                            color,
+                            major_color,
                         ));
-                        y += spacing;
+                        y += step.screen_major;
                     }
                 }
             }
+            BackgroundPattern::Plain => {}
         }
     }
 
@@ -1307,8 +1361,16 @@ impl Render for FlowGraph {
             reconnect_anchors,
             helper_lines,
             context_menu_state,
+            bg_color,
+            grid_color,
+            bg_pattern,
         ) = {
             let state = self.state.read(cx);
+            let paper = state.paper;
+            let (bg_color, grid_color, _) = paper.resolve_colors(self.bg_color, self.grid_color);
+            let bg_pattern = self
+                .bg_pattern
+                .unwrap_or_else(|| paper.pattern.background_pattern());
             let viewport = state.viewport;
             let is_panning = state.pan_drag.is_some();
             let is_connecting = state.connecting.is_some();
@@ -1359,7 +1421,7 @@ impl Render for FlowGraph {
                     .map(|node| crate::overlay::node_rect(node, &viewport, 10.0)),
             );
             // Edge labels & reconnectable endpoint handles for selected edges
-            let bg = self.bg_color;
+            let bg = bg_color;
             let mut edge_label_elements: Vec<AnyElement> = Vec::new();
             let mut reconnect_anchors: Vec<(
                 EdgeId,
@@ -1516,6 +1578,9 @@ impl Render for FlowGraph {
                 reconnect_anchors,
                 helper_lines,
                 context_menu_state,
+                bg_color,
+                grid_color,
+                bg_pattern,
             )
         }; // state borrow ends here
 
@@ -1549,9 +1614,9 @@ impl Render for FlowGraph {
                     .px_2()
                     .py_1()
                     .rounded_sm()
-                    .bg(gpui::rgb(self.bg_color))
+                    .bg(gpui::rgb(bg_color))
                     .text_xs()
-                    .text_color(gpui::rgb(readable_ink(self.bg_color)))
+                    .text_color(gpui::rgb(readable_ink(bg_color)))
                     .child(reason)
                     .into_any_element(),
             );
@@ -1627,7 +1692,7 @@ impl Render for FlowGraph {
                     .py_1()
                     .text_sm()
                     .bg(rgb(self.node_bg_color))
-                    .text_color(rgb(if self.bg_color & 0xff > 128 {
+                    .text_color(rgb(if bg_color & 0xff > 128 {
                         0x202020
                     } else {
                         0xf4f4f4
@@ -1839,9 +1904,6 @@ impl Render for FlowGraph {
         let state_for_right_click = self.state.clone();
         let state_for_canvas = self.state.clone();
         let viewport_for_canvas = viewport;
-        let bg_color = self.bg_color;
-        let grid_color = self.grid_color;
-        let bg_pattern = self.bg_pattern;
         let state_for_scroll = self.state.clone();
         let state_for_mouse_down = self.state.clone();
         let state_for_mouse_move = self.state.clone();
@@ -1899,6 +1961,7 @@ impl Render for FlowGraph {
                         Self::paint_grid(
                             &bounds,
                             &viewport_for_canvas,
+                            bg_color,
                             grid_color,
                             bg_pattern,
                             window,
