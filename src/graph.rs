@@ -835,10 +835,13 @@ impl FlowGraph {
             0x626975
         };
         let half = handle_size / 2.0;
+        let detail_level = state.read(cx).detail_level();
+        let node_selected = state.read(cx).get_node(node_id).is_some_and(|n| n.selected);
+        if detail_level == DetailLevel::System && !is_connecting && !node_selected {
+            return Vec::new();
+        }
         let draft = state.read(cx).connecting.as_ref();
-        let quiet = self.quiet_ports
-            && !is_connecting
-            && !state.read(cx).get_node(node_id).is_some_and(|n| n.selected);
+        let quiet = self.quiet_ports && !is_connecting && !node_selected;
 
         handles
             .iter()
@@ -1322,10 +1325,12 @@ impl Render for FlowGraph {
             } else {
                 now
             };
-            if self
-                .state
-                .update(cx, |s, _| s.step_viewport_transition(tick))
-            {
+            let still_running = self.state.update(cx, |s, cx| {
+                let running = s.step_viewport_transition(tick);
+                cx.notify();
+                running
+            });
+            if still_running {
                 window.request_animation_frame();
             }
         }
@@ -1376,6 +1381,7 @@ impl Render for FlowGraph {
             let is_connecting = state.connecting.is_some();
             let connecting_draft = state.connecting.clone();
             let selection_box = state.selection_box;
+            let detail_level = state.detail_level();
 
             // Build visible node indices
             let mut visible_indices: Vec<usize> = Vec::new();
@@ -1438,7 +1444,10 @@ impl Render for FlowGraph {
                 }
                 let edge_focused =
                     state.focused_element.as_ref() == Some(&FocusedElement::Edge(edge.id.clone()));
-                if let Some(ref label) = edge.label {
+                let hovered = self.hovered_edge.borrow().as_ref() == Some(&edge.id);
+                let show_label =
+                    detail_level != DetailLevel::System || edge.selected || hovered || edge_focused;
+                if show_label && let Some(ref label) = edge.label {
                     let label = SharedString::from(label.replace('\n', " "));
                     let width = window
                         .text_system()
@@ -1454,7 +1463,6 @@ impl Render for FlowGraph {
                         + if edge.color.is_some() { 14.0 } else { 0.0 };
                     let size = (width, 24.0);
                     let placement = edges::label_rect(state, edge, size, &obstacles);
-                    let hovered = self.hovered_edge.borrow().as_ref() == Some(&edge.id);
                     let placement = placement.or_else(|| {
                         if !hovered && !edge_focused {
                             return None;
