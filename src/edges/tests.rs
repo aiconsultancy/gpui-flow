@@ -324,3 +324,310 @@ fn sketch_edge_routes_are_zoom_stable_and_support_picking_markers_and_labels() {
         }
     }
 }
+
+fn polyline_points(route: EdgeRoute) -> Vec<RoutePoint> {
+    match route {
+        EdgeRoute::Polyline(points) => points,
+        EdgeRoute::Cubic(_) | EdgeRoute::Sketch { .. } => panic!("expected polyline route"),
+    }
+}
+
+fn assert_route_avoids_nodes(state: &FlowState, route: &EdgeRoute, skip: &[&str]) {
+    for point in route.samples().iter() {
+        for node in &state.nodes {
+            if skip.contains(&node.id.as_ref()) {
+                continue;
+            }
+            let (w, h) = node.dimensions();
+            let (x, y) = (node.position.x, node.position.y);
+            let inside = point.0 > x && point.0 < x + w && point.1 > y && point.1 < y + h;
+            assert!(
+                !inside,
+                "route point {point:?} is inside node {} at ({x}, {y}) size ({w}, {h})",
+                node.id
+            );
+        }
+    }
+}
+
+#[test]
+fn smooth_step_routes_cleanly_around_single_intermediate_obstacle() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("b", 240.0, 90.0).size(160.0, 56.0),
+            FlowNode::new("c", 520.0, 100.0).size(160.0, 56.0),
+        ],
+        vec![
+            FlowEdge::new("route", "a", "c").edge_type(EdgeType::SmoothStep {
+                border_radius: 8.0,
+                offset: 20.0,
+            }),
+        ],
+    );
+    let route = world_route(&state, &state.edges[0]).unwrap();
+    assert_route_avoids_nodes(&state, &route, &[]);
+    assert_eq!(hit_test_edges(&state, 320.0, 118.0, 3.0), None);
+    let samples = route.samples();
+    let hit_point = samples[samples.len() / 2];
+    assert_eq!(
+        hit_test_edges(&state, hit_point.0, hit_point.1, 2.0),
+        Some("route".into())
+    );
+    let detour_vertex = samples
+        .iter()
+        .copied()
+        .max_by(|a, b| (a.1 - 128.0).abs().total_cmp(&(b.1 - 128.0).abs()))
+        .unwrap();
+    assert!(
+        detour_vertex.1 < 90.0 - 3.0 || detour_vertex.1 > 146.0 + 3.0,
+        "expected detour outside B, got {detour_vertex:?}"
+    );
+    let svg = state.export_svg(false);
+    assert!(svg.contains("data-edge-id=\"route\""));
+    assert!(
+        svg.contains(&format!(" L {} {}", detour_vertex.0, detour_vertex.1)),
+        "expected detoured vertex {detour_vertex:?} in SVG"
+    );
+}
+
+#[test]
+fn step_and_smooth_step_detour_around_multiple_staggered_obstacles_and_tight_gaps() {
+    let nodes = vec![
+        FlowNode::new("a", 0.0, 100.0).size(160.0, 56.0),
+        FlowNode::new("b1", 200.0, 70.0).size(100.0, 96.0),
+        FlowNode::new("b2", 324.0, 120.0).size(100.0, 96.0),
+        FlowNode::new("b3", 448.0, 50.0).size(100.0, 110.0),
+        FlowNode::new("c", 720.0, 100.0).size(160.0, 56.0),
+    ];
+    for edge_type in [
+        EdgeType::SmoothStep {
+            border_radius: 8.0,
+            offset: 20.0,
+        },
+        EdgeType::Step { offset: 20.0 },
+    ] {
+        let state = FlowState::new(
+            nodes.clone(),
+            vec![FlowEdge::new("route", "a", "c").edge_type(edge_type)],
+        );
+        let route = world_route(&state, &state.edges[0]).unwrap();
+        assert_route_avoids_nodes(&state, &route, &[]);
+        let points = match &route {
+            EdgeRoute::Polyline(points) => points.clone(),
+            EdgeRoute::Cubic(_) | EdgeRoute::Sketch { .. } => panic!("expected polyline"),
+        };
+        for segment in points.windows(2) {
+            for node in &state.nodes {
+                let rect = obstacle::Rect::from_node(node);
+                assert!(
+                    !rect.segment_intersects_interior(segment[0], segment[1], 0.0),
+                    "segment {segment:?} intersects node {}",
+                    node.id
+                );
+            }
+        }
+        let again = world_route(&state, &state.edges[0]).unwrap();
+        assert_eq!(points, polyline_points_borrowed(&again));
+    }
+}
+
+fn polyline_points_borrowed(route: &EdgeRoute) -> Vec<RoutePoint> {
+    match route {
+        EdgeRoute::Polyline(points) => points.clone(),
+        EdgeRoute::Cubic(_) | EdgeRoute::Sketch { .. } => panic!("expected polyline route"),
+    }
+}
+
+#[test]
+fn back_facing_smooth_step_dodges_obstacle_in_outside_lane() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 300.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("b", 0.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("blocker", 150.0, 50.0).size(100.0, 60.0),
+        ],
+        vec![
+            FlowEdge::new("back", "a", "b").edge_type(EdgeType::SmoothStep {
+                border_radius: 8.0,
+                offset: 20.0,
+            }),
+        ],
+    );
+    let route = world_route(&state, &state.edges[0]).unwrap();
+    assert_route_avoids_nodes(&state, &route, &[]);
+    let samples = route.samples();
+    assert!(
+        samples
+            .iter()
+            .any(|point| point.1 < 50.0 - 3.0 || point.1 > 110.0 + 3.0)
+    );
+    assert_eq!(hit_test_edges(&state, 200.0, 80.0, 3.0), None);
+}
+
+#[test]
+fn obstacle_routing_ignores_hidden_boundaries_and_ink_but_avoids_collapsed_boundaries() {
+    let mut state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("b", 240.0, 90.0).size(160.0, 56.0),
+            FlowNode::new("c", 520.0, 100.0).size(160.0, 56.0),
+        ],
+        vec![
+            FlowEdge::new("route", "a", "c").edge_type(EdgeType::SmoothStep {
+                border_radius: 8.0,
+                offset: 20.0,
+            }),
+        ],
+    );
+    state.nodes[1].hidden = true;
+    let default_route = polyline_points_borrowed(&world_route(&state, &state.edges[0]).unwrap());
+    assert!(
+        default_route
+            .iter()
+            .any(|p| p.0 > 240.0 && p.0 < 400.0 && p.1 > 90.0 && p.1 < 146.0)
+    );
+
+    let reset = |node: &mut FlowNode| {
+        node.hidden = false;
+        node.user_hidden = false;
+        node.z_index = 0;
+        node.node_type = None;
+        node.collapsed = false;
+        node.stroke_points.clear();
+    };
+
+    reset(&mut state.nodes[1]);
+    state.nodes[1].user_hidden = true;
+    assert_eq!(
+        polyline_points_borrowed(&world_route(&state, &state.edges[0]).unwrap()),
+        default_route
+    );
+
+    reset(&mut state.nodes[1]);
+    state.nodes[1].z_index = -1;
+    state.nodes[1].node_type = Some("Boundary".into());
+    state.nodes[1].collapsed = false;
+    assert_eq!(
+        polyline_points_borrowed(&world_route(&state, &state.edges[0]).unwrap()),
+        default_route
+    );
+
+    reset(&mut state.nodes[1]);
+    state.nodes[1].stroke_points = vec![FlowPoint::new(0.1, 0.1), FlowPoint::new(0.9, 0.9)];
+    assert_eq!(
+        polyline_points_borrowed(&world_route(&state, &state.edges[0]).unwrap()),
+        default_route
+    );
+
+    reset(&mut state.nodes[1]);
+    state.nodes[1].z_index = -1;
+    state.nodes[1].node_type = Some("Boundary".into());
+    state.nodes[1].collapsed = true;
+    let collapsed_route = world_route(&state, &state.edges[0]).unwrap();
+    assert_ne!(polyline_points_borrowed(&collapsed_route), default_route);
+    assert_route_avoids_nodes(&state, &collapsed_route, &[]);
+    assert_eq!(hit_test_edges(&state, 320.0, 118.0, 3.0), None);
+}
+
+#[test]
+fn manual_bends_are_respected_verbatim_and_clearing_restores_obstacle_avoidance() {
+    let mut edge = FlowEdge::new("route", "a", "c")
+        .edge_type(EdgeType::SmoothStep {
+            border_radius: 8.0,
+            offset: 20.0,
+        })
+        .waypoints(vec![FlowPoint::new(320.0, 118.0)]);
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("b", 240.0, 90.0).size(160.0, 56.0),
+            FlowNode::new("c", 520.0, 100.0).size(160.0, 56.0),
+        ],
+        vec![edge.clone()],
+    );
+    let manual = world_route(&state, &state.edges[0]).unwrap();
+    assert_eq!(
+        polyline_points_borrowed(&manual),
+        vec![(160.0, 128.0), (320.0, 118.0), (520.0, 128.0)]
+    );
+
+    edge.waypoints.clear();
+    let mut state = state;
+    state.edges[0] = edge;
+    let auto = world_route(&state, &state.edges[0]).unwrap();
+    assert_route_avoids_nodes(&state, &auto, &[]);
+    assert_ne!(
+        polyline_points_borrowed(&auto),
+        vec![(160.0, 128.0), (320.0, 118.0), (520.0, 128.0)]
+    );
+}
+
+#[test]
+fn hit_test_edges_ignoring_sees_through_dragged_shape_for_insertion() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("b", 240.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("c", 520.0, 100.0).size(160.0, 56.0),
+        ],
+        vec![
+            FlowEdge::new("route", "a", "c").edge_type(EdgeType::SmoothStep {
+                border_radius: 8.0,
+                offset: 20.0,
+            }),
+        ],
+    );
+    assert_eq!(hit_test_edges(&state, 320.0, 128.0, 2.0), None);
+    let obstacle_id = state.nodes[1].id.clone();
+    assert_eq!(
+        hit_test_edges_ignoring(&state, 320.0, 128.0, 2.0, Some(&obstacle_id)),
+        Some("route".into())
+    );
+}
+
+#[test]
+fn straight_edges_and_unobstructed_smooth_step_keep_direct_paths() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("b", 240.0, 90.0).size(160.0, 56.0),
+            FlowNode::new("c", 520.0, 100.0).size(160.0, 56.0),
+        ],
+        vec![FlowEdge::new("straight", "a", "c").edge_type(EdgeType::Straight)],
+    );
+    assert_eq!(
+        polyline_points(world_route(&state, &state.edges[0]).unwrap()),
+        vec![(160.0, 128.0), (520.0, 128.0)]
+    );
+
+    let unobstructed = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 100.0).size(160.0, 56.0),
+            FlowNode::new("c", 520.0, 100.0).size(160.0, 56.0),
+        ],
+        vec![
+            FlowEdge::new("smooth", "a", "c").edge_type(EdgeType::SmoothStep {
+                border_radius: 8.0,
+                offset: 20.0,
+            }),
+        ],
+    );
+    let expected = round_polyline(
+        &smooth_step::get_smooth_step_path(
+            160.0,
+            128.0,
+            HandlePosition::Right,
+            520.0,
+            128.0,
+            HandlePosition::Left,
+            20.0,
+        )
+        .points,
+        8.0,
+    );
+    assert_eq!(
+        polyline_points(world_route(&unobstructed, &unobstructed.edges[0]).unwrap()),
+        expected
+    );
+}

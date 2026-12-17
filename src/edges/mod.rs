@@ -1,4 +1,5 @@
 pub mod bezier;
+mod obstacle;
 mod sketch;
 pub mod smooth_step;
 pub mod straight;
@@ -417,14 +418,60 @@ pub(crate) fn edge_route(
 }
 
 pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
+    world_route_ignoring(state, edge, None)
+}
+
+fn world_route_ignoring(
+    state: &FlowState,
+    edge: &FlowEdge,
+    ignore_obstacle: Option<&NodeId>,
+) -> Option<EdgeRoute> {
     let (start, source_side, end, target_side) = edge_endpoints(state, edge)?;
     let to_world = |(x, y)| {
         let FlowPoint { x, y } = state.viewport.screen_to_flow(x, y);
         (x, y)
     };
     let endpoints = (to_world(start), source_side, to_world(end), target_side);
-    let route = if edge.waypoints.is_empty()
-        && edge.edge_type != EdgeType::Straight
+    let orthogonal = match edge.edge_type {
+        EdgeType::SmoothStep {
+            border_radius,
+            offset,
+        } => Some((offset, border_radius)),
+        EdgeType::Step { offset } => Some((offset, 0.0)),
+        EdgeType::Bezier { .. } | EdgeType::SimpleBezier | EdgeType::Straight => None,
+    };
+    let route = if !edge.waypoints.is_empty() {
+        edge_route(edge, endpoints, |point| (point.x, point.y))
+    } else if let Some((offset, radius)) = orthogonal {
+        let outside_points = outside_route(state, edge, endpoints).map(|route| match route {
+            EdgeRoute::Polyline(points) => points,
+            EdgeRoute::Cubic(_) | EdgeRoute::Sketch { .. } => {
+                unreachable!("outside routes are polylines")
+            }
+        });
+        let from_outside = outside_points.is_some();
+        let default_points = match outside_points {
+            Some(points) => points,
+            None => {
+                let ((sx, sy), source_side, (tx, ty), target_side) = endpoints;
+                get_smooth_step_path(sx, sy, source_side, tx, ty, target_side, offset).points
+            }
+        };
+        let detour = obstacle::route_around_obstacles(
+            state,
+            edge,
+            endpoints,
+            &default_points,
+            offset,
+            ignore_obstacle,
+        );
+        match detour {
+            Some(detour) => EdgeRoute::Polyline(round_polyline(&detour, radius)),
+            // Unobstructed back-facing routes keep their exact existing shape.
+            None if from_outside => EdgeRoute::Polyline(default_points),
+            None => EdgeRoute::Polyline(round_polyline(&default_points, radius)),
+        }
+    } else if edge.edge_type != EdgeType::Straight
         && let Some(route) = outside_route(state, edge, endpoints)
     {
         route
@@ -503,8 +550,16 @@ fn outside_route(
 }
 
 fn route_for_edge(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
+    route_for_edge_ignoring(state, edge, None)
+}
+
+fn route_for_edge_ignoring(
+    state: &FlowState,
+    edge: &FlowEdge,
+    ignore_obstacle: Option<&NodeId>,
+) -> Option<EdgeRoute> {
     Some(
-        world_route(state, edge)?
+        world_route_ignoring(state, edge, ignore_obstacle)?
             .map_points(|(x, y)| state.viewport.flow_to_screen(FlowPoint::new(x, y))),
     )
 }
@@ -1085,6 +1140,18 @@ pub(crate) fn label_rect(
 
 /// Pick the nearest screen-space route, breaking ties in favor of the last painted edge.
 pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Option<EdgeId> {
+    hit_test_edges_ignoring(state, mx, my, threshold, None)
+}
+
+/// Pick the nearest screen-space route while temporarily ignoring one node as
+/// an obstacle (used while dragging a card over an existing connector).
+pub fn hit_test_edges_ignoring(
+    state: &FlowState,
+    mx: f32,
+    my: f32,
+    threshold: f32,
+    ignore_obstacle: Option<&NodeId>,
+) -> Option<EdgeId> {
     let reconnecting_id = state
         .connecting
         .as_ref()
@@ -1100,7 +1167,7 @@ pub fn hit_test_edges(state: &FlowState, mx: f32, my: f32, threshold: f32) -> Op
             continue;
         }
 
-        let Some(route) = route_for_edge(state, edge) else {
+        let Some(route) = route_for_edge_ignoring(state, edge, ignore_obstacle) else {
             continue;
         };
         let bounds = route.bounds();
