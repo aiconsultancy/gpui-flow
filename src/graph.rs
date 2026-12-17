@@ -1427,6 +1427,7 @@ impl Render for FlowGraph {
             grid_color,
             bg_pattern,
             isolated_layer,
+            trunk_pills,
         ) = {
             let state = self.state.read(cx);
             let paper = state.paper;
@@ -1505,6 +1506,26 @@ impl Render for FlowGraph {
                     .filter(|n| n.z_index >= 0)
                     .map(|node| crate::overlay::node_rect(node, &viewport, 10.0)),
             );
+            let scene = edges::resolve_edges(state, None);
+            let trunk_pills: Vec<(edges::SharedTrunk, bool)> = scene
+                .trunks
+                .iter()
+                .cloned()
+                .map(|trunk| {
+                    let highlighted = trunk.edge_ids.iter().any(|edge_id| {
+                        state
+                            .edges
+                            .iter()
+                            .find(|edge| edge.id == *edge_id)
+                            .is_some_and(|edge| edge.selected)
+                            || search.is_active_edge(edge_id)
+                            || search.matches_edge(edge_id)
+                    });
+                    let (sx, sy) = viewport.flow_to_screen(trunk.badge_center);
+                    obstacles.push(crate::overlay::Rect::centered((sx, sy), (78.0, 26.0)));
+                    (trunk, highlighted)
+                })
+                .collect();
             let placed_labels = edges::layout_edge_labels(state);
             // Edge labels & reconnectable endpoint handles for selected edges
             let bg = bg_color;
@@ -1522,11 +1543,15 @@ impl Render for FlowGraph {
                 if edge.hidden {
                     continue;
                 }
+                let in_collapsed_trunk = scene.edges.iter().any(|resolved| {
+                    resolved.is_collapsed_trunk && resolved.member_ids.contains(&edge.id)
+                });
                 if edge.selected
+                    && !in_collapsed_trunk
                     && !is_connecting
                     && !state.is_edge_proxied(edge)
                     && let Some((src_pt, src_pos, dst_pt, dst_pos)) =
-                        edges::edge_endpoints(state, edge)
+                        edges::resolved_edge_endpoints(state, edge)
                 {
                     // Anchor at target end (dragging it reconnects target, anchored at source)
                     reconnect_anchors.push((
@@ -1754,6 +1779,7 @@ impl Render for FlowGraph {
                 grid_color,
                 bg_pattern,
                 isolated_layer,
+                trunk_pills,
             )
         }; // state borrow ends here
 
@@ -1774,6 +1800,66 @@ impl Render for FlowGraph {
             .filter(|n| n.selected && n.z_index >= 0)
             .count();
         let mut toolbar_elements: Vec<AnyElement> = Vec::new();
+        for (trunk, highlighted) in trunk_pills {
+            let (sx, sy) = viewport.flow_to_screen(trunk.badge_center);
+            let count = trunk.edge_ids.len();
+            let expanded = trunk.expanded;
+            let label = format!("{count} links {}", if expanded { "▾" } else { "▸" });
+            let aria_label = if expanded {
+                format!("Collapse {count} shared links")
+            } else {
+                format!("Expand {count} shared links")
+            };
+            let (pill_bg, pill_ink, pill_border) = if highlighted {
+                (0x2563eb, 0xffffff, 0x1d4ed8)
+            } else {
+                (bg_color, readable_ink(bg_color), self.node_border_color)
+            };
+            let hover_bg = if highlighted {
+                0x1d4ed8
+            } else if bg_color & 0xff > 128 {
+                0xbfdbfe
+            } else {
+                0x1e3a8a
+            };
+            let trunk_id = trunk.id.clone();
+            let state_ref = self.state.clone();
+            toolbar_elements.push(
+                div()
+                    .id(SharedString::from(format!("trunk-toggle-{}", trunk.id)))
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(aria_label))
+                    .absolute()
+                    .left(px(sx - 39.0))
+                    .top(px(sy - 11.0))
+                    .w(px(78.0))
+                    .h(px(22.0))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(11.0))
+                    .border_1()
+                    .border_color(gpui::rgb(pill_border))
+                    .bg(gpui::rgb(pill_bg))
+                    .text_size(px(11.0))
+                    .line_height(px(14.0))
+                    .whitespace_nowrap()
+                    .text_color(gpui::rgb(pill_ink))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(gpui::rgb(hover_bg)))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        state_ref.update(cx, |state, cx| {
+                            state.toggle_trunk(trunk_id.clone());
+                            cx.notify();
+                        });
+                        cx.notify(entity_id);
+                    })
+                    .child(label)
+                    .into_any_element(),
+            );
+        }
         if let Some(Err(reason)) = eligibility
             && let Some(draft) = connecting_draft.as_ref()
         {

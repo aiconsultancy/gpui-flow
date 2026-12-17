@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use resvg::{tiny_skia, usvg};
 
-use crate::edges::{EdgeRoute, RouteBounds, sketch_stroke_widths, world_route};
+use crate::edges::{EdgeRoute, RouteBounds, sketch_stroke_widths};
 use crate::{EdgeLabelTarget, FlowPoint, FlowState, MarkerType, NodeShape};
 
 impl FlowState {
@@ -45,28 +45,28 @@ impl FlowState {
             (0xf8fafc, 0xcbd5e1, 0xffffff, 0xcbd5e1, 0x0f172a, 0x64748b)
         };
         let (background, _, _) = self.paper.resolve_colors(default_bg, default_grid);
+        let scene = crate::edges::resolve_edges(self, None);
         let placed_labels = crate::edges::layout_edge_labels(self);
         let mut bounds: Option<RouteBounds> = None;
         let mut paths = String::new();
+        let mut badges = String::new();
         let mut labels = String::new();
-        for edge in &self.edges {
-            if edge.hidden || edge.temporary {
+        for resolved in &scene.edges {
+            if resolved.temporary {
                 continue;
             }
-            let Some(route) = world_route(self, edge) else {
-                continue;
-            };
+            let route = &resolved.route;
             include_bounds(&mut bounds, route.bounds());
-            let color = edge.color.unwrap_or(edge_color);
-            let stroke = edge.stroke_width.unwrap_or(2.0);
-            let dash = if edge.dashed || edge.animated {
+            let color = resolved.color.unwrap_or(edge_color);
+            let stroke = resolved.stroke_width;
+            let dash = if resolved.dashed {
                 r#" stroke-dasharray="7 5""#
             } else {
                 ""
             };
-            let edge_attr = escape(edge.id.as_ref());
+            let edge_attr = escape(resolved.edge_id.as_ref());
             let mut edge_paths = String::new();
-            match &route {
+            match route {
                 EdgeRoute::Cubic(path) => {
                     let (x, y) = path.source;
                     let (a, b) = path.source_control;
@@ -101,9 +101,50 @@ impl FlowState {
                 }
             }
             let [start, end] = route.marker_anchors();
-            write_marker(&mut edge_paths, edge.marker_start, start, color);
-            write_marker(&mut edge_paths, edge.marker_end, end, color);
-            let _ = writeln!(paths, r##"<g data-edge-id="{edge_attr}">{edge_paths}</g>"##);
+            write_marker(&mut edge_paths, resolved.marker_start, start, color);
+            write_marker(&mut edge_paths, resolved.marker_end, end, color);
+            let mut group_attrs = format!(r##"data-edge-id="{edge_attr}""##);
+            if resolved.bridge_count > 0 {
+                let _ = write!(
+                    group_attrs,
+                    r##" data-bridges="{}""##,
+                    resolved.bridge_count
+                );
+            }
+            if resolved.is_collapsed_trunk
+                && let Some(trunk_id) = &resolved.trunk_id
+            {
+                let _ = write!(
+                    group_attrs,
+                    r##" data-trunk-id="{}" data-trunk-count="{}" data-trunk-expanded="0""##,
+                    escape(trunk_id),
+                    resolved.member_ids.len()
+                );
+            }
+            let _ = writeln!(paths, "<g {group_attrs}>{edge_paths}</g>");
+        }
+        for trunk in scene.trunks.iter().filter(|trunk| !trunk.expanded) {
+            let cx = trunk.badge_center.x;
+            let cy = trunk.badge_center.y;
+            let x = cx - 37.0;
+            let y = cy - 12.0;
+            include_bounds(
+                &mut bounds,
+                RouteBounds {
+                    min_x: x,
+                    min_y: y,
+                    max_x: x + 74.0,
+                    max_y: y + 24.0,
+                },
+            );
+            let badge_id = escape(&trunk.id);
+            let count = trunk.edge_ids.len();
+            let ink = crate::readable_ink(background);
+            let _ = write!(
+                badges,
+                r##"<g data-trunk-badge="{badge_id}" data-trunk-count="{count}" data-trunk-expanded="0"><rect x="{x}" y="{y}" width="74" height="24" rx="10" fill="#{background:06x}" stroke="#{border:06x}"/><text x="{cx}" y="{}" fill="#{ink:06x}" data-detail="service">{count} links</text></g>"##,
+                cy + 4.0
+            );
         }
         for placed in &placed_labels {
             let (w, h) = placed.size;
@@ -225,7 +266,7 @@ impl FlowState {
         };
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}">
-{background_rect}<g font-family="sans-serif" font-size="13" text-anchor="middle">{frames}{paths}{shapes}{labels}</g>
+{background_rect}<g font-family="sans-serif" font-size="13" text-anchor="middle">{frames}{paths}{badges}{shapes}{labels}</g>
 </svg>"##
         )
     }
@@ -322,6 +363,7 @@ fn escape(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edges::world_route;
     use crate::{EdgeLabel, EdgeType, FlowEdge, FlowNode, Paper, PaperPattern, PaperTone};
 
     #[test]
@@ -611,5 +653,80 @@ mod tests {
                 );
             }
         }
+    }
+}
+#[cfg(test)]
+mod trunk_export_tests {
+    use super::*;
+    use crate::{EdgeType, FlowEdge, FlowNode};
+
+    #[test]
+    fn svg_export_emits_collapsed_trunk_attrs_badge_and_distinct_expanded_lanes() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(120.0, 80.0),
+                FlowNode::new("b", 400.0, 0.0).size(120.0, 80.0),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b").edge_type(EdgeType::Straight),
+                FlowEdge::new("e2", "a", "b").edge_type(EdgeType::Straight),
+            ],
+        );
+        let svg = state.export_svg(false);
+        assert_eq!(svg.matches(r#"<g data-edge-id=""#).count(), 1);
+        assert!(svg.contains(r#"data-trunk-id="trunk::a::b::right::left""#));
+        assert!(svg.contains(r#"data-trunk-count="2""#));
+        assert!(svg.contains(r#"data-trunk-expanded="0""#));
+        assert!(svg.contains("rx=\"10\""));
+        assert!(svg.contains(
+            r#"<g data-trunk-badge="trunk::a::b::right::left" data-trunk-count="2" data-trunk-expanded="0">"#
+        ));
+        assert!(svg.contains(">2 links</text>"));
+
+        assert!(state.toggle_trunk("trunk::a::b::right::left"));
+        let expanded = state.export_svg(false);
+        assert!(expanded.contains(r#"<g data-edge-id="e1">"#));
+        assert!(expanded.contains(r#"<g data-edge-id="e2">"#));
+        assert!(!expanded.contains("data-trunk-badge"));
+        assert!(!expanded.contains("data-trunk-expanded"));
+        assert!(!expanded.contains("data-trunk-id"));
+        assert!(!expanded.contains("2 links"));
+    }
+
+    #[test]
+    fn svg_export_emits_data_bridges_for_collapsed_and_expanded_trunks() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(140.0, 100.0),
+                FlowNode::new("b", 500.0, 0.0).size(140.0, 100.0),
+                FlowNode::new("c1", 290.0, -200.0).size(60.0, 60.0),
+                FlowNode::new("c2", 290.0, 250.0).size(60.0, 60.0),
+            ],
+            vec![
+                FlowEdge::new("t1", "a", "b")
+                    .edge_type(EdgeType::Straight)
+                    .floating(true),
+                FlowEdge::new("t2", "a", "b")
+                    .edge_type(EdgeType::Straight)
+                    .floating(true),
+                FlowEdge::new("cross", "c1", "c2")
+                    .edge_type(EdgeType::Straight)
+                    .floating(true),
+            ],
+        );
+        let svg = state.export_svg(false);
+        assert!(svg.contains(
+            r#"<g data-edge-id="t1" data-bridges="1" data-trunk-id="trunk::a::b::right::left" data-trunk-count="2" data-trunk-expanded="0">"#
+        ));
+        assert!(svg.contains(r#"<g data-edge-id="cross">"#));
+        assert!(svg.contains("data-trunk-badge"));
+
+        assert!(state.toggle_trunk("trunk::a::b::right::left"));
+        let expanded = state.export_svg(false);
+        assert!(expanded.contains(r#"<g data-edge-id="t1" data-bridges="1">"#));
+        assert!(expanded.contains(r#"<g data-edge-id="t2" data-bridges="1">"#));
+        assert!(expanded.contains(r#"<g data-edge-id="cross">"#));
+        assert!(!expanded.contains("data-trunk-badge"));
+        assert!(!expanded.contains("data-trunk-expanded"));
     }
 }

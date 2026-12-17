@@ -2616,6 +2616,7 @@ struct HistoryEntry {
     viewport: Option<Viewport>,
     paper: Paper,
     bookmarks: Vec<ViewportBookmark>,
+    expanded_trunks: Vec<String>,
 }
 
 /// The central state store for a flow graph. Wrapped in `Entity<FlowState>`.
@@ -2629,6 +2630,8 @@ pub struct FlowState {
     pub semantic_zoom: SemanticZoom,
     pub paper: Paper,
     pub bookmarks: Vec<ViewportBookmark>,
+    /// Canonical IDs of shared trunks explicitly expanded into parallel lanes.
+    pub expanded_trunks: Vec<String>,
     /// Ephemeral collaborator presence (not part of document history).
     pub collaborators: Vec<CollaboratorPresence>,
     /// Ephemeral search highlight (not part of document history).
@@ -2737,6 +2740,56 @@ impl FlowState {
         self.search_highlight.clear();
     }
 
+    /// Whether the shared trunk with `trunk_id` is currently expanded into lanes.
+    pub fn is_trunk_expanded(&self, trunk_id: &str) -> bool {
+        self.expanded_trunks.iter().any(|id| id == trunk_id)
+    }
+
+    /// Replace the expanded trunk set from a document load or external restore.
+    pub fn set_expanded_trunks(&mut self, trunks: Vec<String>) {
+        let mut filtered: Vec<String> = trunks
+            .into_iter()
+            .filter(|id| is_valid_trunk_id(id))
+            .collect();
+        filtered.sort();
+        filtered.dedup();
+        filtered.truncate(MAX_EXPANDED_TRUNKS);
+        self.expanded_trunks = filtered;
+    }
+
+    /// Expand or collapse a shared trunk, recording an undo step only on change.
+    pub fn set_trunk_expanded(&mut self, trunk_id: impl Into<String>, expanded: bool) -> bool {
+        let trunk_id = trunk_id.into();
+        if !is_valid_trunk_id(&trunk_id) || self.is_trunk_expanded(&trunk_id) == expanded {
+            return false;
+        }
+        self.push_undo();
+        if expanded {
+            self.expanded_trunks.push(trunk_id);
+        } else {
+            self.expanded_trunks.retain(|id| id != &trunk_id);
+        }
+        self.expanded_trunks.sort();
+        self.expanded_trunks.dedup();
+        self.expanded_trunks.truncate(MAX_EXPANDED_TRUNKS);
+        true
+    }
+
+    /// Toggle a shared trunk and report whether its expansion state changed.
+    pub fn toggle_trunk(&mut self, trunk_id: impl Into<String>) -> bool {
+        let trunk_id = trunk_id.into();
+        let was_expanded = self.is_trunk_expanded(&trunk_id);
+        self.set_trunk_expanded(trunk_id, !was_expanded)
+    }
+
+    /// Expand the shared trunk containing `edge_id`, if it is currently collapsed.
+    pub fn expand_trunk_for_edge(&mut self, edge_id: &EdgeId) -> bool {
+        match crate::edges::trunk_for_edge(self, edge_id) {
+            Some(trunk) if !trunk.expanded => self.set_trunk_expanded(trunk.id, true),
+            _ => false,
+        }
+    }
+
     pub fn new(nodes: Vec<FlowNode>, edges: Vec<FlowEdge>) -> Self {
         let mut node_lookup = HashMap::new();
         for (i, node) in nodes.iter().enumerate() {
@@ -2752,6 +2805,7 @@ impl FlowState {
             semantic_zoom: SemanticZoom::Auto,
             paper: Paper::default(),
             bookmarks: Vec::new(),
+            expanded_trunks: Vec::new(),
             collaborators: Vec::new(),
             search_highlight: SearchHighlight::default(),
             isolated_layer: None,
@@ -2844,6 +2898,7 @@ impl FlowState {
         self.semantic_zoom = SemanticZoom::Auto;
         self.paper = Paper::default();
         self.bookmarks.clear();
+        self.expanded_trunks.clear();
         self.collaborators.clear();
         self.search_highlight.clear();
         self.isolated_layer = None;
@@ -2880,6 +2935,7 @@ impl FlowState {
             viewport: None,
             paper: self.paper,
             bookmarks: self.bookmarks.clone(),
+            expanded_trunks: self.expanded_trunks.clone(),
         }
     }
 
@@ -2891,6 +2947,7 @@ impl FlowState {
         self.collapse_edge_visibility = entry.collapse_edge_visibility;
         self.paper = entry.paper;
         self.bookmarks = entry.bookmarks;
+        self.expanded_trunks = entry.expanded_trunks;
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
@@ -6336,5 +6393,90 @@ impl FlowState {
             .filter(|n| !n.hidden && n.z_index >= 0 && n.id != *node_id && target.intersects(n))
             .map(|n| n.id.clone())
             .collect()
+    }
+}
+#[cfg(test)]
+mod trunk_state_tests {
+    use super::*;
+
+    fn parallel_state() -> FlowState {
+        FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(120.0, 80.0),
+                FlowNode::new("b", 400.0, 0.0).size(120.0, 80.0),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b").edge_type(EdgeType::Straight),
+                FlowEdge::new("e2", "a", "b").edge_type(EdgeType::Straight),
+            ],
+        )
+    }
+
+    #[test]
+    fn expanded_trunk_toggles_validates_sorts_dedupes_and_caps_without_spurious_undo() {
+        let mut state = parallel_state();
+        assert!(state.expanded_trunks.is_empty());
+        assert!(!state.is_trunk_expanded("missing"));
+        assert!(!state.set_trunk_expanded("", true));
+        assert!(!state.set_trunk_expanded("bad\nid", true));
+        assert!(!state.set_trunk_expanded("x".repeat(MAX_TRUNK_ID_LEN + 1), true));
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(state.toggle_trunk("trunk::b"));
+        assert!(state.is_trunk_expanded("trunk::b"));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.toggle_trunk("trunk::b"));
+        assert!(!state.is_trunk_expanded("trunk::b"));
+        assert_eq!(state.undo_depth(), 2);
+        assert!(!state.set_trunk_expanded("trunk::b", false));
+        assert_eq!(state.undo_depth(), 2);
+
+        state.set_expanded_trunks(vec![
+            "trunk::z".into(),
+            "trunk::a".into(),
+            "trunk::a".into(),
+            "".into(),
+            "bad\tid".into(),
+        ]);
+        assert_eq!(state.expanded_trunks, vec!["trunk::a", "trunk::z"]);
+        assert_eq!(state.undo_depth(), 2);
+
+        let many: Vec<String> = (0..300).map(|i| format!("trunk::{i:03}")).collect();
+        state.set_expanded_trunks(many);
+        assert_eq!(state.expanded_trunks.len(), MAX_EXPANDED_TRUNKS);
+        assert!(
+            state
+                .expanded_trunks
+                .windows(2)
+                .all(|pair| pair[0] < pair[1])
+        );
+        assert_eq!(state.undo_depth(), 2);
+    }
+
+    #[test]
+    fn trunk_expansion_undo_redo_and_open_document_reset() {
+        let mut state = parallel_state();
+        let trunk = crate::edges::detect_trunks(&state).remove(0);
+        assert_eq!(trunk.edge_ids.len(), 2);
+        assert!(!trunk.expanded);
+
+        assert!(state.expand_trunk_for_edge(&"e2".into()));
+        assert!(state.is_trunk_expanded(&trunk.id));
+        assert!(!state.expand_trunk_for_edge(&"e2".into()));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert!(!state.is_trunk_expanded(&trunk.id));
+        assert!(state.redo());
+        assert!(state.is_trunk_expanded(&trunk.id));
+        assert!(!state.expand_trunk_for_edge(&"missing".into()));
+
+        state.open_document(
+            parallel_state().nodes,
+            parallel_state().edges,
+            crate::types::Viewport::default(),
+        );
+        assert!(state.expanded_trunks.is_empty());
+        assert_eq!(state.undo_depth(), 0);
+        assert_eq!(state.redo_depth(), 0);
     }
 }

@@ -95,8 +95,8 @@ pub(crate) fn toolbar_position(
             candidates.push(clamp(left, anchor.y + anchor.h + 12.));
         }
     }
-    for step in 1..=3 {
-        let gap = 12. + step as f32 * h;
+    for step in 1..=8 {
+        let gap = 12. + step as f32 * (h * 0.5);
         candidates.push(clamp(x, anchor.y - h - gap));
         candidates.push(clamp(x, anchor.y + anchor.h + gap));
     }
