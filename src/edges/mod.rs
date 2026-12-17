@@ -144,6 +144,18 @@ pub struct RouteBounds {
     pub max_y: f32,
 }
 
+/// A connector label resolved to a world-space position with collision avoidance.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedEdgeLabel {
+    pub edge_id: EdgeId,
+    pub target: EdgeLabelTarget,
+    pub text: SharedString,
+    pub center: FlowPoint,
+    pub size: (f32, f32),
+    pub pinned: bool,
+    pub t: f32,
+}
+
 fn point_along_polyline(points: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> {
     let total: f32 = points
         .windows(2)
@@ -165,6 +177,38 @@ fn point_along_polyline(points: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> 
         remaining -= len;
     }
     points.last().copied()
+}
+
+fn point_and_normal_along_polyline(
+    points: &[RoutePoint],
+    frac: f32,
+) -> Option<(RoutePoint, (f32, f32))> {
+    let total: f32 = points
+        .windows(2)
+        .map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))
+        .sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut remaining = total * frac.clamp(0.0, 1.0);
+    let mut last_normal = None;
+    for s in points.windows(2) {
+        let dx = s[1].0 - s[0].0;
+        let dy = s[1].1 - s[0].1;
+        let len = dx.hypot(dy);
+        if len <= 0.0 {
+            continue;
+        }
+        let normal = (-dy / len, dx / len);
+        last_normal = Some(normal);
+        if remaining <= len {
+            let t = (remaining / len).clamp(0.0, 1.0);
+            return Some(((s[0].0 + dx * t, s[0].1 + dy * t), normal));
+        }
+        remaining -= len;
+    }
+    let last = *points.last()?;
+    Some((last, last_normal.unwrap_or((0.0, 1.0))))
 }
 
 impl EdgeRoute {
@@ -483,6 +527,316 @@ fn world_route_ignoring(
     } else {
         Some(route)
     }
+}
+
+/// Resolve a connector label position along the world-space route.
+pub fn edge_label_anchor(
+    state: &FlowState,
+    edge: &FlowEdge,
+    t: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> Option<FlowPoint> {
+    let route = world_route(state, edge)?;
+    if (t - 0.5).abs() < 1e-4 && offset_x == 0.0 && offset_y == 0.0 {
+        let (x, y) = route.label_position();
+        return Some(FlowPoint::new(x, y));
+    }
+    let samples = route.samples();
+    let (x, y) = point_along_polyline(samples.as_ref(), t.clamp(0.02, 0.98))?;
+    Some(FlowPoint::new(x + offset_x, y + offset_y))
+}
+
+/// Project a world-space point onto an edge route as a persisted label placement.
+pub fn project_point_to_edge(
+    state: &FlowState,
+    edge: &FlowEdge,
+    point: FlowPoint,
+) -> Option<EdgeLabelPlacement> {
+    let route = world_route(state, edge)?;
+    let samples = route.samples();
+    if samples.len() < 2 {
+        return None;
+    }
+    let total: f32 = samples
+        .windows(2)
+        .map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))
+        .sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut best_dist = f32::INFINITY;
+    let mut best = (samples[0].0, samples[0].1, 0.0_f32);
+    let mut accumulated = 0.0;
+    for s in samples.windows(2) {
+        let dx = s[1].0 - s[0].0;
+        let dy = s[1].1 - s[0].1;
+        let len = dx.hypot(dy);
+        if len > 0.001 {
+            let len_sq = dx * dx + dy * dy;
+            let u = (((point.x - s[0].0) * dx + (point.y - s[0].1) * dy) / len_sq).clamp(0.0, 1.0);
+            let cx = s[0].0 + dx * u;
+            let cy = s[0].1 + dy * u;
+            let dist = (point.x - cx).hypot(point.y - cy);
+            if dist < best_dist {
+                best_dist = dist;
+                best = (cx, cy, (accumulated + len * u) / total);
+            }
+        }
+        accumulated += len;
+    }
+    let t = best.2.clamp(0.05, 0.95);
+    let mut dx = point.x - best.0;
+    let mut dy = point.y - best.1;
+    if dx.hypot(dy) <= 10.0 {
+        return Some(EdgeLabelPlacement {
+            t,
+            offset_x: 0.0,
+            offset_y: 0.0,
+        });
+    }
+    let distance = dx.hypot(dy);
+    if distance > 120.0 {
+        dx *= 120.0 / distance;
+        dy *= 120.0 / distance;
+    }
+    let offset_x = dx.clamp(-120.0, 120.0);
+    let offset_y = dy.clamp(-120.0, 120.0);
+    Some(EdgeLabelPlacement {
+        t,
+        offset_x,
+        offset_y,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct LabelBox {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+impl LabelBox {
+    fn centered(center: FlowPoint, (w, h): (f32, f32)) -> Self {
+        Self {
+            x: center.x - w * 0.5,
+            y: center.y - h * 0.5,
+            w,
+            h,
+        }
+    }
+
+    fn inflate(self, pad: f32) -> Self {
+        Self {
+            x: self.x - pad,
+            y: self.y - pad,
+            w: self.w + pad * 2.0,
+            h: self.h + pad * 2.0,
+        }
+    }
+
+    fn intersects(self, other: Self) -> bool {
+        self.x < other.x + other.w
+            && self.x + self.w > other.x
+            && self.y < other.y + other.h
+            && self.y + self.h > other.y
+    }
+
+    fn overlap_area(self, other: Self) -> f32 {
+        let overlap_w = (self.x + self.w).min(other.x + other.w) - self.x.max(other.x);
+        let overlap_h = (self.y + self.h).min(other.y + other.h) - self.y.max(other.y);
+        if overlap_w > 0.0 && overlap_h > 0.0 {
+            overlap_w * overlap_h
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Resolve every connector label in world space, avoiding nodes, markers, and other labels.
+pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
+    let node_obstacles: Vec<LabelBox> = state
+        .nodes
+        .iter()
+        .filter(|n| !n.hidden && (n.z_index >= 0 || n.collapsed))
+        .map(|n| {
+            let (w, h) = n.dimensions();
+            LabelBox {
+                x: n.position.x,
+                y: n.position.y,
+                w,
+                h,
+            }
+            .inflate(6.0)
+        })
+        .collect();
+    let mut placed_rects: Vec<LabelBox> = Vec::new();
+    let mut placed: Vec<PlacedEdgeLabel> = Vec::new();
+    for edge in &state.edges {
+        if edge.hidden || edge.temporary {
+            continue;
+        }
+        let Some(route) = world_route(state, edge) else {
+            continue;
+        };
+        let samples = route.samples();
+        let [start_marker, end_marker] = route.marker_anchors();
+        let marker_boxes = [
+            LabelBox::centered(
+                FlowPoint::new(start_marker.0.0, start_marker.0.1),
+                (24.0, 24.0),
+            ),
+            LabelBox::centered(FlowPoint::new(end_marker.0.0, end_marker.0.1), (24.0, 24.0)),
+        ];
+        let mut labels: Vec<(EdgeLabelTarget, SharedString, EdgeLabelPlacement, bool)> = Vec::new();
+        if let Some(text) = &edge.label
+            && !text.trim().is_empty()
+        {
+            labels.push((
+                EdgeLabelTarget::Primary,
+                text.clone(),
+                edge.label_placement.unwrap_or_default(),
+                edge.label_placement.is_some(),
+            ));
+        }
+        for extra in &edge.extra_labels {
+            if extra.text.trim().is_empty() {
+                continue;
+            }
+            let pinned = extra.offset_x.abs() > 0.5 || extra.offset_y.abs() > 0.5;
+            labels.push((
+                EdgeLabelTarget::Extra(extra.id.clone()),
+                extra.text.clone(),
+                EdgeLabelPlacement {
+                    t: extra.t,
+                    offset_x: extra.offset_x,
+                    offset_y: extra.offset_y,
+                },
+                pinned,
+            ));
+        }
+        for (target, text, placement, pinned) in labels {
+            let w = (text.replace('\n', " ").chars().count() as f32 * 7.2 + 18.0).max(28.0);
+            let h = 22.0;
+            let Some(desired) = edge_label_anchor(
+                state,
+                edge,
+                placement.t,
+                placement.offset_x,
+                placement.offset_y,
+            ) else {
+                continue;
+            };
+            let overlaps_any = |center: FlowPoint| -> bool {
+                let rect = LabelBox::centered(center, (w, h));
+                marker_boxes.iter().any(|b| rect.intersects(*b))
+                    || node_obstacles.iter().any(|b| rect.intersects(*b))
+                    || placed_rects.iter().any(|b| rect.intersects(*b))
+            };
+            let overlap_area = |center: FlowPoint| -> f32 {
+                let rect = LabelBox::centered(center, (w, h));
+                let label_overlap: f32 = placed_rects.iter().map(|b| rect.overlap_area(*b)).sum();
+                let marker_overlap: f32 = marker_boxes.iter().map(|b| rect.overlap_area(*b)).sum();
+                let node_overlap: f32 = node_obstacles.iter().map(|b| rect.overlap_area(*b)).sum();
+                label_overlap * 4.0 + marker_overlap * 3.0 + node_overlap
+            };
+            let normal_at = |t: f32| {
+                point_and_normal_along_polyline(samples.as_ref(), t.clamp(0.02, 0.98))
+                    .map(|(_, normal)| normal)
+                    .unwrap_or((0.0, 1.0))
+            };
+            let chosen = if pinned {
+                let rect = LabelBox::centered(desired, (w, h));
+                if !placed_rects.iter().any(|placed| rect.intersects(*placed)) {
+                    desired
+                } else {
+                    let normal = normal_at(placement.t);
+                    let step = h + 6.0;
+                    let mut best_center = desired;
+                    let mut best_area = overlap_area(desired);
+                    for distance in [step, -step, step * 2.0, -step * 2.0] {
+                        let candidate = FlowPoint::new(
+                            desired.x + normal.0 * distance,
+                            desired.y + normal.1 * distance,
+                        );
+                        let area = overlap_area(candidate);
+                        if area < best_area {
+                            best_area = area;
+                            best_center = candidate;
+                        }
+                    }
+                    best_center
+                }
+            } else if !overlaps_any(desired) {
+                desired
+            } else {
+                let normal = normal_at(placement.t);
+                let mut candidates: Vec<FlowPoint> = Vec::new();
+                for distance in [22.0, -22.0, 42.0, -42.0] {
+                    candidates.push(FlowPoint::new(
+                        desired.x + normal.0 * distance,
+                        desired.y + normal.1 * distance,
+                    ));
+                }
+                for tc in [
+                    placement.t + 0.12,
+                    placement.t - 0.12,
+                    placement.t + 0.24,
+                    placement.t - 0.24,
+                    0.5,
+                    0.25,
+                    0.75,
+                    0.16,
+                    0.84,
+                ] {
+                    let tc = tc.clamp(0.12, 0.88);
+                    let Some((point, candidate_normal)) =
+                        point_and_normal_along_polyline(samples.as_ref(), tc)
+                    else {
+                        continue;
+                    };
+                    let base =
+                        FlowPoint::new(point.0 + placement.offset_x, point.1 + placement.offset_y);
+                    for distance in [0.0, 22.0, -22.0] {
+                        candidates.push(FlowPoint::new(
+                            base.x + candidate_normal.0 * distance,
+                            base.y + candidate_normal.1 * distance,
+                        ));
+                    }
+                }
+                if let Some(clear) = candidates.iter().copied().find(|c| !overlaps_any(*c)) {
+                    clear
+                } else {
+                    let mut best_center = desired;
+                    let mut best_area = f32::INFINITY;
+                    for candidate in candidates {
+                        let area = overlap_area(candidate);
+                        if area < best_area {
+                            best_area = area;
+                            best_center = candidate;
+                        }
+                    }
+                    if best_area.is_finite() {
+                        best_center
+                    } else {
+                        desired
+                    }
+                }
+            };
+            placed_rects.push(LabelBox::centered(chosen, (w, h)).inflate(4.0));
+            placed.push(PlacedEdgeLabel {
+                edge_id: edge.id.clone(),
+                target,
+                text,
+                center: chosen,
+                size: (w, h),
+                pinned,
+                t: placement.t,
+            });
+        }
+    }
+    placed
 }
 
 /// Compute the world-space bounding box of a visible edge route.
@@ -1089,6 +1443,7 @@ pub fn compute_edge_label_position(state: &FlowState, edge: &FlowEdge) -> Option
 }
 
 /// Find an unobstructed, centered label rectangle along the actual route.
+#[allow(dead_code)]
 pub(crate) fn label_rect(
     state: &FlowState,
     edge: &FlowEdge,
