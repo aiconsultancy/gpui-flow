@@ -1163,6 +1163,130 @@ mod remediation_tests {
         assert_eq!(state.viewport, before);
         assert!(state.viewport_transition.is_none());
     }
+
+    #[test]
+    fn collaborator_presence_tracks_validity_dedupes_caps_and_resets_on_open_document() {
+        let collaborator = |id: &str| CollaboratorPresence {
+            id: id.into(),
+            name: "Ada Lovelace".into(),
+            color: 0x3b82f6,
+            cursor: None,
+            selection: Vec::new(),
+            viewport: None,
+        };
+        let mut state = FlowState::new(nodes(), vec![]);
+        assert!(state.collaborators.is_empty());
+
+        let mut invalid = collaborator("bad");
+        invalid.name = "   ".into();
+        let mut updated = collaborator("alice");
+        updated.name = "Alice Updated".into();
+        state.set_collaborators(vec![
+            invalid.clone(),
+            collaborator("alice"),
+            collaborator("bob"),
+            updated.clone(),
+        ]);
+        assert_eq!(state.collaborators.len(), 2);
+        assert_eq!(state.collaborators[0], updated);
+        assert_eq!(state.collaborators[1].id, "bob");
+
+        let capped: Vec<CollaboratorPresence> = (0..MAX_COLLABORATORS + 5)
+            .map(|index| collaborator(&format!("user-{index}")))
+            .collect();
+        state.set_collaborators(capped);
+        assert_eq!(state.collaborators.len(), MAX_COLLABORATORS);
+
+        assert!(!state.upsert_collaborator(invalid));
+        assert!(!state.upsert_collaborator(collaborator("overflow")));
+        let mut changed = collaborator("user-0");
+        changed.color = 0x0f766e;
+        assert!(state.upsert_collaborator(changed));
+        assert_eq!(state.collaborators.len(), MAX_COLLABORATORS);
+        assert_eq!(state.collaborators[0].color, 0x0f766e);
+
+        assert!(state.remove_collaborator("user-0"));
+        assert!(!state.remove_collaborator("user-0"));
+        assert_eq!(state.collaborators.len(), MAX_COLLABORATORS - 1);
+        assert!(state.upsert_collaborator(collaborator("newcomer")));
+        assert_eq!(state.collaborators.len(), MAX_COLLABORATORS);
+
+        state.open_document(nodes(), vec![], Viewport::default());
+        assert!(state.collaborators.is_empty());
+    }
+
+    #[test]
+    fn focus_region_animates_or_snaps_with_clamped_zoom_and_rejects_unavailable_regions() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("region", 100.0, 80.0).size(300.0, 160.0),
+                FlowNode::new("hidden", 0.0, 0.0).size(100.0, 100.0),
+            ],
+            vec![],
+        );
+        state.nodes[1].hidden = true;
+
+        assert!(state.focus_region("region", 44.0, 800.0, 600.0, false));
+        let transition = state
+            .viewport_transition
+            .expect("animated focus should create a transition");
+        assert_eq!(transition.duration_ms, CAMERA_TRANSITION_MS);
+        assert_eq!(transition.from, Viewport::default());
+        assert_eq!(
+            transition.to,
+            Viewport {
+                x: 25.0,
+                y: 60.0,
+                zoom: 1.5,
+            }
+        );
+        let started = transition.started_at;
+        assert!(!state.step_viewport_transition(
+            started
+                + std::time::Duration::from_millis(CAMERA_TRANSITION_MS)
+                + std::time::Duration::from_millis(1)
+        ));
+        assert_eq!(state.viewport, transition.to);
+
+        assert!(state.focus_region("region", 44.0, 800.0, 600.0, true));
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 25.0,
+                y: 60.0,
+                zoom: 1.5,
+            }
+        );
+
+        // Tiny region clamps to 1.5 at the top even when max_zoom is larger.
+        state
+            .nodes
+            .push(FlowNode::new("tiny", 0.0, 0.0).size(10.0, 10.0));
+        assert!(state.focus_region("tiny", 0.0, 800.0, 600.0, true));
+        assert_eq!(state.viewport.zoom, 1.5);
+
+        // Huge region clamps to min_zoom at the bottom.
+        state
+            .nodes
+            .push(FlowNode::new("huge", 0.0, 0.0).size(5000.0, 5000.0));
+        assert!(state.focus_region("huge", 0.0, 800.0, 600.0, true));
+        assert_eq!(state.viewport.zoom, state.min_zoom);
+
+        // Disabling normal zoom room lowers the upper clamp with max_zoom.
+        state.max_zoom = 1.2;
+        assert!(state.focus_region("tiny", 0.0, 800.0, 600.0, true));
+        assert_eq!(state.viewport.zoom, 1.2);
+
+        let before = state.viewport;
+        state.viewport_transition = None;
+        assert!(!state.focus_region("hidden", 44.0, 800.0, 600.0, false));
+        assert!(!state.focus_region("missing", 44.0, 800.0, 600.0, false));
+        assert!(!state.focus_region("region", 44.0, 0.0, 600.0, false));
+        assert!(!state.focus_region("region", 44.0, 800.0, -1.0, false));
+        assert!(state.viewport_transition.is_none());
+        assert_eq!(state.viewport, before);
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -1200,6 +1324,8 @@ pub struct FlowState {
     pub viewport: Viewport,
     pub paper: Paper,
     pub bookmarks: Vec<ViewportBookmark>,
+    /// Ephemeral collaborator presence (not part of document history).
+    pub collaborators: Vec<CollaboratorPresence>,
     pub(crate) canvas_size: Option<(f32, f32)>,
     pub handle_bounds: HashMap<HandleKey, ResolvedHandle>,
     // Interaction state
@@ -1289,6 +1415,7 @@ impl FlowState {
             viewport: Viewport::default(),
             paper: Paper::default(),
             bookmarks: Vec::new(),
+            collaborators: Vec::new(),
             canvas_size: None,
             handle_bounds: HashMap::new(),
             drag_state: None,
@@ -1369,6 +1496,7 @@ impl FlowState {
         self.set_viewport(viewport);
         self.paper = Paper::default();
         self.bookmarks.clear();
+        self.collaborators.clear();
         self.undo_stack.clear();
         self.redo_stack.clear();
     }
@@ -3596,6 +3724,104 @@ impl FlowState {
             return false;
         };
         self.jump_to_bookmark(index, reduce_motion)
+    }
+
+    /// Replace the ephemeral collaborator presence list.
+    ///
+    /// Invalid entries are dropped, duplicate ids keep the last valid entry in
+    /// place, and the list is capped at `MAX_COLLABORATORS`.
+    pub fn set_collaborators(&mut self, collaborators: Vec<CollaboratorPresence>) {
+        let mut next: Vec<CollaboratorPresence> = Vec::new();
+        for collaborator in collaborators {
+            if !collaborator.is_valid() {
+                continue;
+            }
+            if let Some(existing) = next
+                .iter_mut()
+                .find(|existing| existing.id == collaborator.id)
+            {
+                *existing = collaborator;
+            } else {
+                next.push(collaborator);
+            }
+        }
+        next.truncate(MAX_COLLABORATORS);
+        self.collaborators = next;
+    }
+
+    /// Insert or update a collaborator by id. Returns `false` for invalid
+    /// presence or when adding a new collaborator beyond `MAX_COLLABORATORS`.
+    pub fn upsert_collaborator(&mut self, collaborator: CollaboratorPresence) -> bool {
+        if !collaborator.is_valid() {
+            return false;
+        }
+        if let Some(existing) = self
+            .collaborators
+            .iter_mut()
+            .find(|existing| existing.id == collaborator.id)
+        {
+            *existing = collaborator;
+            return true;
+        }
+        if self.collaborators.len() >= MAX_COLLABORATORS {
+            return false;
+        }
+        self.collaborators.push(collaborator);
+        true
+    }
+
+    /// Remove a collaborator by id. Returns whether an entry was removed.
+    pub fn remove_collaborator(&mut self, id: &str) -> bool {
+        let before = self.collaborators.len();
+        self.collaborators
+            .retain(|collaborator| collaborator.id != id);
+        self.collaborators.len() != before
+    }
+
+    /// Focus a visible named region node, fitting its bounds with padding.
+    pub fn focus_region(
+        &mut self,
+        node_id: &str,
+        padding: f32,
+        width: f32,
+        height: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        if width <= 0.0 || height <= 0.0 || !width.is_finite() || !height.is_finite() {
+            return false;
+        }
+        let Some(node) = self
+            .nodes
+            .iter()
+            .find(|node| !node.hidden && node.id.as_str() == node_id)
+        else {
+            return false;
+        };
+        let (node_width, node_height) = node.dimensions();
+        if !node_width.is_finite() || !node_height.is_finite() {
+            return false;
+        }
+        let content_width = (node_width + padding * 2.0).max(1.0);
+        let content_height = (node_height + padding * 2.0).max(1.0);
+        let zoom = (width / content_width)
+            .min(height / content_height)
+            .clamp(self.min_zoom, self.max_zoom.min(1.5));
+        let center_x = node.position.x + node_width * 0.5;
+        let center_y = node.position.y + node_height * 0.5;
+        let target = Viewport {
+            x: width * 0.5 - center_x * zoom,
+            y: height * 0.5 - center_y * zoom,
+            zoom,
+        };
+        self.animate_viewport_to(
+            target,
+            if reduce_motion {
+                0
+            } else {
+                CAMERA_TRANSITION_MS
+            },
+        );
+        true
     }
 
     /// Start a smooth cubic ease-out viewport transition toward `target`.
