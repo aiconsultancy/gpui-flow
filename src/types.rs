@@ -24,6 +24,12 @@ pub const MAX_EXPANDED_TRUNKS: usize = 256;
 /// Maximum accepted byte length of a shared trunk identifier.
 pub const MAX_TRUNK_ID_LEN: usize = 256;
 
+/// Maximum number of layout constraints persisted on a flow state.
+pub const MAX_LAYOUT_CONSTRAINTS: usize = 256;
+
+/// Maximum accepted byte length of a layout constraint identifier.
+pub const MAX_CONSTRAINT_ID_LEN: usize = 128;
+
 /// Whether `id` is a non-empty, bounded trunk identifier without control characters.
 pub fn is_valid_trunk_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_TRUNK_ID_LEN && !id.chars().any(char::is_control)
@@ -321,6 +327,124 @@ impl ShapeStyle {
     }
 }
 
+/// Relative placement relationship enforced between two nodes during layout runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConstraintKind {
+    LeftOf,
+    RightOf,
+    Above,
+    Below,
+    SameRow,
+    SameColumn,
+    RelativeOffset,
+}
+
+impl ConstraintKind {
+    pub const ALL: [ConstraintKind; 7] = [
+        Self::LeftOf,
+        Self::RightOf,
+        Self::Above,
+        Self::Below,
+        Self::SameRow,
+        Self::SameColumn,
+        Self::RelativeOffset,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::LeftOf => "left_of",
+            Self::RightOf => "right_of",
+            Self::Above => "above",
+            Self::Below => "below",
+            Self::SameRow => "same_row",
+            Self::SameColumn => "same_column",
+            Self::RelativeOffset => "relative_offset",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::LeftOf => "Left of",
+            Self::RightOf => "Right of",
+            Self::Above => "Above",
+            Self::Below => "Below",
+            Self::SameRow => "Same row",
+            Self::SameColumn => "Same column",
+            Self::RelativeOffset => "Keep offset",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::LeftOf => "Left of",
+            Self::RightOf => "Right of",
+            Self::Above => "Above",
+            Self::Below => "Below",
+            Self::SameRow => "Same row",
+            Self::SameColumn => "Same col",
+            Self::RelativeOffset => "Offset",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.id() == id)
+    }
+}
+
+/// Persistent relative placement constraint between a subject and an anchor node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutConstraint {
+    pub id: SharedString,
+    pub subject: NodeId,
+    pub anchor: NodeId,
+    pub kind: ConstraintKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<FlowPoint>,
+}
+
+impl LayoutConstraint {
+    pub fn new(
+        id: impl Into<SharedString>,
+        subject: impl Into<NodeId>,
+        anchor: impl Into<NodeId>,
+        kind: ConstraintKind,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            subject: subject.into(),
+            anchor: anchor.into(),
+            kind,
+            offset: None,
+        }
+    }
+
+    pub fn with_offset(mut self, offset: FlowPoint) -> Self {
+        self.offset = Some(offset);
+        self
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let id = self.id.as_str();
+        if id.is_empty() || id.len() > MAX_CONSTRAINT_ID_LEN || id.chars().any(char::is_control) {
+            return false;
+        }
+        if self.subject.is_empty() || self.anchor.is_empty() || self.subject == self.anchor {
+            return false;
+        }
+        match self.kind {
+            ConstraintKind::RelativeOffset => self.offset.is_some_and(|point| {
+                point.x.is_finite()
+                    && point.y.is_finite()
+                    && point.x.abs() <= 1e6
+                    && point.y.abs() <= 1e6
+            }),
+            _ => self.offset.is_none(),
+        }
+    }
+}
+
 /// A node in the flow graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowNode {
@@ -367,6 +491,9 @@ pub struct FlowNode {
     /// Whether this layer is locked against dragging, resizing, editing, and deletion.
     #[serde(default, skip_serializing_if = "is_false")]
     pub locked: bool,
+    /// Whether this node stays fixed in place during layout runs while remaining manually editable.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pinned: bool,
     /// Size of the boundary before it was collapsed, restored on expansion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_size: Option<(f32, f32)>,
@@ -494,6 +621,7 @@ impl FlowNode {
             collapsed: false,
             user_hidden: false,
             locked: false,
+            pinned: false,
             expanded_size: None,
             width: None,
             height: None,
@@ -548,6 +676,11 @@ impl FlowNode {
 
     pub fn locked(mut self, locked: bool) -> Self {
         self.locked = locked;
+        self
+    }
+
+    pub fn pinned(mut self, pinned: bool) -> Self {
+        self.pinned = pinned;
         self
     }
 
@@ -2037,5 +2170,170 @@ mod trunk_id_tests {
         assert!(!is_valid_trunk_id("trunk\u{7}id"));
         assert!(is_valid_trunk_id(&"x".repeat(MAX_TRUNK_ID_LEN)));
         assert!(!is_valid_trunk_id(&"x".repeat(MAX_TRUNK_ID_LEN + 1)));
+    }
+}
+
+#[cfg(test)]
+mod layout_constraint_tests {
+    use super::*;
+
+    #[test]
+    fn flow_node_pinned_flag_omits_default_round_trips_and_stays_draggable() {
+        let default_node = FlowNode::new("n", 10., 20.);
+        assert!(!default_node.pinned);
+        let default_json = serde_json::to_string(&default_node).unwrap();
+        assert!(!default_json.contains("pinned"));
+        let decoded: FlowNode = serde_json::from_str(&default_json).unwrap();
+        assert!(!decoded.pinned);
+
+        let pinned = FlowNode::new("n", 10., 20.).pinned(true);
+        assert!(pinned.pinned);
+        assert!(!pinned.locked);
+        assert!(pinned.draggable);
+        assert!(pinned.can_start_drag_at(0.0));
+        assert!(pinned.can_start_drag_at(12.0));
+        let json = serde_json::to_string(&pinned).unwrap();
+        assert!(json.contains(r#""pinned":true"#));
+        let decoded: FlowNode = serde_json::from_str(&json).unwrap();
+        assert!(decoded.pinned);
+        assert_eq!(decoded, pinned);
+
+        let locked_pinned = FlowNode::new("n", 10., 20.).pinned(true).locked(true);
+        assert!(locked_pinned.pinned);
+        assert!(!locked_pinned.can_start_drag_at(0.0));
+
+        let repinned = FlowNode::new("n", 0., 0.).pinned(true).pinned(false);
+        assert!(!repinned.pinned);
+        assert!(!serde_json::to_string(&repinned).unwrap().contains("pinned"));
+    }
+
+    #[test]
+    fn constraint_kind_ids_labels_and_from_id_round_trip() {
+        assert_eq!(ConstraintKind::ALL.len(), 7);
+        let expected = [
+            ("left_of", "Left of", "Left of"),
+            ("right_of", "Right of", "Right of"),
+            ("above", "Above", "Above"),
+            ("below", "Below", "Below"),
+            ("same_row", "Same row", "Same row"),
+            ("same_column", "Same column", "Same col"),
+            ("relative_offset", "Keep offset", "Offset"),
+        ];
+        for (kind, (id, label, short)) in ConstraintKind::ALL.into_iter().zip(expected) {
+            assert_eq!(kind.id(), id);
+            assert_eq!(kind.label(), label);
+            assert_eq!(kind.short_label(), short);
+            assert_eq!(ConstraintKind::from_id(id), Some(kind));
+            assert_eq!(ConstraintKind::from_id(&id.to_uppercase()), None);
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{id}\""));
+            let decoded: ConstraintKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, kind);
+        }
+        assert_eq!(ConstraintKind::from_id("unknown"), None);
+    }
+
+    #[test]
+    fn layout_constraint_serde_round_trips_and_validates() {
+        let base = LayoutConstraint::new("lc-1", "a", "b", ConstraintKind::LeftOf);
+        assert!(base.is_valid());
+        let json = serde_json::to_string(&base).unwrap();
+        assert!(json.contains(r#""kind":"left_of""#));
+        assert!(!json.contains("offset"));
+        let decoded: LayoutConstraint = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, base);
+
+        for kind in ConstraintKind::ALL {
+            if kind == ConstraintKind::RelativeOffset {
+                continue;
+            }
+            let constraint = LayoutConstraint::new("lc", "a", "b", kind);
+            assert!(constraint.is_valid());
+            assert!(
+                !constraint
+                    .clone()
+                    .with_offset(FlowPoint::new(10.0, -5.0))
+                    .is_valid()
+            );
+        }
+
+        let offset = LayoutConstraint::new("lc-2", "a", "b", ConstraintKind::RelativeOffset)
+            .with_offset(FlowPoint::new(120.5, -48.0));
+        assert!(offset.is_valid());
+        let json = serde_json::to_string(&offset).unwrap();
+        assert!(json.contains(r#""kind":"relative_offset""#));
+        assert!(json.contains(r#""offset":{"x":120.5,"y":-48.0}"#));
+        let decoded: LayoutConstraint = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, offset);
+
+        assert!(!LayoutConstraint::new("lc", "a", "b", ConstraintKind::RelativeOffset).is_valid());
+        for bad_offset in [
+            FlowPoint::new(f32::NAN, 0.0),
+            FlowPoint::new(0.0, f32::INFINITY),
+            FlowPoint::new(1e6 + 1.0, 0.0),
+            FlowPoint::new(0.0, -1e6 - 1.0),
+        ] {
+            assert!(
+                !LayoutConstraint::new("lc", "a", "b", ConstraintKind::RelativeOffset)
+                    .with_offset(bad_offset)
+                    .is_valid()
+            );
+        }
+        assert!(
+            LayoutConstraint::new("lc", "a", "b", ConstraintKind::RelativeOffset)
+                .with_offset(FlowPoint::new(1e6, -1e6))
+                .is_valid()
+        );
+
+        assert!(!LayoutConstraint::new("", "a", "b", ConstraintKind::LeftOf).is_valid());
+        assert!(
+            !LayoutConstraint::new(
+                "x".repeat(MAX_CONSTRAINT_ID_LEN + 1),
+                "a",
+                "b",
+                ConstraintKind::LeftOf
+            )
+            .is_valid()
+        );
+        assert!(
+            LayoutConstraint::new(
+                "x".repeat(MAX_CONSTRAINT_ID_LEN),
+                "a",
+                "b",
+                ConstraintKind::LeftOf
+            )
+            .is_valid()
+        );
+        assert!(
+            !LayoutConstraint::new(
+                "lc
+1",
+                "a",
+                "b",
+                ConstraintKind::LeftOf
+            )
+            .is_valid()
+        );
+        assert!(!LayoutConstraint::new("lc", "a", "a", ConstraintKind::LeftOf).is_valid());
+        assert!(!LayoutConstraint::new("lc", "", "b", ConstraintKind::LeftOf).is_valid());
+        assert!(!LayoutConstraint::new("lc", "a", "", ConstraintKind::LeftOf).is_valid());
+
+        assert!(
+            serde_json::from_str::<LayoutConstraint>(
+                r#"{"id":"lc","subject":"a","anchor":"b","kind":"left_of","extra":1}"#
+            )
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<LayoutConstraint>(
+                r#"{"id":"lc","subject":"a","anchor":"b","kind":"bogus"}"#
+            )
+            .is_err()
+        );
+        let missing_offset: LayoutConstraint = serde_json::from_str(
+            r#"{"id":"lc","subject":"a","anchor":"b","kind":"relative_offset"}"#,
+        )
+        .unwrap();
+        assert!(!missing_offset.is_valid());
     }
 }

@@ -2617,6 +2617,7 @@ struct HistoryEntry {
     paper: Paper,
     bookmarks: Vec<ViewportBookmark>,
     expanded_trunks: Vec<String>,
+    layout_constraints: Vec<LayoutConstraint>,
 }
 
 /// The central state store for a flow graph. Wrapped in `Entity<FlowState>`.
@@ -2632,6 +2633,8 @@ pub struct FlowState {
     pub bookmarks: Vec<ViewportBookmark>,
     /// Canonical IDs of shared trunks explicitly expanded into parallel lanes.
     pub expanded_trunks: Vec<String>,
+    /// Persistent relative placement constraints enforced during layout runs.
+    pub layout_constraints: Vec<LayoutConstraint>,
     /// Ephemeral collaborator presence (not part of document history).
     pub collaborators: Vec<CollaboratorPresence>,
     /// Ephemeral search highlight (not part of document history).
@@ -2806,6 +2809,7 @@ impl FlowState {
             paper: Paper::default(),
             bookmarks: Vec::new(),
             expanded_trunks: Vec::new(),
+            layout_constraints: Vec::new(),
             collaborators: Vec::new(),
             search_highlight: SearchHighlight::default(),
             isolated_layer: None,
@@ -2899,6 +2903,7 @@ impl FlowState {
         self.paper = Paper::default();
         self.bookmarks.clear();
         self.expanded_trunks.clear();
+        self.layout_constraints.clear();
         self.collaborators.clear();
         self.search_highlight.clear();
         self.isolated_layer = None;
@@ -2936,6 +2941,7 @@ impl FlowState {
             paper: self.paper,
             bookmarks: self.bookmarks.clone(),
             expanded_trunks: self.expanded_trunks.clone(),
+            layout_constraints: self.layout_constraints.clone(),
         }
     }
 
@@ -2948,6 +2954,7 @@ impl FlowState {
         self.paper = entry.paper;
         self.bookmarks = entry.bookmarks;
         self.expanded_trunks = entry.expanded_trunks;
+        self.layout_constraints = entry.layout_constraints;
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
@@ -3054,6 +3061,8 @@ impl FlowState {
         }
         self.collapsed_nodes.retain(|root| root != id);
         self.collapse_node_visibility.remove(id);
+        self.layout_constraints
+            .retain(|constraint| constraint.subject != *id && constraint.anchor != *id);
         self.handle_bounds.retain(|(node, _), _| node != id);
         self.rebuild_lookup();
         self.prune_isolated_layer();
@@ -4650,6 +4659,23 @@ impl FlowState {
             self.edges.push(cloned_edge);
         }
 
+        let copied_constraints = self.layout_constraints.clone();
+        for original in copied_constraints {
+            if self.layout_constraints.len() >= MAX_LAYOUT_CONSTRAINTS {
+                break;
+            }
+            let (Some(subject), Some(anchor)) =
+                (id_map.get(&original.subject), id_map.get(&original.anchor))
+            else {
+                continue;
+            };
+            let mut cloned = original;
+            cloned.id = self.unique_constraint_id();
+            cloned.subject = subject.clone();
+            cloned.anchor = anchor.clone();
+            self.layout_constraints.push(cloned);
+        }
+
         pasted_count
     }
 
@@ -5213,6 +5239,206 @@ impl FlowState {
         };
         let next = !node.locked;
         self.set_node_locked(node_id, next)
+    }
+
+    /// Set whether a node stays fixed during layout runs while remaining manually editable.
+    pub fn set_node_pinned(&mut self, node_id: &str, pinned: bool) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let id: NodeId = node_id.into();
+        let Some(index) = self.node_index(&id) else {
+            return false;
+        };
+        if self.nodes[index].locked || self.nodes[index].pinned == pinned {
+            return false;
+        }
+        self.push_undo();
+        self.nodes[index].pinned = pinned;
+        true
+    }
+
+    /// Toggle whether a node stays fixed during layout runs.
+    pub fn toggle_node_pinned(&mut self, node_id: &str) -> bool {
+        let id: NodeId = node_id.into();
+        let Some(node) = self.get_node(&id) else {
+            return false;
+        };
+        let next = !node.pinned;
+        self.set_node_pinned(node_id, next)
+    }
+
+    /// Pin all unlocked selected visible nodes, or unpin them when all are already pinned.
+    pub fn toggle_selected_pinned(&mut self) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let targets: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                node.selected
+                    && !node.locked
+                    && !node.hidden
+                    && !node.user_hidden
+                    && node.stroke_points.is_empty()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let pin_all = targets.iter().any(|&index| !self.nodes[index].pinned);
+        self.push_undo();
+        for index in targets {
+            self.nodes[index].pinned = pin_all;
+        }
+        true
+    }
+
+    /// Deterministic identifier for the next layout constraint.
+    fn unique_constraint_id(&self) -> SharedString {
+        let mut suffix = 1usize;
+        loop {
+            let candidate = format!("lc-{suffix}");
+            if !self
+                .layout_constraints
+                .iter()
+                .any(|constraint| constraint.id.as_str() == candidate)
+            {
+                return candidate.into();
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
+    /// Replace the document's layout constraints, filtering invalid, dangling, and duplicate entries.
+    pub fn set_layout_constraints(&mut self, constraints: Vec<LayoutConstraint>) {
+        let mut seen_ids: HashSet<NodeId> = HashSet::new();
+        let mut seen_relations: HashSet<(NodeId, NodeId, ConstraintKind)> = HashSet::new();
+        let mut filtered = Vec::new();
+        for constraint in constraints {
+            if filtered.len() >= MAX_LAYOUT_CONSTRAINTS {
+                break;
+            }
+            if !constraint.is_valid()
+                || !self.node_lookup.contains_key(&constraint.subject)
+                || !self.node_lookup.contains_key(&constraint.anchor)
+                || constraint.subject == constraint.anchor
+                || !seen_ids.insert(constraint.id.clone())
+                || !seen_relations.insert((
+                    constraint.subject.clone(),
+                    constraint.anchor.clone(),
+                    constraint.kind,
+                ))
+            {
+                continue;
+            }
+            filtered.push(constraint);
+        }
+        self.layout_constraints = filtered;
+    }
+
+    /// Whether adding `kind` between `subject` and `anchor` conflicts with an opposite ordering `existing`.
+    fn constraint_conflicts(
+        existing: &LayoutConstraint,
+        subject: &NodeId,
+        anchor: &NodeId,
+        kind: ConstraintKind,
+    ) -> bool {
+        let same_ordered = existing.subject == *subject && existing.anchor == *anchor;
+        let reversed = existing.subject == *anchor && existing.anchor == *subject;
+        match kind {
+            ConstraintKind::LeftOf => {
+                (same_ordered && existing.kind == ConstraintKind::RightOf)
+                    || (reversed && existing.kind == ConstraintKind::LeftOf)
+            }
+            ConstraintKind::RightOf => {
+                (same_ordered && existing.kind == ConstraintKind::LeftOf)
+                    || (reversed && existing.kind == ConstraintKind::RightOf)
+            }
+            ConstraintKind::Above => {
+                (same_ordered && existing.kind == ConstraintKind::Below)
+                    || (reversed && existing.kind == ConstraintKind::Above)
+            }
+            ConstraintKind::Below => {
+                (same_ordered && existing.kind == ConstraintKind::Above)
+                    || (reversed && existing.kind == ConstraintKind::Below)
+            }
+            _ => false,
+        }
+    }
+
+    /// Add a relative placement constraint, capturing the current offset for `RelativeOffset`.
+    pub fn add_layout_constraint(
+        &mut self,
+        subject: impl Into<NodeId>,
+        anchor: impl Into<NodeId>,
+        kind: ConstraintKind,
+    ) -> Option<SharedString> {
+        if !self.interactive || self.layout_constraints.len() >= MAX_LAYOUT_CONSTRAINTS {
+            return None;
+        }
+        let subject: NodeId = subject.into();
+        let anchor: NodeId = anchor.into();
+        if subject == anchor {
+            return None;
+        }
+        let subject_index = self.node_index(&subject)?;
+        let anchor_index = self.node_index(&anchor)?;
+        let captured_offset = (kind == ConstraintKind::RelativeOffset).then(|| {
+            FlowPoint::new(
+                self.nodes[subject_index].position.x - self.nodes[anchor_index].position.x,
+                self.nodes[subject_index].position.y - self.nodes[anchor_index].position.y,
+            )
+        });
+
+        if let Some(existing_index) = self.layout_constraints.iter().position(|constraint| {
+            constraint.subject == subject && constraint.anchor == anchor && constraint.kind == kind
+        }) {
+            if let (Some(captured), Some(offset)) = (
+                captured_offset,
+                self.layout_constraints[existing_index].offset,
+            ) && ((offset.x - captured.x).abs() > 0.5 || (offset.y - captured.y).abs() > 0.5)
+            {
+                let id = self.layout_constraints[existing_index].id.clone();
+                self.push_undo();
+                if let Some(existing) = self.layout_constraints.iter_mut().find(|c| c.id == id) {
+                    existing.offset = Some(captured);
+                }
+                return Some(id);
+            }
+            return None;
+        }
+
+        let id = self.unique_constraint_id();
+        let mut constraint =
+            LayoutConstraint::new(id.clone(), subject.clone(), anchor.clone(), kind);
+        if let Some(offset) = captured_offset {
+            constraint = constraint.with_offset(offset);
+        }
+        self.push_undo();
+        self.layout_constraints
+            .retain(|existing| !Self::constraint_conflicts(existing, &subject, &anchor, kind));
+        self.layout_constraints.push(constraint);
+        Some(id)
+    }
+
+    /// Remove a layout constraint by identifier.
+    pub fn remove_layout_constraint(&mut self, id: &str) -> bool {
+        if !self.interactive
+            || !self
+                .layout_constraints
+                .iter()
+                .any(|constraint| constraint.id.as_str() == id)
+        {
+            return false;
+        }
+        self.push_undo();
+        self.layout_constraints
+            .retain(|constraint| constraint.id.as_str() != id);
+        true
     }
 
     /// Whether a node belongs to the background plane (boundaries and negative z layers).
@@ -6478,5 +6704,374 @@ mod trunk_state_tests {
         assert!(state.expanded_trunks.is_empty());
         assert_eq!(state.undo_depth(), 0);
         assert_eq!(state.redo_depth(), 0);
+    }
+}
+
+#[cfg(test)]
+mod layout_constraint_state_tests {
+    use super::*;
+
+    fn pinging_state() -> FlowState {
+        let locked = FlowNode::new("locked", 900., 0.).locked(true);
+        let mut hidden = FlowNode::new("hidden", 1100., 0.);
+        hidden.hidden = true;
+        let mut ink = FlowNode::new("ink", 1300., 0.);
+        ink.stroke_points = vec![FlowPoint::new(0.1, 0.1)];
+        FlowState::new(
+            vec![
+                FlowNode::new("a", 100., 50.),
+                FlowNode::new("b", 400., 300.),
+                locked,
+                hidden,
+                ink,
+            ],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn set_and_toggle_node_pinning_reject_locked_missing_and_readonly_state() {
+        let mut state = pinging_state();
+        assert!(state.set_node_pinned("a", true));
+        assert!(state.get_node(&"a".into()).unwrap().pinned);
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_node_pinned("a", true));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.toggle_node_pinned("a"));
+        assert!(!state.get_node(&"a".into()).unwrap().pinned);
+        assert_eq!(state.undo_depth(), 2);
+        assert!(state.undo());
+        assert!(state.get_node(&"a".into()).unwrap().pinned);
+
+        assert!(!state.set_node_pinned("missing", true));
+        assert!(!state.toggle_node_pinned("missing"));
+        assert!(!state.set_node_pinned("locked", true));
+        assert!(!state.toggle_node_pinned("locked"));
+        assert!(!state.get_node(&"locked".into()).unwrap().pinned);
+        assert_eq!(state.undo_depth(), 1);
+
+        state.interactive = false;
+        assert!(!state.set_node_pinned("b", true));
+        assert!(!state.toggle_node_pinned("b"));
+        assert!(!state.toggle_selected_pinned());
+        assert_eq!(state.undo_depth(), 1);
+    }
+
+    #[test]
+    fn toggle_selected_pinned_pins_or_unpins_unlocked_visible_selection_in_one_undo() {
+        let mut state = pinging_state();
+        state.select_all();
+        let depth_before = state.undo_depth();
+        assert!(state.toggle_selected_pinned());
+        assert_eq!(state.undo_depth(), depth_before + 1);
+        for id in ["a", "b"] {
+            assert!(state.get_node(&id.into()).unwrap().pinned, "{id} pinned");
+        }
+        for id in ["locked", "hidden", "ink"] {
+            assert!(
+                !state.get_node(&id.into()).unwrap().pinned,
+                "{id} untouched"
+            );
+        }
+
+        assert!(state.toggle_selected_pinned());
+        assert_eq!(state.undo_depth(), depth_before + 2);
+        for id in ["a", "b"] {
+            assert!(!state.get_node(&id.into()).unwrap().pinned, "{id} unpinned");
+        }
+
+        assert!(state.undo());
+        assert!(state.get_node(&"a".into()).unwrap().pinned);
+        assert!(state.get_node(&"b".into()).unwrap().pinned);
+        assert!(state.undo());
+        assert!(!state.get_node(&"a".into()).unwrap().pinned);
+        assert!(!state.get_node(&"b".into()).unwrap().pinned);
+
+        let depth = state.undo_depth();
+        assert!(state.set_node_pinned("a", true));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.toggle_selected_pinned());
+        assert!(state.get_node(&"a".into()).unwrap().pinned);
+        assert!(state.get_node(&"b".into()).unwrap().pinned);
+        assert_eq!(state.undo_depth(), depth + 2);
+        assert!(state.toggle_selected_pinned());
+        assert!(!state.get_node(&"a".into()).unwrap().pinned);
+        assert!(!state.get_node(&"b".into()).unwrap().pinned);
+        assert_eq!(state.undo_depth(), depth + 3);
+
+        state.clear_selection();
+        assert!(!state.toggle_selected_pinned());
+        assert_eq!(state.undo_depth(), depth + 3);
+    }
+
+    #[test]
+    fn add_layout_constraint_deduplicates_replaces_opposites_and_uses_single_undo() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 100., 50.),
+                FlowNode::new("b", 400., 300.),
+                FlowNode::new("c", 700., 100.),
+            ],
+            vec![],
+        );
+        let id = state
+            .add_layout_constraint("a", "b", ConstraintKind::LeftOf)
+            .expect("added");
+        assert_eq!(id.as_str(), "lc-1");
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.layout_constraints[0].kind, ConstraintKind::LeftOf);
+        assert!(state.layout_constraints[0].offset.is_none());
+
+        assert!(
+            state
+                .add_layout_constraint("a", "b", ConstraintKind::LeftOf)
+                .is_none()
+        );
+        assert_eq!(state.undo_depth(), 1);
+
+        let replaced = state
+            .add_layout_constraint("a", "b", ConstraintKind::RightOf)
+            .expect("replaced opposite");
+        assert_eq!(replaced.as_str(), "lc-2");
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert_eq!(state.layout_constraints[0].id, replaced);
+        assert_eq!(state.layout_constraints[0].kind, ConstraintKind::RightOf);
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(state.undo());
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert_eq!(state.layout_constraints[0].id, "lc-1");
+        assert_eq!(state.layout_constraints[0].kind, ConstraintKind::LeftOf);
+        assert!(state.redo());
+        assert_eq!(state.layout_constraints[0].kind, ConstraintKind::RightOf);
+
+        let reversed = state
+            .add_layout_constraint("b", "a", ConstraintKind::RightOf)
+            .expect("replaced reversed");
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert_eq!(state.layout_constraints[0].id, reversed);
+        assert_eq!(state.layout_constraints[0].subject, "b");
+        assert_eq!(state.layout_constraints[0].anchor, "a");
+        assert_eq!(state.undo_depth(), 3);
+
+        assert!(state.undo());
+        assert_eq!(state.layout_constraints[0].kind, ConstraintKind::RightOf);
+
+        assert!(
+            state
+                .add_layout_constraint("a", "a", ConstraintKind::LeftOf)
+                .is_none()
+        );
+        assert!(
+            state
+                .add_layout_constraint("a", "missing", ConstraintKind::LeftOf)
+                .is_none()
+        );
+        state.interactive = false;
+        assert!(
+            state
+                .add_layout_constraint("a", "c", ConstraintKind::Above)
+                .is_none()
+        );
+        state.interactive = true;
+
+        let removed_id = state.layout_constraints[0].id.clone();
+        let depth = state.undo_depth();
+        assert!(state.remove_layout_constraint(removed_id.as_str()));
+        assert!(state.layout_constraints.is_empty());
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(!state.remove_layout_constraint(removed_id.as_str()));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.undo());
+        assert_eq!(state.layout_constraints.len(), 1);
+    }
+
+    #[test]
+    fn relative_offset_constraint_captures_updates_and_ignores_small_moves() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 100., 50.),
+                FlowNode::new("b", 400., 300.),
+            ],
+            vec![],
+        );
+        let id = state
+            .add_layout_constraint("a", "b", ConstraintKind::RelativeOffset)
+            .expect("added");
+        let constraint = &state.layout_constraints[0];
+        assert_eq!(constraint.kind, ConstraintKind::RelativeOffset);
+        assert_eq!(constraint.offset, Some(FlowPoint::new(-300., -250.)));
+        assert!(constraint.is_valid());
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(
+            state
+                .add_layout_constraint("a", "b", ConstraintKind::RelativeOffset)
+                .is_none()
+        );
+        assert_eq!(state.undo_depth(), 1);
+
+        state.nodes[0].position = FlowPoint::new(105., 50.);
+        let updated = state
+            .add_layout_constraint("a", "b", ConstraintKind::RelativeOffset)
+            .expect("updated offset");
+        assert_eq!(updated, id);
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert_eq!(
+            state.layout_constraints[0].offset,
+            Some(FlowPoint::new(-295., -250.))
+        );
+        assert_eq!(state.undo_depth(), 2);
+
+        state.nodes[0].position = FlowPoint::new(105.2, 50.2);
+        assert!(
+            state
+                .add_layout_constraint("a", "b", ConstraintKind::RelativeOffset)
+                .is_none()
+        );
+        assert_eq!(state.undo_depth(), 2);
+
+        state.nodes[0].position = FlowPoint::new(130., 50.);
+        assert!(
+            state
+                .add_layout_constraint("a", "b", ConstraintKind::RelativeOffset)
+                .is_some()
+        );
+        assert_eq!(state.undo_depth(), 3);
+        assert_eq!(
+            state.layout_constraints[0].offset,
+            Some(FlowPoint::new(-270., -250.))
+        );
+    }
+
+    #[test]
+    fn remove_node_topology_prunes_constraints_and_paste_remaps_copied_pairs() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 100., 50.),
+                FlowNode::new("b", 400., 300.),
+                FlowNode::new("c", 700., 100.),
+            ],
+            vec![],
+        );
+        state
+            .add_layout_constraint("a", "b", ConstraintKind::LeftOf)
+            .expect("ab");
+        state
+            .add_layout_constraint("b", "c", ConstraintKind::Above)
+            .expect("bc");
+        state
+            .add_layout_constraint("a", "c", ConstraintKind::Below)
+            .expect("ac");
+        assert!(state.delete_node(&"b".into()));
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert_eq!(state.layout_constraints[0].subject, "a");
+        assert_eq!(state.layout_constraints[0].anchor, "c");
+        assert!(state.undo());
+        assert_eq!(state.layout_constraints.len(), 3);
+
+        state.clear_selection();
+        state.get_node_mut(&"a".into()).unwrap().selected = true;
+        state.get_node_mut(&"b".into()).unwrap().selected = true;
+        assert_eq!(state.copy_selected(), 2);
+        assert_eq!(state.paste_clipboard(), 2);
+        let copied: Vec<&LayoutConstraint> = state
+            .layout_constraints
+            .iter()
+            .filter(|constraint| {
+                constraint.id.as_str() != "lc-1"
+                    && constraint.id.as_str() != "lc-2"
+                    && constraint.id.as_str() != "lc-3"
+            })
+            .collect();
+        assert_eq!(copied.len(), 1);
+        assert_eq!(copied[0].subject, "a-copy-1");
+        assert_eq!(copied[0].anchor, "b-copy-1");
+        assert_eq!(copied[0].kind, ConstraintKind::LeftOf);
+        assert!(
+            state
+                .layout_constraints
+                .iter()
+                .all(LayoutConstraint::is_valid)
+        );
+    }
+
+    #[test]
+    fn open_document_clears_constraints_and_set_sanitizes_without_undo() {
+        let mut state = FlowState::new(
+            vec![FlowNode::new("a", 0., 0.), FlowNode::new("b", 200., 0.)],
+            vec![],
+        );
+        state
+            .add_layout_constraint("a", "b", ConstraintKind::LeftOf)
+            .expect("constraint");
+        state.open_document(
+            vec![FlowNode::new("a", 0., 0.), FlowNode::new("b", 200., 0.)],
+            vec![],
+            Viewport::default(),
+        );
+        assert!(state.layout_constraints.is_empty());
+        assert_eq!(state.undo_depth(), 0);
+
+        let valid = LayoutConstraint::new("c1", "a", "b", ConstraintKind::LeftOf);
+        let duplicate_id = LayoutConstraint::new("c1", "b", "a", ConstraintKind::Above);
+        let duplicate_relation = LayoutConstraint::new("c2", "a", "b", ConstraintKind::LeftOf);
+        let non_offset_with_offset = LayoutConstraint::new("c3", "a", "b", ConstraintKind::Below)
+            .with_offset(FlowPoint::new(1., 2.));
+        let self_constraint = LayoutConstraint::new("c4", "a", "a", ConstraintKind::SameRow);
+        let dangling = LayoutConstraint::new("c5", "a", "missing", ConstraintKind::RightOf);
+        let relative = LayoutConstraint::new("c6", "a", "b", ConstraintKind::RelativeOffset)
+            .with_offset(FlowPoint::new(10., 20.));
+        state.set_layout_constraints(vec![
+            valid.clone(),
+            duplicate_id,
+            duplicate_relation,
+            non_offset_with_offset,
+            self_constraint,
+            dangling,
+            relative.clone(),
+        ]);
+        assert_eq!(state.layout_constraints, vec![valid, relative]);
+        assert_eq!(state.undo_depth(), 0);
+
+        let nodes: Vec<FlowNode> = (0..25)
+            .map(|index| FlowNode::new(format!("n{index}"), index as f32 * 10., 0.))
+            .collect();
+        let mut many_state = FlowState::new(nodes, vec![]);
+        let mut many = Vec::new();
+        'outer: for subject in 0..25 {
+            for anchor in 0..25 {
+                if subject == anchor {
+                    continue;
+                }
+                for kind in ConstraintKind::ALL {
+                    if many.len() >= MAX_LAYOUT_CONSTRAINTS + 10 {
+                        break 'outer;
+                    }
+                    let constraint = LayoutConstraint::new(
+                        format!("c{}", many.len()),
+                        format!("n{subject}"),
+                        format!("n{anchor}"),
+                        kind,
+                    );
+                    let constraint = if kind == ConstraintKind::RelativeOffset {
+                        constraint.with_offset(FlowPoint::new(1., 2.))
+                    } else {
+                        constraint
+                    };
+                    many.push(constraint);
+                }
+            }
+        }
+        assert!(many.len() > MAX_LAYOUT_CONSTRAINTS);
+        many_state.set_layout_constraints(many);
+        assert_eq!(many_state.layout_constraints.len(), MAX_LAYOUT_CONSTRAINTS);
+        assert!(
+            many_state
+                .layout_constraints
+                .iter()
+                .all(LayoutConstraint::is_valid)
+        );
     }
 }
