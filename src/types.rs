@@ -921,6 +921,8 @@ pub enum FocusedElement {
 pub const MAX_BOOKMARKS: usize = 24;
 /// Maximum length of a bookmark name, in characters.
 pub const MAX_BOOKMARK_NAME: usize = 64;
+/// Maximum number of collaborators tracked in ephemeral presence state.
+pub const MAX_COLLABORATORS: usize = 32;
 /// Default duration of animated camera transitions, in milliseconds.
 pub const CAMERA_TRANSITION_MS: u64 = 240;
 
@@ -944,6 +946,75 @@ impl ViewportBookmark {
             && self.viewport.y.is_finite()
             && self.viewport.zoom.is_finite()
             && self.viewport.zoom > 0.0
+    }
+}
+
+/// Ephemeral presence information for a remote collaborator.
+///
+/// Presence is intentionally not part of document history: it is live session
+/// state that is replaced by the host rather than undoable graph edits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollaboratorPresence {
+    pub id: String,
+    pub name: String,
+    pub color: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<FlowPoint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selection: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Viewport>,
+}
+
+impl CollaboratorPresence {
+    pub fn is_valid(&self) -> bool {
+        if self.id.is_empty() || self.id.len() > 80 || self.id.chars().any(char::is_control) {
+            return false;
+        }
+        let name = self.name.trim();
+        let name_len = name.chars().count();
+        if !(1..=64).contains(&name_len) || name.chars().any(char::is_control) {
+            return false;
+        }
+        if !self
+            .cursor
+            .is_none_or(|cursor| cursor.x.is_finite() && cursor.y.is_finite())
+        {
+            return false;
+        }
+        if !self.viewport.is_none_or(|viewport| {
+            viewport.x.is_finite()
+                && viewport.y.is_finite()
+                && viewport.zoom.is_finite()
+                && viewport.zoom > 0.0
+        }) {
+            return false;
+        }
+        true
+    }
+
+    /// Up to two uppercase initials derived from the trimmed display name.
+    pub fn initials(&self) -> String {
+        let trimmed = self.name.trim();
+        let words: Vec<&str> = trimmed.split_whitespace().collect();
+        let mut initials = String::new();
+        match words.as_slice() {
+            [] => {}
+            [word] => {
+                for ch in word.chars().take(2) {
+                    initials.extend(ch.to_uppercase());
+                }
+            }
+            [first, second, ..] => {
+                for word in [first, second] {
+                    if let Some(ch) = word.chars().next() {
+                        initials.extend(ch.to_uppercase());
+                    }
+                }
+            }
+        }
+        initials.chars().take(2).collect()
     }
 }
 
@@ -1258,5 +1329,141 @@ mod tests {
                 "expected invalid viewport ({x}, {y}, {zoom})"
             );
         }
+    }
+
+    #[test]
+    fn collaborator_presence_round_trips_defaults_and_rejects_unknown_fields() {
+        let collaborator = CollaboratorPresence {
+            id: "collab-1".into(),
+            name: "Ada Lovelace".into(),
+            color: 0x3b82f6,
+            cursor: Some(FlowPoint::new(12.5, -4.0)),
+            selection: vec!["node-a".into(), "node-b".into()],
+            viewport: Some(Viewport {
+                x: 10.0,
+                y: 20.0,
+                zoom: 1.25,
+            }),
+        };
+        assert!(collaborator.is_valid());
+        let json = serde_json::to_string(&collaborator).unwrap();
+        let decoded: CollaboratorPresence = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, collaborator);
+
+        let minimal = CollaboratorPresence {
+            id: "collab-2".into(),
+            name: "Grace".into(),
+            color: 0,
+            cursor: None,
+            selection: Vec::new(),
+            viewport: None,
+        };
+        let json = serde_json::to_string(&minimal).unwrap();
+        assert!(!json.contains("cursor"));
+        assert!(!json.contains("selection"));
+        assert!(!json.contains("viewport"));
+        let decoded: CollaboratorPresence =
+            serde_json::from_str(r#"{"id":"collab-2","name":"Grace","color":0}"#).unwrap();
+        assert_eq!(decoded, minimal);
+
+        assert!(
+            serde_json::from_str::<CollaboratorPresence>(
+                r#"{"id":"collab-2","name":"Grace","color":0,"extra":true}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn collaborator_presence_validates_identity_name_cursor_and_viewport() {
+        let valid = CollaboratorPresence {
+            id: "collab-1".into(),
+            name: "Ada Lovelace".into(),
+            color: 0x0f766e,
+            cursor: None,
+            selection: Vec::new(),
+            viewport: None,
+        };
+        assert!(valid.is_valid());
+
+        let mut candidate = valid.clone();
+        candidate.id.clear();
+        assert!(!candidate.is_valid());
+        candidate.id = "x".repeat(81);
+        assert!(!candidate.is_valid());
+        candidate.id = "x".repeat(80);
+        assert!(candidate.is_valid());
+        candidate.id = "bad\nid".into();
+        assert!(!candidate.is_valid());
+
+        candidate.id = "collab-1".into();
+        candidate.name = "   ".into();
+        assert!(!candidate.is_valid());
+        candidate.name = "  Ada Lovelace  ".into();
+        assert!(candidate.is_valid());
+        candidate.name = "bad\nname".into();
+        assert!(!candidate.is_valid());
+        candidate.name = "x".repeat(64);
+        assert!(candidate.is_valid());
+        candidate.name = "x".repeat(65);
+        assert!(!candidate.is_valid());
+        candidate.name = "é".repeat(64);
+        assert!(candidate.is_valid());
+        candidate.name = "é".repeat(65);
+        assert!(!candidate.is_valid());
+
+        candidate.name = "Ada".into();
+        for (x, y) in [
+            (f32::NAN, 0.0),
+            (0.0, f32::INFINITY),
+            (f32::NEG_INFINITY, 0.0),
+            (0.0, f32::NEG_INFINITY),
+        ] {
+            candidate.cursor = Some(FlowPoint::new(x, y));
+            assert!(!candidate.is_valid());
+        }
+        candidate.cursor = Some(FlowPoint::new(10.0, -20.0));
+        assert!(candidate.is_valid());
+        candidate.cursor = None;
+        assert!(candidate.is_valid());
+
+        for (x, y, zoom) in [
+            (f32::NAN, 0.0, 1.0),
+            (0.0, f32::INFINITY, 1.0),
+            (0.0, 0.0, f32::NAN),
+            (0.0, 0.0, f32::INFINITY),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, -1.0),
+        ] {
+            candidate.viewport = Some(Viewport { x, y, zoom });
+            assert!(
+                !candidate.is_valid(),
+                "expected invalid collaborator viewport ({x}, {y}, {zoom})"
+            );
+        }
+        candidate.viewport = Some(Viewport {
+            x: -12.0,
+            y: 8.0,
+            zoom: 0.5,
+        });
+        assert!(candidate.is_valid());
+    }
+
+    #[test]
+    fn collaborator_presence_initials_use_words_or_single_word_prefix() {
+        let with_name = |name: &str| CollaboratorPresence {
+            id: "c".into(),
+            name: name.into(),
+            color: 0,
+            cursor: None,
+            selection: Vec::new(),
+            viewport: None,
+        };
+        assert_eq!(with_name("Ada Lovelace").initials(), "AL");
+        assert_eq!(with_name("  grace   brewster   hopper ").initials(), "GB");
+        assert_eq!(with_name("ada").initials(), "AD");
+        assert_eq!(with_name("x").initials(), "X");
+        assert_eq!(with_name("   ").initials(), "");
+        assert_eq!(with_name("éclair").initials(), "ÉC");
     }
 }
