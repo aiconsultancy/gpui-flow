@@ -11,6 +11,24 @@ fn can_edit_text_style(node: &FlowNode) -> bool {
     !node.locked && !node.hidden && node.stroke_points.is_empty()
 }
 
+fn component_name_for_node(node: &FlowNode, name: Option<&str>) -> String {
+    if let Some(name) = name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && is_valid_component_name(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    let stripped = crate::strip_rich_markup(&node.label);
+    let first_line = stripped.lines().next().unwrap_or("").trim();
+    let truncated: String = first_line.chars().take(MAX_COMPONENT_NAME_LEN).collect();
+    let candidate = truncated.trim();
+    if candidate.is_empty() || !is_valid_component_name(candidate) {
+        "Component".to_string()
+    } else {
+        candidate.to_string()
+    }
+}
+
 #[cfg(test)]
 mod remediation_tests {
     use super::*;
@@ -3444,6 +3462,7 @@ struct HistoryEntry {
     expanded_trunks: Vec<String>,
     layout_constraints: Vec<LayoutConstraint>,
     presentation_frames: Vec<PresentationFrame>,
+    components: Vec<ComponentDef>,
 }
 
 /// Opaque undo/redo stacks for a single page, used to preserve per-page
@@ -3472,6 +3491,8 @@ pub struct FlowState {
     pub layout_constraints: Vec<LayoutConstraint>,
     /// Saved presentation slides belonging to this document.
     pub presentation_frames: Vec<PresentationFrame>,
+    /// Reusable component masters defined in this document.
+    pub components: Vec<ComponentDef>,
     /// Ephemeral presentation playback state (not part of document history).
     pub presentation: PresentationPlayback,
     /// Ephemeral collaborator presence (not part of document history).
@@ -3651,6 +3672,7 @@ impl FlowState {
             expanded_trunks: Vec::new(),
             layout_constraints: Vec::new(),
             presentation_frames: Vec::new(),
+            components: Vec::new(),
             presentation: PresentationPlayback::default(),
             collaborators: Vec::new(),
             search_highlight: SearchHighlight::default(),
@@ -3748,6 +3770,7 @@ impl FlowState {
         self.expanded_trunks.clear();
         self.layout_constraints.clear();
         self.presentation_frames.clear();
+        self.components.clear();
         self.presentation.clear();
         self.collaborators.clear();
         self.search_highlight.clear();
@@ -3841,6 +3864,7 @@ impl FlowState {
             expanded_trunks: self.expanded_trunks.clone(),
             layout_constraints: self.layout_constraints.clone(),
             presentation_frames: self.presentation_frames.clone(),
+            components: self.components.clone(),
         }
     }
 
@@ -3856,6 +3880,7 @@ impl FlowState {
         self.expanded_trunks = entry.expanded_trunks;
         self.layout_constraints = entry.layout_constraints;
         self.presentation_frames = entry.presentation_frames;
+        self.components = entry.components;
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
@@ -4191,6 +4216,7 @@ impl FlowState {
                 self.push_history(snapshot);
             }
         }
+        self.sync_component_overrides();
         self.gesture_active = false;
         self.gesture_recorded = false;
     }
@@ -4530,6 +4556,7 @@ impl FlowState {
             return false;
         }
         node.label = next;
+        self.sync_component_overrides();
         true
     }
 
@@ -5952,6 +5979,12 @@ impl FlowState {
             cloned.position.y += offset;
             cloned.selected = true;
             cloned.dragging = false;
+            if let Some(cid) = cloned.component_id.as_deref()
+                && !self.components.iter().any(|def| def.id == cid)
+            {
+                cloned.component_id = None;
+                cloned.component_overrides.clear();
+            }
             new_nodes.push(cloned);
         }
 
@@ -6620,6 +6653,292 @@ impl FlowState {
         true
     }
 
+    /// Find a reusable component master by ID.
+    pub fn component(&self, id: &str) -> Option<&ComponentDef> {
+        self.components.iter().find(|component| component.id == id)
+    }
+
+    /// Count nodes that are instances of `component_id`.
+    pub fn component_instance_count(&self, component_id: &str) -> usize {
+        self.nodes
+            .iter()
+            .filter(|node| node.component_id.as_deref() == Some(component_id))
+            .count()
+    }
+
+    /// Replace the document's component masters without recording undo history.
+    pub fn set_components(&mut self, components: Vec<ComponentDef>) {
+        self.components = components;
+    }
+
+    /// Recompute each node's override flags from its current appearance relative
+    /// to its component master, detaching references to missing components.
+    pub fn sync_component_overrides(&mut self) {
+        let components = &self.components;
+        for node in &mut self.nodes {
+            let Some(component_id) = node.component_id.as_deref() else {
+                node.component_overrides.clear();
+                continue;
+            };
+            if let Some(def) = components.iter().find(|def| def.id == component_id) {
+                node.component_overrides = def.compute_overrides(node);
+            } else {
+                node.component_id = None;
+                node.component_overrides.clear();
+            }
+        }
+    }
+
+    fn next_component_id(&self) -> String {
+        let mut suffix = 1usize;
+        loop {
+            let candidate = format!("comp-{suffix}");
+            if !self.components.iter().any(|def| def.id == candidate) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
+    fn next_instance_id(&self, component_id: &str) -> NodeId {
+        let mut suffix = 1usize;
+        loop {
+            let candidate: NodeId = format!("{component_id}-inst-{suffix}").into();
+            if !self.node_lookup.contains_key(&candidate)
+                && !self.nodes.iter().any(|node| node.id == candidate)
+            {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+
+    /// Create a reusable component master from an existing node.
+    pub fn create_component_from_node(
+        &mut self,
+        node_id: &NodeId,
+        name: Option<&str>,
+    ) -> Option<String> {
+        if !self.interactive || self.components.len() >= MAX_COMPONENTS {
+            return None;
+        }
+        let node = self.get_node(node_id)?.clone();
+        if !node.can_be_component() || node.component_id.is_some() {
+            return None;
+        }
+        let final_name = component_name_for_node(&node, name);
+        if !is_valid_component_name(&final_name) {
+            return None;
+        }
+        let component_id = self.next_component_id();
+        let def = ComponentDef::from_node(component_id.clone(), final_name, &node);
+        if !def.is_valid() {
+            return None;
+        }
+        self.push_undo();
+        self.components.push(def);
+        if let Some(index) = self.node_index(node_id) {
+            self.nodes[index].component_id = Some(component_id.clone().into());
+            self.nodes[index].component_overrides.clear();
+        }
+        Some(component_id)
+    }
+
+    /// Insert a new selected instance of `component_id` at `position`.
+    pub fn instantiate_component(
+        &mut self,
+        component_id: &str,
+        position: FlowPoint,
+    ) -> Option<NodeId> {
+        if !self.interactive {
+            return None;
+        }
+        let def = self.component(component_id)?.clone();
+        let node_id = self.next_instance_id(component_id);
+        let is_boundary = def.node_type.as_deref() == Some("Boundary");
+        let z_index = if is_boundary {
+            -1
+        } else {
+            let max_foreground_z = self
+                .nodes
+                .iter()
+                .filter(|node| node.z_index >= 0)
+                .map(|node| node.z_index)
+                .max()
+                .unwrap_or(0);
+            max_foreground_z.saturating_add(1).max(1)
+        };
+        let mut node = FlowNode::new(node_id.clone(), position.x, position.y);
+        node.node_type = def.node_type.clone();
+        node.shape = def.shape;
+        node.label = def.label.clone();
+        node.fill_color = def.fill_color;
+        node.stroke_color = def.stroke_color;
+        node.shape_style = def.shape_style;
+        node.text_style = def.text_style;
+        node.frame_style = def.frame_style;
+        node.handles = def.handles.clone();
+        node.width = Some(def.width);
+        node.height = Some(def.height);
+        node.component_id = Some(def.id.clone().into());
+        node.component_overrides = ComponentOverrides::default();
+        node.connectable = def.node_type.as_deref() != Some("Boundary")
+            && def.node_type.as_deref() != Some("text");
+        node.z_index = z_index;
+        node.selected = true;
+        self.push_undo();
+        self.clear_selection();
+        node.selected = true;
+        self.nodes.push(node);
+        self.rebuild_lookup();
+        Some(node_id)
+    }
+
+    /// Promote an instance's current appearance to its component master and
+    /// propagate non-overridden fields to sibling instances in one undo step.
+    pub fn push_instance_to_component(&mut self, node_id: &NodeId) -> usize {
+        if !self.interactive {
+            return 0;
+        }
+        let Some(index) = self.node_index(node_id) else {
+            return 0;
+        };
+        if !self.nodes[index].can_be_component() {
+            return 0;
+        }
+        let Some(component_id) = self.nodes[index].component_id.clone() else {
+            return 0;
+        };
+        let Some(component_index) = self
+            .components
+            .iter()
+            .position(|def| def.id == component_id.as_ref())
+        else {
+            return 0;
+        };
+        self.sync_component_overrides();
+        let old_def = self.components[component_index].clone();
+        if old_def.compute_overrides(&self.nodes[index]).is_empty() {
+            return 0;
+        }
+        let updated =
+            ComponentDef::from_node(old_def.id.clone(), old_def.name.clone(), &self.nodes[index]);
+        self.push_undo();
+        self.components[component_index] = updated.clone();
+        if let Some(index) = self.node_index(node_id) {
+            self.nodes[index].component_overrides.clear();
+        }
+        let mut synced = 1usize;
+        for node in &mut self.nodes {
+            if node.id == *node_id
+                || node.component_id.as_deref() != Some(component_id.as_ref())
+                || node.locked
+            {
+                continue;
+            }
+            updated.apply_to_node(node, node.component_overrides);
+            node.component_overrides = updated.compute_overrides(node);
+            synced += 1;
+        }
+        synced
+    }
+
+    /// Restore a component instance to its master's values in one undo step.
+    pub fn reset_instance_overrides(&mut self, node_id: &NodeId) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(index) = self.node_index(node_id) else {
+            return false;
+        };
+        if self.nodes[index].locked {
+            return false;
+        }
+        let Some(component_id) = self.nodes[index].component_id.clone() else {
+            return false;
+        };
+        let Some(def) = self.component(component_id.as_ref()).cloned() else {
+            return false;
+        };
+        let overrides = def.compute_overrides(&self.nodes[index]);
+        if overrides.is_empty() && self.nodes[index].component_overrides.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        let Some(index) = self.node_index(node_id) else {
+            return false;
+        };
+        def.apply_to_node(&mut self.nodes[index], ComponentOverrides::default());
+        self.nodes[index].component_overrides.clear();
+        true
+    }
+
+    /// Detach an instance from its component while preserving its current look.
+    pub fn detach_component_instance(&mut self, node_id: &NodeId) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(index) = self.node_index(node_id) else {
+            return false;
+        };
+        if self.nodes[index].locked || self.nodes[index].component_id.is_none() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(index) = self.node_index(node_id) {
+            self.nodes[index].component_id = None;
+            self.nodes[index].component_overrides.clear();
+        }
+        true
+    }
+
+    /// Rename a component master in one undo step.
+    pub fn rename_component(&mut self, component_id: &str, name: &str) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let trimmed = name.trim();
+        if !is_valid_component_name(trimmed) {
+            return false;
+        }
+        let Some(index) = self
+            .components
+            .iter()
+            .position(|def| def.id == component_id)
+        else {
+            return false;
+        };
+        if self.components[index].name == trimmed {
+            return false;
+        }
+        self.push_undo();
+        self.components[index].name = trimmed.to_string();
+        true
+    }
+
+    /// Delete a component master and detach all of its instances in one undo step.
+    pub fn delete_component(&mut self, component_id: &str) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(index) = self
+            .components
+            .iter()
+            .position(|def| def.id == component_id)
+        else {
+            return false;
+        };
+        self.push_undo();
+        self.components.remove(index);
+        for node in &mut self.nodes {
+            if node.component_id.as_deref() == Some(component_id) {
+                node.component_id = None;
+                node.component_overrides.clear();
+            }
+        }
+        true
+    }
+
     /// Set a node's typography overrides as one undoable edit.
     pub fn set_node_text_style(&mut self, id: &str, style: TextStyle) -> bool {
         if !self.interactive {
@@ -6635,6 +6954,7 @@ impl FlowState {
         }
         self.push_undo();
         self.nodes[index].text_style = style;
+        self.sync_component_overrides();
         true
     }
 
@@ -6658,6 +6978,7 @@ impl FlowState {
         for index in targets {
             self.nodes[index].text_style = style;
         }
+        self.sync_component_overrides();
         true
     }
 
@@ -6694,6 +7015,7 @@ impl FlowState {
                 style.italic = turn_italic_on;
             }
         }
+        self.sync_component_overrides();
         true
     }
 
@@ -7413,6 +7735,7 @@ impl FlowState {
         }
         self.reflow_frame(id, None);
         self.sync_boundary_collapse();
+        self.sync_component_overrides();
         true
     }
 
@@ -7452,6 +7775,7 @@ impl FlowState {
         }
         self.reflow_frame(id, None);
         self.sync_boundary_collapse();
+        self.sync_component_overrides();
         true
     }
 
@@ -11551,5 +11875,647 @@ mod presentation_state_tests {
             state.get_node_mut(&id.into()).unwrap().selected = false;
         }
         assert!(!state.toggle_selected_text_emphasis(true, true));
+    }
+}
+
+#[cfg(test)]
+mod component_state_tests {
+    use super::*;
+
+    fn sample_component_node() -> FlowNode {
+        let mut node = FlowNode::new("source", 100., 100.)
+            .node_type("service")
+            .label("Orders")
+            .fill_color(0x112233)
+            .stroke_color(0x445566)
+            .shape(NodeShape::RoundedRect)
+            .size(200., 100.)
+            .text_style(TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            })
+            .frame_style(FrameStyle {
+                padding: 16,
+                ..FrameStyle::default()
+            })
+            .handles(vec![HandleDef::target(HandlePosition::Left).id("in")]);
+        node.width = Some(200.);
+        node.height = Some(100.);
+        node
+    }
+
+    fn custom_text_style() -> TextStyle {
+        TextStyle {
+            bold: true,
+            italic: true,
+            ..TextStyle::default()
+        }
+    }
+
+    #[test]
+    fn component_lifecycle_sync_push_reset_and_undo() {
+        let mut state = FlowState::new(vec![sample_component_node()], vec![]);
+        let source: NodeId = "source".into();
+
+        let comp_id = state
+            .create_component_from_node(&source, Some("  Service Card  "))
+            .unwrap();
+        assert_eq!(comp_id, "comp-1");
+        assert_eq!(state.components.len(), 1);
+        let def = state.component("comp-1").unwrap();
+        assert_eq!(def.name, "Service Card");
+        assert_eq!(def.width, 200.0);
+        assert_eq!(def.height, 100.0);
+        assert_eq!(def.handles.len(), 1);
+        assert_eq!(
+            state.get_node(&source).unwrap().component_id.as_deref(),
+            Some("comp-1")
+        );
+        assert!(
+            state
+                .get_node(&source)
+                .unwrap()
+                .component_overrides
+                .is_empty()
+        );
+        assert_eq!(state.component_instance_count("comp-1"), 1);
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(
+            state
+                .create_component_from_node(&source, Some("Again"))
+                .is_none()
+        );
+        assert_eq!(state.undo_depth(), 1);
+
+        let inst2 = state
+            .instantiate_component("comp-1", FlowPoint::new(300., 100.))
+            .unwrap();
+        let inst3 = state
+            .instantiate_component("comp-1", FlowPoint::new(500., 100.))
+            .unwrap();
+        assert_eq!(inst2.as_ref(), "comp-1-inst-1");
+        assert_eq!(inst3.as_ref(), "comp-1-inst-2");
+        assert_eq!(state.component_instance_count("comp-1"), 3);
+        assert!(!state.get_node(&inst2).unwrap().selected);
+        assert!(state.get_node(&inst3).unwrap().selected);
+        assert_eq!(state.get_node(&inst2).unwrap().z_index, 1);
+        assert_eq!(state.get_node(&inst3).unwrap().z_index, 2);
+        assert_eq!(state.get_node(&inst2).unwrap().width, Some(200.));
+        assert_eq!(state.get_node(&inst2).unwrap().height, Some(100.));
+        assert_eq!(state.get_node(&inst2).unwrap().label.as_ref(), "Orders");
+        assert_eq!(
+            state.get_node(&inst2).unwrap().component_id.as_deref(),
+            Some("comp-1")
+        );
+        assert_eq!(state.undo_depth(), 3);
+        assert!(
+            state
+                .instantiate_component("missing", FlowPoint::new(0., 0.))
+                .is_none()
+        );
+
+        // Instance 2 overrides only its label; instance 3 overrides only its fill.
+        assert!(state.set_node_label(&inst2, "Custom A"));
+        assert_eq!(
+            state.get_node(&inst2).unwrap().component_overrides,
+            ComponentOverrides {
+                label: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        state.get_node_mut(&inst3).unwrap().fill_color = Some(0xabcdef);
+        state.sync_component_overrides();
+        assert_eq!(
+            state.get_node(&inst2).unwrap().component_overrides,
+            ComponentOverrides {
+                label: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        assert_eq!(
+            state.get_node(&inst3).unwrap().component_overrides,
+            ComponentOverrides {
+                fill: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        assert!(
+            state
+                .get_node(&source)
+                .unwrap()
+                .component_overrides
+                .is_empty()
+        );
+
+        // Instance 1 (the source node) changes fill and typography, then pushes
+        // its appearance to the component master.
+        {
+            let node = state.get_node_mut(&source).unwrap();
+            node.fill_color = Some(0x00ff00);
+            node.text_style = custom_text_style();
+        }
+        let synced = state.push_instance_to_component(&source);
+        assert_eq!(synced, 3);
+        assert_eq!(state.undo_depth(), 4);
+        let def = state.component("comp-1").unwrap();
+        assert_eq!(def.name, "Service Card");
+        assert_eq!(def.label.as_ref(), "Orders");
+        assert_eq!(def.fill_color, Some(0x00ff00));
+        assert_eq!(def.text_style, custom_text_style());
+        assert!(
+            state
+                .get_node(&source)
+                .unwrap()
+                .component_overrides
+                .is_empty()
+        );
+
+        let inst2_node = state.get_node(&inst2).unwrap();
+        assert_eq!(inst2_node.label.as_ref(), "Custom A");
+        assert_eq!(inst2_node.fill_color, Some(0x00ff00));
+        assert_eq!(inst2_node.stroke_color, Some(0x445566));
+        assert_eq!(inst2_node.text_style, custom_text_style());
+        assert_eq!(
+            inst2_node.component_overrides,
+            ComponentOverrides {
+                label: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        let inst3_node = state.get_node(&inst3).unwrap();
+        assert_eq!(inst3_node.label.as_ref(), "Orders");
+        assert_eq!(inst3_node.fill_color, Some(0xabcdef));
+        assert_eq!(inst3_node.stroke_color, Some(0x445566));
+        assert_eq!(inst3_node.text_style, custom_text_style());
+        assert_eq!(
+            inst3_node.component_overrides,
+            ComponentOverrides {
+                fill: true,
+                ..ComponentOverrides::default()
+            }
+        );
+
+        // Pushing again without any difference is a no-op.
+        assert_eq!(state.push_instance_to_component(&source), 0);
+        assert_eq!(state.undo_depth(), 4);
+
+        // Undo/redo of the master push.
+        assert!(state.undo());
+        let reverted = state.component("comp-1").unwrap();
+        assert_eq!(reverted.fill_color, Some(0x112233));
+        assert_eq!(
+            reverted.text_style,
+            TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            }
+        );
+        assert_eq!(state.get_node(&inst2).unwrap().fill_color, Some(0x112233));
+        assert_eq!(state.get_node(&inst2).unwrap().label.as_ref(), "Custom A");
+        assert_eq!(
+            state.get_node(&inst2).unwrap().component_overrides,
+            ComponentOverrides {
+                label: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        assert!(state.get_node(&inst3).unwrap().text_style.bold);
+        assert!(!state.get_node(&inst3).unwrap().text_style.italic);
+        assert_eq!(state.get_node(&inst3).unwrap().fill_color, Some(0xabcdef));
+        assert!(state.redo());
+        assert_eq!(
+            state.component("comp-1").unwrap().fill_color,
+            Some(0x00ff00)
+        );
+        assert_eq!(state.get_node(&inst2).unwrap().label.as_ref(), "Custom A");
+        assert_eq!(state.get_node(&inst2).unwrap().fill_color, Some(0x00ff00));
+        assert_eq!(
+            state.get_node(&inst3).unwrap().component_overrides,
+            ComponentOverrides {
+                fill: true,
+                ..ComponentOverrides::default()
+            }
+        );
+
+        // Resetting instance 2 restores master label in one undo step.
+        let depth = state.undo_depth();
+        assert!(state.reset_instance_overrides(&inst2));
+        assert_eq!(state.undo_depth(), depth + 1);
+        let reset = state.get_node(&inst2).unwrap();
+        assert_eq!(reset.label.as_ref(), "Orders");
+        assert_eq!(reset.fill_color, Some(0x00ff00));
+        assert_eq!(reset.text_style, custom_text_style());
+        assert!(reset.component_overrides.is_empty());
+        assert!(!state.reset_instance_overrides(&inst2));
+        assert!(state.undo());
+        assert_eq!(state.get_node(&inst2).unwrap().label.as_ref(), "Custom A");
+        assert_eq!(
+            state.get_node(&inst2).unwrap().component_overrides,
+            ComponentOverrides {
+                label: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        assert!(state.redo());
+        assert_eq!(state.get_node(&inst2).unwrap().label.as_ref(), "Orders");
+
+        // Size overrides are recorded on sync and reset to the master size.
+        state.get_node_mut(&inst3).unwrap().width = Some(280.0);
+        state.sync_component_overrides();
+        assert_eq!(
+            state.get_node(&inst3).unwrap().component_overrides,
+            ComponentOverrides {
+                fill: true,
+                size: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        assert!(state.reset_instance_overrides(&inst3));
+        let reset = state.get_node(&inst3).unwrap();
+        assert_eq!(reset.dimensions(), (200.0, 100.0));
+        assert_eq!(reset.fill_color, Some(0x00ff00));
+        assert_eq!(reset.label.as_ref(), "Orders");
+        assert!(reset.component_overrides.is_empty());
+        assert!(state.undo());
+        let restored = state.get_node(&inst3).unwrap();
+        assert_eq!(restored.width, Some(280.0));
+        assert_eq!(restored.fill_color, Some(0xabcdef));
+        assert_eq!(
+            restored.component_overrides,
+            ComponentOverrides {
+                fill: true,
+                size: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        assert!(state.redo());
+        assert_eq!(state.get_node(&inst3).unwrap().width, Some(200.0));
+    }
+
+    #[test]
+    fn component_detach_rename_delete_and_open_document() {
+        let mut state = FlowState::new(vec![sample_component_node()], vec![]);
+        let source: NodeId = "source".into();
+        let comp_id = state
+            .create_component_from_node(&source, Some("Card"))
+            .unwrap();
+        let inst = state
+            .instantiate_component(&comp_id, FlowPoint::new(300., 100.))
+            .unwrap();
+        assert!(state.set_node_label(&inst, "Special"));
+        state.get_node_mut(&inst).unwrap().fill_color = Some(0xabcdef);
+        state.sync_component_overrides();
+        assert_eq!(
+            state.get_node(&inst).unwrap().component_overrides.count(),
+            2
+        );
+
+        let depth = state.undo_depth();
+        assert!(state.rename_component(&comp_id, "  Renamed  "));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert_eq!(state.component(&comp_id).unwrap().name, "Renamed");
+        assert!(!state.rename_component(&comp_id, "Renamed"));
+        assert!(!state.rename_component(&comp_id, "bad\nname"));
+        assert!(!state.rename_component(&comp_id, "   "));
+        assert!(!state.rename_component("missing", "Nope"));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.undo());
+        assert_eq!(state.component(&comp_id).unwrap().name, "Card");
+        assert!(state.redo());
+        assert_eq!(state.component(&comp_id).unwrap().name, "Renamed");
+    }
+
+    #[test]
+    fn component_detach_and_delete_restore_cleanly_through_history() {
+        let mut state = FlowState::new(vec![sample_component_node()], vec![]);
+        let source: NodeId = "source".into();
+        let comp_id = state
+            .create_component_from_node(&source, Some("Card"))
+            .unwrap();
+        let inst = state
+            .instantiate_component(&comp_id, FlowPoint::new(300., 100.))
+            .unwrap();
+        assert!(state.set_node_label(&inst, "Special"));
+        state.get_node_mut(&inst).unwrap().fill_color = Some(0xabcdef);
+        state.sync_component_overrides();
+
+        // Detach keeps current appearance and clears component linkage.
+        let depth = state.undo_depth();
+        assert!(state.detach_component_instance(&inst));
+        assert_eq!(state.undo_depth(), depth + 1);
+        let detached = state.get_node(&inst).unwrap();
+        assert_eq!(detached.component_id, None);
+        assert!(detached.component_overrides.is_empty());
+        assert_eq!(detached.label.as_ref(), "Special");
+        assert_eq!(detached.fill_color, Some(0xabcdef));
+        assert!(!state.detach_component_instance(&inst));
+        assert!(!state.reset_instance_overrides(&inst));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&inst).unwrap().component_id.as_deref(),
+            Some("comp-1")
+        );
+        assert_eq!(
+            state.get_node(&inst).unwrap().component_overrides.count(),
+            2
+        );
+        assert!(state.redo());
+        assert_eq!(state.get_node(&inst).unwrap().component_id, None);
+        assert!(state.undo());
+
+        // Delete removes the master and detaches every surviving instance.
+        let depth = state.undo_depth();
+        assert!(state.delete_component(&comp_id));
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.components.is_empty());
+        assert!(state.component("comp-1").is_none());
+        for id in [&source, &inst] {
+            let node = state.get_node(id).unwrap();
+            assert_eq!(node.component_id, None);
+            assert!(node.component_overrides.is_empty());
+        }
+        assert_eq!(state.get_node(&inst).unwrap().label.as_ref(), "Special");
+        assert_eq!(state.get_node(&inst).unwrap().fill_color, Some(0xabcdef));
+        assert_eq!(state.get_node(&source).unwrap().label.as_ref(), "Orders");
+        assert_eq!(state.get_node(&source).unwrap().fill_color, Some(0x112233));
+        assert!(!state.delete_component("comp-1"));
+        assert!(!state.rename_component("comp-1", "Gone"));
+        assert_eq!(state.undo_depth(), depth + 1);
+
+        assert!(state.undo());
+        assert_eq!(state.components.len(), 1);
+        assert_eq!(state.component("comp-1").unwrap().name, "Card");
+        assert_eq!(
+            state.get_node(&inst).unwrap().component_id.as_deref(),
+            Some("comp-1")
+        );
+        assert_eq!(
+            state.get_node(&inst).unwrap().component_overrides.count(),
+            2
+        );
+        assert_eq!(
+            state.get_node(&source).unwrap().component_id.as_deref(),
+            Some("comp-1")
+        );
+        assert!(state.redo());
+        assert!(state.components.is_empty());
+        assert_eq!(state.get_node(&inst).unwrap().component_id, None);
+
+        assert!(state.undo());
+        assert_eq!(state.components.len(), 1);
+        state.open_document(
+            vec![FlowNode::new("fresh", 0., 0.)],
+            vec![],
+            Viewport::default(),
+        );
+        assert!(state.components.is_empty());
+        assert_eq!(state.undo_depth(), 0);
+        assert_eq!(state.nodes.len(), 1);
+        assert_eq!(state.nodes[0].id.as_ref(), "fresh");
+    }
+
+    #[test]
+    fn component_names_limits_and_guards_are_enforced() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("rich", 0., 0.).label("**Order** card\nSecond line"),
+                FlowNode::new("long", 0., 0.).label("x".repeat(MAX_COMPONENT_NAME_LEN + 10)),
+                FlowNode::new("empty", 0., 0.),
+                FlowNode::new("fallback", 0., 0.).label("Fallback label"),
+                FlowNode::new("locked-source", 0., 0.).locked(true),
+                FlowNode::new("hidden-source", 0., 0.).user_hidden(true),
+            ],
+            vec![],
+        );
+        let rich = state
+            .create_component_from_node(&"rich".into(), Some("   "))
+            .unwrap();
+        assert_eq!(state.component(&rich).unwrap().name, "Order card");
+        let long = state
+            .create_component_from_node(&"long".into(), None)
+            .unwrap();
+        assert_eq!(
+            state.component(&long).unwrap().name.chars().count(),
+            MAX_COMPONENT_NAME_LEN
+        );
+        let empty = state
+            .create_component_from_node(&"empty".into(), None)
+            .unwrap();
+        assert_eq!(state.component(&empty).unwrap().name, "Component");
+        // Invalid explicit names fall back to the node label.
+        let fallback = state
+            .create_component_from_node(&"fallback".into(), Some("bad\tname"))
+            .unwrap();
+        assert_eq!(fallback, "comp-4");
+        assert_eq!(state.component(&fallback).unwrap().name, "Fallback label");
+
+        state.set_components(vec![]);
+        assert!(state.components.is_empty());
+        assert!(
+            state
+                .create_component_from_node(&"locked-source".into(), None)
+                .is_none()
+        );
+        assert!(
+            state
+                .create_component_from_node(&"hidden-source".into(), None)
+                .is_none()
+        );
+        let mut ink = FlowNode::new("ink", 0., 0.);
+        ink.stroke_points.push(FlowPoint::new(0.5, 0.5));
+        state.nodes.push(ink);
+        state.rebuild_lookup();
+        assert!(
+            state
+                .create_component_from_node(&"ink".into(), None)
+                .is_none()
+        );
+
+        // Component count limit.
+        let template = sample_component_node();
+        let mut defs: Vec<ComponentDef> = (1..=MAX_COMPONENTS)
+            .map(|i| ComponentDef::from_node(format!("comp-{i}"), format!("Card {i}"), &template))
+            .collect();
+        assert!(defs.iter().all(ComponentDef::is_valid));
+        state.set_components(defs.clone());
+        assert_eq!(state.components.len(), MAX_COMPONENTS);
+        assert!(
+            state
+                .create_component_from_node(&"empty".into(), None)
+                .is_none()
+        );
+        defs.pop();
+        state.set_components(defs);
+
+        // Non-interactive state rejects every component authoring mutation.
+        let mut locked_state = FlowState::new(vec![sample_component_node()], vec![]);
+        let source: NodeId = "source".into();
+        let comp = locked_state
+            .create_component_from_node(&source, Some("Card"))
+            .unwrap();
+        let inst = locked_state
+            .instantiate_component(&comp, FlowPoint::new(300., 0.))
+            .unwrap();
+        let depth = locked_state.undo_depth();
+        locked_state.interactive = false;
+        assert!(
+            locked_state
+                .create_component_from_node(&"fresh".into(), None)
+                .is_none()
+        );
+        assert!(
+            locked_state
+                .instantiate_component(&comp, FlowPoint::new(0., 0.))
+                .is_none()
+        );
+        assert_eq!(locked_state.push_instance_to_component(&inst), 0);
+        assert!(!locked_state.reset_instance_overrides(&inst));
+        assert!(!locked_state.detach_component_instance(&inst));
+        assert!(!locked_state.rename_component(&comp, "Nope"));
+        assert!(!locked_state.delete_component(&comp));
+        assert_eq!(locked_state.undo_depth(), depth);
+        assert_eq!(locked_state.components.len(), 1);
+        assert_eq!(
+            locked_state
+                .get_node(&inst)
+                .unwrap()
+                .component_id
+                .as_deref(),
+            Some("comp-1")
+        );
+    }
+
+    #[test]
+    fn locked_instances_block_authoring_and_skips_master_propagation() {
+        let mut state = FlowState::new(vec![sample_component_node()], vec![]);
+        let source: NodeId = "source".into();
+        let comp = state
+            .create_component_from_node(&source, Some("Card"))
+            .unwrap();
+        let locked_inst = state
+            .instantiate_component(&comp, FlowPoint::new(300., 0.))
+            .unwrap();
+        let unlocked_inst = state
+            .instantiate_component(&comp, FlowPoint::new(500., 0.))
+            .unwrap();
+        state.get_node_mut(&locked_inst).unwrap().locked = true;
+
+        let depth = state.undo_depth();
+        assert!(
+            state
+                .create_component_from_node(&locked_inst, None)
+                .is_none()
+        );
+        assert_eq!(state.push_instance_to_component(&locked_inst), 0);
+        assert!(!state.reset_instance_overrides(&locked_inst));
+        assert!(!state.detach_component_instance(&locked_inst));
+        assert_eq!(state.undo_depth(), depth);
+
+        // A locked node cannot seed a component in the first place.
+        let mut locked_state =
+            FlowState::new(vec![FlowNode::new("locked", 0., 0.).locked(true)], vec![]);
+        assert!(
+            locked_state
+                .create_component_from_node(&"locked".into(), None)
+                .is_none()
+        );
+        assert_eq!(locked_state.undo_depth(), 0);
+
+        // Pushing from an unlocked instance propagates the new master to other
+        // unlocked instances but leaves the locked sibling untouched.
+        state.get_node_mut(&source).unwrap().fill_color = Some(0x00ff00);
+        let synced = state.push_instance_to_component(&source);
+        assert_eq!(synced, 2);
+        assert_eq!(state.get_node(&source).unwrap().fill_color, Some(0x00ff00));
+        assert_eq!(
+            state.get_node(&unlocked_inst).unwrap().fill_color,
+            Some(0x00ff00)
+        );
+        assert_eq!(
+            state.get_node(&locked_inst).unwrap().fill_color,
+            Some(0x112233)
+        );
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.undo());
+        assert_eq!(state.component(&comp).unwrap().fill_color, Some(0x112233));
+        assert_eq!(
+            state.get_node(&unlocked_inst).unwrap().fill_color,
+            Some(0x112233)
+        );
+    }
+
+    #[test]
+    fn component_instantiation_sets_connectability_and_layering() {
+        let mut boundary = FlowNode::new("frame", 0., 0.)
+            .node_type("Boundary")
+            .label("Frame");
+        boundary.width = Some(400.);
+        boundary.height = Some(300.);
+        let mut text = FlowNode::new("caption", 100., 100.)
+            .node_type("text")
+            .label("Caption");
+        text.width = Some(200.);
+        text.height = Some(40.);
+        let mut state = FlowState::new(
+            vec![
+                boundary,
+                text,
+                FlowNode::new("front", 500., 100.).z_index(4),
+            ],
+            vec![],
+        );
+        let frame_comp = state
+            .create_component_from_node(&"frame".into(), Some("Frame"))
+            .unwrap();
+        let text_comp = state
+            .create_component_from_node(&"caption".into(), Some("Caption"))
+            .unwrap();
+        let frame_instance = state
+            .instantiate_component(&frame_comp, FlowPoint::new(0., 400.))
+            .unwrap();
+        let text_instance = state
+            .instantiate_component(&text_comp, FlowPoint::new(500., 400.))
+            .unwrap();
+        let frame_node = state.get_node(&frame_instance).unwrap();
+        assert!(!frame_node.connectable);
+        assert_eq!(frame_node.z_index, -1);
+        let text_node = state.get_node(&text_instance).unwrap();
+        assert!(!text_node.connectable);
+        assert_eq!(text_node.z_index, 5);
+    }
+
+    #[test]
+    fn component_paste_preserves_or_clears_linkage_cleanly() {
+        let mut state = FlowState::new(vec![sample_component_node()], vec![]);
+        let source: NodeId = "source".into();
+        let comp = state
+            .create_component_from_node(&source, Some("Card"))
+            .unwrap();
+        let inst = state
+            .instantiate_component(&comp, FlowPoint::new(300., 0.))
+            .unwrap();
+        assert!(state.set_node_label(&inst, "Custom"));
+        state.get_node_mut(&inst).unwrap().selected = true;
+        assert_eq!(state.copy_selected(), 1);
+        assert_eq!(state.paste_clipboard(), 1);
+        let pasted = state.nodes.last().unwrap();
+        assert_eq!(pasted.component_id.as_deref(), Some("comp-1"));
+        assert_eq!(
+            pasted.component_overrides,
+            ComponentOverrides {
+                label: true,
+                ..ComponentOverrides::default()
+            }
+        );
+        assert_eq!(pasted.label.as_ref(), "Custom");
+
+        state.components.clear();
+        assert_eq!(state.paste_clipboard(), 1);
+        let detached_paste = state.nodes.last().unwrap();
+        assert_eq!(detached_paste.component_id, None);
+        assert!(detached_paste.component_overrides.is_empty());
+        assert_eq!(detached_paste.label.as_ref(), "Custom");
     }
 }
