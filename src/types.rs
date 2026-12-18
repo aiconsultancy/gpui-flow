@@ -97,6 +97,34 @@ pub fn is_valid_page_name(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
+/// Maximum number of reusable components persisted on a document.
+pub const MAX_COMPONENTS: usize = 64;
+
+/// Maximum accepted byte length of a component identifier.
+pub const MAX_COMPONENT_ID_LEN: usize = 64;
+
+/// Maximum accepted character length of a component name.
+pub const MAX_COMPONENT_NAME_LEN: usize = 64;
+
+/// Whether `id` is a bounded, trimmed component identifier using only ASCII
+/// alphanumerics, hyphens, and underscores.
+pub fn is_valid_component_id(id: &str) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id.len() <= MAX_COMPONENT_ID_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// Whether `name` is a bounded, trimmed component name without control characters.
+pub fn is_valid_component_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.chars().count() <= MAX_COMPONENT_NAME_LEN
+        && !name.chars().any(char::is_control)
+}
+
 /// Whether `id` is a bounded, trimmed handle identifier without control characters.
 pub fn is_valid_handle_id(id: &str) -> bool {
     !id.is_empty()
@@ -1031,6 +1059,12 @@ pub struct FlowNode {
     /// Typography overrides for the node label.
     #[serde(default, skip_serializing_if = "TextStyle::is_default")]
     pub text_style: TextStyle,
+    /// Optional reusable component this node is an instance of.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub component_id: Option<SharedString>,
+    /// Per-field flags recording which fields this instance overrides from its component master.
+    #[serde(default, skip_serializing_if = "component_overrides_is_empty")]
+    pub component_overrides: ComponentOverrides,
     /// Explicit width override (e.g. from Node Resizer).
     pub width: Option<f32>,
     /// Explicit height override (e.g. from Node Resizer).
@@ -1160,6 +1194,8 @@ impl FlowNode {
             expanded_size: None,
             link_page: None,
             text_style: TextStyle::default(),
+            component_id: None,
+            component_overrides: ComponentOverrides::default(),
             width: None,
             height: None,
             min_width: None,
@@ -1236,6 +1272,21 @@ impl FlowNode {
         self
     }
 
+    pub fn component_id(mut self, id: impl Into<SharedString>) -> Self {
+        self.component_id = Some(id.into());
+        self
+    }
+
+    pub fn component_overrides(mut self, overrides: ComponentOverrides) -> Self {
+        self.component_overrides = overrides;
+        self
+    }
+
+    /// Whether this node can seed or update a reusable component master.
+    pub fn can_be_component(&self) -> bool {
+        !self.locked && !self.hidden && !self.user_hidden && self.stroke_points.is_empty()
+    }
+
     pub fn parent(mut self, parent_id: impl Into<SharedString>) -> Self {
         self.parent_id = Some(parent_id.into());
         self
@@ -1297,6 +1348,174 @@ impl FlowNode {
                 || self
                     .drag_handle_height
                     .is_none_or(|h| local_y >= 0.0 && local_y <= h))
+    }
+}
+
+/// Flags recording which fields an instance overrides from its component master.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComponentOverrides {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub label: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fill: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stroke: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub style: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub text: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub frame: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub size: bool,
+}
+
+fn component_overrides_is_empty(overrides: &ComponentOverrides) -> bool {
+    overrides.is_empty()
+}
+
+impl ComponentOverrides {
+    pub fn is_empty(self) -> bool {
+        !self.label
+            && !self.fill
+            && !self.stroke
+            && !self.style
+            && !self.text
+            && !self.frame
+            && !self.size
+    }
+
+    pub fn count(self) -> usize {
+        usize::from(self.label)
+            + usize::from(self.fill)
+            + usize::from(self.stroke)
+            + usize::from(self.style)
+            + usize::from(self.text)
+            + usize::from(self.frame)
+            + usize::from(self.size)
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Reusable master definition captured from a node.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_type: Option<SharedString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<NodeShape>,
+    #[serde(default)]
+    pub label: SharedString,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill_color: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_color: Option<u32>,
+    #[serde(default, skip_serializing_if = "ShapeStyle::is_default")]
+    pub shape_style: ShapeStyle,
+    #[serde(default, skip_serializing_if = "TextStyle::is_default")]
+    pub text_style: TextStyle,
+    #[serde(default, skip_serializing_if = "FrameStyle::is_default")]
+    pub frame_style: FrameStyle,
+    pub width: f32,
+    pub height: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handles: Vec<HandleDef>,
+}
+
+impl ComponentDef {
+    pub fn is_valid(&self) -> bool {
+        if !is_valid_component_id(&self.id) || !is_valid_component_name(&self.name) {
+            return false;
+        }
+        if !self.width.is_finite()
+            || !(32.0..=4096.0).contains(&self.width)
+            || !self.height.is_finite()
+            || !(24.0..=4096.0).contains(&self.height)
+        {
+            return false;
+        }
+        if !self.frame_style.is_valid() {
+            return false;
+        }
+        if self.handles.len() > MAX_NODE_HANDLES {
+            return false;
+        }
+        let mut seen: HashSet<(HandleType, SharedString)> = HashSet::new();
+        for handle in &self.handles {
+            let Some(id) = handle.id.as_ref() else {
+                continue;
+            };
+            if !is_valid_handle_id(id) || !seen.insert((handle.handle_type, id.clone())) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn from_node(id: String, name: String, node: &FlowNode) -> Self {
+        let (width, height) = node.dimensions();
+        Self {
+            id,
+            name,
+            node_type: node.node_type.clone(),
+            shape: node.shape,
+            label: node.label.clone(),
+            fill_color: node.fill_color,
+            stroke_color: node.stroke_color,
+            shape_style: node.shape_style,
+            text_style: node.text_style,
+            frame_style: node.frame_style,
+            width,
+            height,
+            handles: node.handles.clone(),
+        }
+    }
+
+    pub fn compute_overrides(&self, node: &FlowNode) -> ComponentOverrides {
+        let (width, height) = node.dimensions();
+        ComponentOverrides {
+            label: node.label != self.label,
+            fill: node.fill_color != self.fill_color,
+            stroke: node.stroke_color != self.stroke_color,
+            style: node.shape_style != self.shape_style,
+            text: node.text_style != self.text_style,
+            frame: node.frame_style != self.frame_style,
+            size: (width - self.width).abs() > 0.5 || (height - self.height).abs() > 0.5,
+        }
+    }
+
+    pub fn apply_to_node(&self, node: &mut FlowNode, overrides: ComponentOverrides) {
+        if !overrides.label {
+            node.label = self.label.clone();
+        }
+        if !overrides.fill {
+            node.fill_color = self.fill_color;
+        }
+        if !overrides.stroke {
+            node.stroke_color = self.stroke_color;
+        }
+        if !overrides.style {
+            node.shape_style = self.shape_style;
+        }
+        if !overrides.text {
+            node.text_style = self.text_style;
+        }
+        if !overrides.frame {
+            node.frame_style = self.frame_style;
+        }
+        if !overrides.size {
+            node.width = Some(self.width);
+            node.height = Some(self.height);
+            node.measured_width = None;
+            node.measured_height = None;
+        }
     }
 }
 
@@ -3282,6 +3501,371 @@ mod tests {
         );
         assert!(serde_json::from_str::<EdgeLabelPlacement>(r#"{"t":0.5,"extra":1}"#).is_err());
         assert!(serde_json::from_str::<EdgeLabel>(r#"{"id":"x","text":"y","extra":1}"#).is_err());
+    }
+
+    fn valid_component_def() -> ComponentDef {
+        ComponentDef {
+            id: "comp-1".into(),
+            name: "Card".into(),
+            node_type: Some("service".into()),
+            shape: Some(NodeShape::RoundedRect),
+            label: "Orders".into(),
+            fill_color: Some(0x112233),
+            stroke_color: Some(0x445566),
+            shape_style: ShapeStyle {
+                stroke_width: Some(2),
+                opacity: 80,
+                radius: Some(12),
+            },
+            text_style: TextStyle {
+                font: TextFont::Mono,
+                size: TextSize::Large,
+                align: TextAlign::Left,
+                bold: true,
+                italic: false,
+            },
+            frame_style: FrameStyle {
+                padding: 16,
+                ..FrameStyle::default()
+            },
+            width: 240.0,
+            height: 120.0,
+            handles: vec![
+                HandleDef::target(HandlePosition::Left).id("in"),
+                HandleDef::source(HandlePosition::Right).id("out"),
+            ],
+        }
+    }
+
+    #[test]
+    fn component_id_and_name_validation_rejects_invalid_inputs() {
+        assert!(is_valid_component_id("comp-1"));
+        assert!(is_valid_component_id("Card_2"));
+        assert!(is_valid_component_id(&"a".repeat(MAX_COMPONENT_ID_LEN)));
+        assert!(!is_valid_component_id(""));
+        assert!(!is_valid_component_id(" comp"));
+        assert!(!is_valid_component_id("comp "));
+        assert!(!is_valid_component_id("comp/1"));
+        assert!(!is_valid_component_id("comp 1"));
+        assert!(!is_valid_component_id("comp\n1"));
+        assert!(!is_valid_component_id(
+            &"a".repeat(MAX_COMPONENT_ID_LEN + 1)
+        ));
+
+        assert!(is_valid_component_name("Service card"));
+        assert!(is_valid_component_name(&"é".repeat(MAX_COMPONENT_NAME_LEN)));
+        assert!(!is_valid_component_name(""));
+        assert!(!is_valid_component_name(" Card"));
+        assert!(!is_valid_component_name("Card "));
+        assert!(!is_valid_component_name("Ca\trd"));
+        assert!(!is_valid_component_name("Ca\nrd"));
+        assert!(!is_valid_component_name(
+            &"é".repeat(MAX_COMPONENT_NAME_LEN + 1)
+        ));
+    }
+
+    #[test]
+    fn component_overrides_flags_helper_methods_and_serde() {
+        let defaults = ComponentOverrides::default();
+        assert!(defaults.is_empty());
+        assert_eq!(defaults.count(), 0);
+        let json = serde_json::to_string(&defaults).unwrap();
+        assert_eq!(json, "{}");
+        let decoded: ComponentOverrides = serde_json::from_str("{}").unwrap();
+        assert_eq!(decoded, defaults);
+
+        let all = ComponentOverrides {
+            label: true,
+            fill: true,
+            stroke: true,
+            style: true,
+            text: true,
+            frame: true,
+            size: true,
+        };
+        assert!(!all.is_empty());
+        assert_eq!(all.count(), 7);
+        let decoded: ComponentOverrides = serde_json::from_str(
+            r#"{"label":true,"fill":true,"stroke":true,"style":true,"text":true,"frame":true,"size":true}"#,
+        )
+        .unwrap();
+        assert_eq!(decoded, all);
+        let json = serde_json::to_string(&all).unwrap();
+        assert!(json.contains(r#""label":true"#));
+        assert!(json.contains(r#""size":true"#));
+
+        let partial: ComponentOverrides =
+            serde_json::from_str(r#"{"fill":true,"size":true}"#).unwrap();
+        assert!(!partial.is_empty());
+        assert_eq!(partial.count(), 2);
+        assert!(partial.fill && partial.size);
+        assert!(!partial.label && !partial.stroke && !partial.style);
+        assert!(!partial.text && !partial.frame);
+
+        let mut cleared = partial;
+        cleared.clear();
+        assert!(cleared.is_empty());
+        assert_eq!(cleared.count(), 0);
+
+        assert!(serde_json::from_str::<ComponentOverrides>(r#"{"label":true,"extra":1}"#).is_err());
+        assert!(serde_json::from_str::<ComponentOverrides>(r#"{"extra":true}"#).is_err());
+        assert!(serde_json::from_str::<ComponentOverrides>(r#"{"label":"yes"}"#).is_err());
+    }
+
+    #[test]
+    fn component_def_validates_and_round_trips() {
+        let def = valid_component_def();
+        assert!(def.is_valid());
+        let json = serde_json::to_string(&def).unwrap();
+        let decoded: ComponentDef = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, def);
+
+        let minimal = ComponentDef {
+            id: "comp-2".into(),
+            name: "Minimal".into(),
+            node_type: None,
+            shape: None,
+            label: SharedString::default(),
+            fill_color: None,
+            stroke_color: None,
+            shape_style: ShapeStyle::default(),
+            text_style: TextStyle::default(),
+            frame_style: FrameStyle::default(),
+            width: 160.0,
+            height: 56.0,
+            handles: Vec::new(),
+        };
+        assert!(minimal.is_valid());
+        let minimal_json = serde_json::to_string(&minimal).unwrap();
+        assert!(!minimal_json.contains("node_type"));
+        assert!(!minimal_json.contains("shape_style"));
+        assert!(!minimal_json.contains("text_style"));
+        assert!(!minimal_json.contains("frame_style"));
+        assert!(!minimal_json.contains("handles"));
+
+        for candidate in [
+            ComponentDef {
+                id: "bad id".into(),
+                ..def.clone()
+            },
+            ComponentDef {
+                id: "a".repeat(MAX_COMPONENT_ID_LEN + 1),
+                ..def.clone()
+            },
+            ComponentDef {
+                name: " Bad".into(),
+                ..def.clone()
+            },
+            ComponentDef {
+                name: "a".repeat(MAX_COMPONENT_NAME_LEN + 1),
+                ..def.clone()
+            },
+            ComponentDef {
+                width: 31.9,
+                ..def.clone()
+            },
+            ComponentDef {
+                width: 4096.1,
+                ..def.clone()
+            },
+            ComponentDef {
+                width: f32::NAN,
+                ..def.clone()
+            },
+            ComponentDef {
+                height: 23.9,
+                ..def.clone()
+            },
+            ComponentDef {
+                height: 4096.1,
+                ..def.clone()
+            },
+            ComponentDef {
+                height: f32::INFINITY,
+                ..def.clone()
+            },
+            ComponentDef {
+                frame_style: FrameStyle {
+                    padding: MAX_FRAME_PADDING + 1,
+                    ..FrameStyle::default()
+                },
+                ..def.clone()
+            },
+            ComponentDef {
+                handles: vec![HandleDef::source(HandlePosition::Left); MAX_NODE_HANDLES + 1],
+                ..def.clone()
+            },
+            ComponentDef {
+                handles: vec![
+                    HandleDef::source(HandlePosition::Left).id("dup"),
+                    HandleDef::source(HandlePosition::Right).id("dup"),
+                ],
+                ..def.clone()
+            },
+            ComponentDef {
+                handles: vec![HandleDef::source(HandlePosition::Left).id(" bad")],
+                ..def.clone()
+            },
+        ] {
+            assert!(!candidate.is_valid(), "{candidate:?} should be invalid");
+        }
+
+        // Unnamed handles are ignored by the duplicate check; same name across
+        // different handle types is distinct.
+        let valid = ComponentDef {
+            handles: vec![
+                HandleDef::source(HandlePosition::Left),
+                HandleDef::source(HandlePosition::Right),
+                HandleDef::target(HandlePosition::Left).id("in"),
+                HandleDef::source(HandlePosition::Right).id("in"),
+            ],
+            ..def.clone()
+        };
+        assert!(valid.is_valid());
+
+        let unknown = json.replacen('{', r#"{"extra":1,"#, 1);
+        assert!(serde_json::from_str::<ComponentDef>(&unknown).is_err());
+        assert!(serde_json::from_str::<ComponentDef>(r#"{"id":"comp","name":"N"}"#).is_err());
+    }
+
+    #[test]
+    fn flow_node_component_fields_omit_defaults_and_round_trip() {
+        let default_node = FlowNode::new("n", 10., 20.);
+        assert_eq!(default_node.component_id, None);
+        assert!(default_node.component_overrides.is_empty());
+        let default_json = serde_json::to_string(&default_node).unwrap();
+        assert!(!default_json.contains("component_id"));
+        assert!(!default_json.contains("component_overrides"));
+        let decoded: FlowNode = serde_json::from_str(&default_json).unwrap();
+        assert_eq!(decoded.component_id, None);
+        assert_eq!(decoded.component_overrides, ComponentOverrides::default());
+
+        let overrides = ComponentOverrides {
+            label: true,
+            size: true,
+            ..ComponentOverrides::default()
+        };
+        let instance = FlowNode::new("n", 10., 20.)
+            .component_id("comp-1")
+            .component_overrides(overrides);
+        assert_eq!(instance.component_id.as_deref(), Some("comp-1"));
+        assert_eq!(instance.component_overrides, overrides);
+        let json = serde_json::to_string(&instance).unwrap();
+        assert!(json.contains(r#""component_id":"comp-1""#));
+        assert!(json.contains(r#""component_overrides":{"label":true,"size":true}"#));
+        let decoded: FlowNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, instance);
+
+        let locked = FlowNode::new("locked", 0., 0.).locked(true);
+        assert!(!locked.can_be_component());
+        let hidden = FlowNode::new("hidden", 0., 0.).user_hidden(true);
+        assert!(!hidden.can_be_component());
+        let mut hidden_flag = FlowNode::new("hidden-flag", 0., 0.);
+        hidden_flag.hidden = true;
+        assert!(!hidden_flag.can_be_component());
+        let mut ink = FlowNode::new("ink", 0., 0.);
+        ink.stroke_points.push(FlowPoint::new(0.5, 0.5));
+        assert!(!ink.can_be_component());
+        assert!(FlowNode::new("plain", 0., 0.).can_be_component());
+    }
+
+    #[test]
+    fn component_def_captures_computes_and_applies_instance_fields() {
+        let mut master = FlowNode::new("master", 0., 0.)
+            .node_type("service")
+            .label("Orders")
+            .shape(NodeShape::RoundedRect)
+            .fill_color(0x112233)
+            .stroke_color(0x445566)
+            .text_style(TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            })
+            .frame_style(FrameStyle {
+                padding: 16,
+                ..FrameStyle::default()
+            })
+            .handles(vec![HandleDef::target(HandlePosition::Left).id("in")]);
+        master.shape_style = ShapeStyle {
+            stroke_width: Some(2),
+            opacity: 80,
+            radius: Some(12),
+        };
+        master.width = Some(240.0);
+        master.height = Some(120.0);
+        master.measured_width = Some(gpui::px(999.0));
+        master.measured_height = Some(gpui::px(999.0));
+
+        let def = ComponentDef::from_node("comp-1".into(), "Card".into(), &master);
+        assert!(def.is_valid());
+        assert_eq!(def.node_type.as_deref(), Some("service"));
+        assert_eq!(def.shape, Some(NodeShape::RoundedRect));
+        assert_eq!(def.label.as_ref(), "Orders");
+        assert_eq!(
+            (def.fill_color, def.stroke_color),
+            (Some(0x112233), Some(0x445566))
+        );
+        assert_eq!(def.width, 240.0);
+        assert_eq!(def.height, 120.0);
+        assert_eq!(def.handles, master.handles);
+
+        let mut instance = master.clone();
+        assert!(def.compute_overrides(&instance).is_empty());
+
+        instance.label = "Custom".into();
+        instance.fill_color = Some(0x000000);
+        instance.stroke_color = Some(0xffffff);
+        instance.shape_style.opacity = 50;
+        instance.text_style.italic = true;
+        instance.frame_style.gap = 64;
+        instance.width = Some(300.0);
+        let overrides = def.compute_overrides(&instance);
+        assert_eq!(
+            overrides,
+            ComponentOverrides {
+                label: true,
+                fill: true,
+                stroke: true,
+                style: true,
+                text: true,
+                frame: true,
+                size: true,
+            }
+        );
+        assert_eq!(overrides.count(), 7);
+
+        // Applying with all flags set preserves every instance value.
+        let mut overridden = instance.clone();
+        def.apply_to_node(&mut overridden, overrides);
+        assert_eq!(overridden.label.as_ref(), "Custom");
+        assert_eq!(overridden.fill_color, Some(0x000000));
+        assert_eq!(overridden.stroke_color, Some(0xffffff));
+        assert_eq!(overridden.shape_style.opacity, 50);
+        assert!(overridden.text_style.italic);
+        assert_eq!(overridden.frame_style.gap, 64);
+        assert_eq!(overridden.dimensions(), (300.0, 120.0));
+
+        // Applying with no flags resets every field to master values.
+        def.apply_to_node(&mut overridden, ComponentOverrides::default());
+        assert_eq!(overridden.label.as_ref(), "Orders");
+        assert_eq!(overridden.fill_color, Some(0x112233));
+        assert_eq!(overridden.stroke_color, Some(0x445566));
+        assert_eq!(overridden.shape_style, def.shape_style);
+        assert_eq!(overridden.text_style, def.text_style);
+        assert_eq!(overridden.frame_style, def.frame_style);
+        assert_eq!(overridden.width, Some(240.0));
+        assert_eq!(overridden.height, Some(120.0));
+        assert_eq!(overridden.measured_width, None);
+        assert_eq!(overridden.measured_height, None);
+        assert!(def.compute_overrides(&overridden).is_empty());
+
+        // A partial override keeps only the selected field, including close
+        // size differences within half a pixel.
+        let mut near = master.clone();
+        near.width = Some(240.4);
+        assert!(!def.compute_overrides(&near).size);
+        near.width = Some(240.6);
+        assert!(def.compute_overrides(&near).size);
     }
 }
 #[cfg(test)]
