@@ -3445,6 +3445,8 @@ pub struct PencilToolDefaults {
     pub taper: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub smoothing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gestures: Option<bool>,
 }
 
 impl PencilToolDefaults {
@@ -3454,6 +3456,7 @@ impl PencilToolDefaults {
             && self.recognize.is_none()
             && self.taper.is_none()
             && self.smoothing.is_none()
+            && self.gestures.is_none()
     }
 
     pub fn is_empty_ref(&self) -> bool {
@@ -3474,6 +3477,7 @@ impl PencilToolDefaults {
             recognize: over.recognize.or(base.recognize),
             taper: over.taper.or(base.taper),
             smoothing: over.smoothing.or(base.smoothing),
+            gestures: over.gestures.or(base.gestures),
         }
     }
 }
@@ -3723,6 +3727,7 @@ impl ToolDefaults {
                     recognize: Some(resolved.pencil.recognize),
                     taper: Some(resolved.pencil.taper),
                     smoothing: Some(resolved.pencil.smoothing),
+                    gestures: Some(resolved.pencil.gestures),
                 };
             }
             "eraser" => {
@@ -3790,6 +3795,7 @@ impl ToolDefaults {
                 recognize: merged.pencil.recognize.unwrap_or(true),
                 taper: merged.pencil.taper.unwrap_or(true),
                 smoothing: merged.pencil.smoothing.unwrap_or(true),
+                gestures: merged.pencil.gestures.unwrap_or(false),
             },
             eraser: ResolvedEraserDefaults {
                 whole: merged.eraser.whole.unwrap_or(false),
@@ -3838,6 +3844,7 @@ pub struct ResolvedPencilDefaults {
     pub recognize: bool,
     pub taper: bool,
     pub smoothing: bool,
+    pub gestures: bool,
 }
 
 /// Concrete effective defaults for the eraser tool.
@@ -3898,6 +3905,7 @@ impl Default for ResolvedToolDefaults {
                 recognize: true,
                 taper: true,
                 smoothing: true,
+                gestures: false,
             },
             eraser: ResolvedEraserDefaults { whole: false },
             note: ResolvedNoteDefaults {
@@ -7691,6 +7699,7 @@ mod tool_defaults_tests {
                 recognize: Some(false),
                 taper: Some(false),
                 smoothing: Some(true),
+                gestures: Some(true),
             },
             eraser: EraserToolDefaults { whole: Some(true) },
             note: NoteToolDefaults {
@@ -7921,6 +7930,7 @@ mod tool_defaults_tests {
                 recognize: true,
                 taper: true,
                 smoothing: true,
+                gestures: false,
             }
         );
         assert!(!baseline.eraser.whole);
@@ -8039,6 +8049,7 @@ mod tool_defaults_tests {
                 recognize: Some(false),
                 taper: Some(false),
                 smoothing: Some(false),
+                gestures: Some(true),
             },
             eraser: EraserToolDefaults { whole: Some(true) },
             note: NoteToolDefaults {
@@ -8075,6 +8086,7 @@ mod tool_defaults_tests {
         assert_eq!(copy.pencil.recognize, Some(false));
         assert_eq!(copy.pencil.taper, Some(false));
         assert_eq!(copy.pencil.smoothing, Some(false));
+        assert_eq!(copy.pencil.gestures, Some(true));
 
         copy.copy_tool_from("eraser", &resolved);
         assert_eq!(copy.eraser.whole, Some(true));
@@ -8217,5 +8229,59 @@ mod tool_defaults_tests {
         assert_eq!(copy.pencil.taper, Some(false));
         assert_eq!(copy.pencil.smoothing, Some(false));
         assert_eq!(copy.pencil.recognize, Some(true));
+    }
+
+    #[test]
+    fn pencil_gestures_default_false_omit_none_and_layer_cleanly() {
+        let sparse = PencilToolDefaults::default();
+        assert_eq!(sparse.gestures, None);
+        assert!(sparse.is_empty());
+        assert_eq!(serde_json::to_string(&sparse).unwrap(), "{}");
+
+        let enabled = PencilToolDefaults {
+            gestures: Some(true),
+            ..Default::default()
+        };
+        assert!(!enabled.is_empty());
+        let encoded = serde_json::to_string(&enabled).unwrap();
+        assert_eq!(encoded, "{\"gestures\":true}");
+        let decoded: PencilToolDefaults = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, enabled);
+
+        let baseline = ToolDefaults::resolve(&ToolDefaults::default(), &ToolDefaults::default());
+        assert!(!baseline.pencil.gestures);
+        assert!(!ResolvedToolDefaults::default().pencil.gestures);
+
+        let workspace = ToolDefaults {
+            pencil: PencilToolDefaults {
+                gestures: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved = ToolDefaults::resolve(&workspace, &ToolDefaults::default());
+        assert!(resolved.pencil.gestures);
+
+        // Document layer overrides workspace back to false.
+        let document = ToolDefaults {
+            pencil: PencilToolDefaults {
+                gestures: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved = ToolDefaults::resolve(&workspace, &document);
+        assert!(!resolved.pencil.gestures);
+        let merged = ToolDefaults::merge(&workspace, &document);
+        assert_eq!(merged.pencil.gestures, Some(false));
+
+        // Workspace carries through when document is silent.
+        let resolved = ToolDefaults::resolve(&workspace, &ToolDefaults::default());
+        assert!(resolved.pencil.gestures);
+
+        // Copying the pencil tool copies gestures explicitly.
+        let mut copy = ToolDefaults::default();
+        copy.copy_tool_from("pencil", &resolved);
+        assert_eq!(copy.pencil.gestures, Some(true));
     }
 }
