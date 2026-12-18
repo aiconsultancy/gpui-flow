@@ -56,6 +56,11 @@ pub const MAX_NODE_HANDLES: usize = 16;
 /// Maximum accepted character length of a named handle identifier.
 pub const MAX_HANDLE_ID_LEN: usize = 48;
 
+/// Maximum accepted character length of a design system name.
+pub const MAX_DESIGN_SYSTEM_NAME_LEN: usize = 64;
+/// Maximum accepted byte length of serialized design system JSON.
+pub const MAX_DESIGN_SYSTEM_JSON_BYTES: usize = 32 * 1024;
+
 /// Whether `id` is a non-empty, bounded trunk identifier without control characters.
 pub fn is_valid_trunk_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_TRUNK_ID_LEN && !id.chars().any(char::is_control)
@@ -913,6 +918,525 @@ impl TextFont {
     }
 }
 
+/// Semantic diagram role assigned to a node or inferred from its node type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SemanticRole {
+    Service,
+    Store,
+    External,
+    Decision,
+    Queue,
+    Risk,
+    Boundary,
+}
+
+impl SemanticRole {
+    pub const ALL: [Self; 7] = [
+        Self::Service,
+        Self::Store,
+        Self::External,
+        Self::Decision,
+        Self::Queue,
+        Self::Risk,
+        Self::Boundary,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Store => "store",
+            Self::External => "external",
+            Self::Decision => "decision",
+            Self::Queue => "queue",
+            Self::Risk => "risk",
+            Self::Boundary => "boundary",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Service => "Service",
+            Self::Store => "Store",
+            Self::External => "External",
+            Self::Decision => "Decision",
+            Self::Queue => "Queue",
+            Self::Risk => "Risk",
+            Self::Boundary => "Boundary",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Service => "SERVICE",
+            Self::Store => "STORE",
+            Self::External => "EXTERNAL",
+            Self::Decision => "DECISION",
+            Self::Queue => "QUEUE",
+            Self::Risk => "RISK",
+            Self::Boundary => "BOUNDARY",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        let normalized = id.trim().to_ascii_lowercase();
+        Self::ALL.into_iter().find(|role| role.id() == normalized)
+    }
+
+    pub fn inferred_from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "Boundary" => Some(Self::Boundary),
+            "diamond" => Some(Self::Decision),
+            "cylinder" | "database" | "Database" | "store" => Some(Self::Store),
+            "queue" | "ellipse" | "Queue" => Some(Self::Queue),
+            "External" | "cloud" | "person" | "Person" | "System" => Some(Self::External),
+            "Container" | "Component" | "rectangle" | "oval" | "hexagon" | "parallelogram"
+            | "document" | "triangle" => Some(Self::Service),
+            _ => None,
+        }
+    }
+}
+
+/// Visual token applied to a node with a given semantic role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleToken {
+    pub fill: u32,
+    pub stroke: u32,
+    #[serde(default, skip_serializing_if = "TextFont::is_auto")]
+    pub font: TextFont,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radius: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<u8>,
+}
+
+impl RoleToken {
+    pub fn is_valid(self) -> bool {
+        self.fill <= 0xffffff
+            && self.stroke <= 0xffffff
+            && self.radius.is_none_or(|r| r <= 32)
+            && self.stroke_width.is_none_or(|w| (1..=8).contains(&w))
+    }
+}
+
+/// Built-in diagram design system presets.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DesignSystemPreset {
+    #[default]
+    Default,
+    ExecutiveSlate,
+    CloudNeon,
+    HighContrast,
+    PrintMono,
+}
+
+impl DesignSystemPreset {
+    pub const ALL: [Self; 5] = [
+        Self::Default,
+        Self::ExecutiveSlate,
+        Self::CloudNeon,
+        Self::HighContrast,
+        Self::PrintMono,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::ExecutiveSlate => "executive-slate",
+            Self::CloudNeon => "cloud-neon",
+            Self::HighContrast => "high-contrast",
+            Self::PrintMono => "print-mono",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Subspace Default",
+            Self::ExecutiveSlate => "Executive Slate",
+            Self::CloudNeon => "Cloud Neon",
+            Self::HighContrast => "High Contrast",
+            Self::PrintMono => "Print Mono",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Default => "Soft pastel shapes and classic C4 blue",
+            Self::ExecutiveSlate => "Boardroom navy, deep teal and warm stone",
+            Self::CloudNeon => "Cobalt, emerald and violet technical accents",
+            Self::HighContrast => "WCAG AAA bold outlines and high-contrast ink",
+            Self::PrintMono => "Publication grayscale and crisp monospace",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        let normalized = id.trim().to_ascii_lowercase();
+        Self::ALL
+            .into_iter()
+            .find(|preset| preset.id() == normalized)
+    }
+
+    pub fn is_default(self) -> bool {
+        matches!(self, Self::Default)
+    }
+
+    pub fn token(self, role: SemanticRole) -> RoleToken {
+        match (self, role) {
+            (Self::Default, SemanticRole::Service) => RoleToken {
+                fill: 0xdceaff,
+                stroke: 0x263752,
+                font: TextFont::Auto,
+                radius: None,
+                stroke_width: None,
+            },
+            (Self::Default, SemanticRole::Store) => RoleToken {
+                fill: 0xcaf1df,
+                stroke: 0x1f5f47,
+                font: TextFont::Auto,
+                radius: None,
+                stroke_width: None,
+            },
+            (Self::Default, SemanticRole::External) => RoleToken {
+                fill: 0xe8e0ff,
+                stroke: 0x4b3b8c,
+                font: TextFont::Auto,
+                radius: None,
+                stroke_width: None,
+            },
+            (Self::Default, SemanticRole::Decision) => RoleToken {
+                fill: 0xffedb5,
+                stroke: 0x7a5410,
+                font: TextFont::Auto,
+                radius: None,
+                stroke_width: None,
+            },
+            (Self::Default, SemanticRole::Queue) => RoleToken {
+                fill: 0xffe1d6,
+                stroke: 0x8c3b28,
+                font: TextFont::Auto,
+                radius: None,
+                stroke_width: None,
+            },
+            (Self::Default, SemanticRole::Risk) => RoleToken {
+                fill: 0xfbd9d0,
+                stroke: 0x9f2336,
+                font: TextFont::Auto,
+                radius: None,
+                stroke_width: None,
+            },
+            (Self::Default, SemanticRole::Boundary) => RoleToken {
+                fill: 0xe2e8f0,
+                stroke: 0x64748b,
+                font: TextFont::Auto,
+                radius: Some(8),
+                stroke_width: None,
+            },
+            (Self::ExecutiveSlate, SemanticRole::Service) => RoleToken {
+                fill: 0x1e3a5f,
+                stroke: 0x0f2540,
+                font: TextFont::Sans,
+                radius: Some(6),
+                stroke_width: None,
+            },
+            (Self::ExecutiveSlate, SemanticRole::Store) => RoleToken {
+                fill: 0x115e59,
+                stroke: 0x0b3f3c,
+                font: TextFont::Sans,
+                radius: Some(6),
+                stroke_width: None,
+            },
+            (Self::ExecutiveSlate, SemanticRole::External) => RoleToken {
+                fill: 0x475569,
+                stroke: 0x1e293b,
+                font: TextFont::Sans,
+                radius: Some(6),
+                stroke_width: None,
+            },
+            (Self::ExecutiveSlate, SemanticRole::Decision) => RoleToken {
+                fill: 0xd97706,
+                stroke: 0x92400e,
+                font: TextFont::Sans,
+                radius: Some(4),
+                stroke_width: None,
+            },
+            (Self::ExecutiveSlate, SemanticRole::Queue) => RoleToken {
+                fill: 0x334155,
+                stroke: 0x0f172a,
+                font: TextFont::Mono,
+                radius: Some(10),
+                stroke_width: None,
+            },
+            (Self::ExecutiveSlate, SemanticRole::Risk) => RoleToken {
+                fill: 0x9f1239,
+                stroke: 0x6b0d28,
+                font: TextFont::Sans,
+                radius: Some(6),
+                stroke_width: None,
+            },
+            (Self::ExecutiveSlate, SemanticRole::Boundary) => RoleToken {
+                fill: 0xcbd5e1,
+                stroke: 0x475569,
+                font: TextFont::Sans,
+                radius: Some(6),
+                stroke_width: None,
+            },
+            (Self::CloudNeon, SemanticRole::Service) => RoleToken {
+                fill: 0x1d4ed8,
+                stroke: 0x60a5fa,
+                font: TextFont::Mono,
+                radius: Some(10),
+                stroke_width: None,
+            },
+            (Self::CloudNeon, SemanticRole::Store) => RoleToken {
+                fill: 0x047857,
+                stroke: 0x34d399,
+                font: TextFont::Mono,
+                radius: Some(10),
+                stroke_width: None,
+            },
+            (Self::CloudNeon, SemanticRole::External) => RoleToken {
+                fill: 0x6d28d9,
+                stroke: 0xc4b5fd,
+                font: TextFont::Mono,
+                radius: Some(10),
+                stroke_width: None,
+            },
+            (Self::CloudNeon, SemanticRole::Decision) => RoleToken {
+                fill: 0xb45309,
+                stroke: 0xfbbf24,
+                font: TextFont::Mono,
+                radius: Some(4),
+                stroke_width: None,
+            },
+            (Self::CloudNeon, SemanticRole::Queue) => RoleToken {
+                fill: 0x0e7490,
+                stroke: 0x22d3ee,
+                font: TextFont::Mono,
+                radius: Some(12),
+                stroke_width: None,
+            },
+            (Self::CloudNeon, SemanticRole::Risk) => RoleToken {
+                fill: 0xbe123c,
+                stroke: 0xfb7185,
+                font: TextFont::Mono,
+                radius: Some(8),
+                stroke_width: None,
+            },
+            (Self::CloudNeon, SemanticRole::Boundary) => RoleToken {
+                fill: 0x312e81,
+                stroke: 0x818cf8,
+                font: TextFont::Mono,
+                radius: Some(10),
+                stroke_width: None,
+            },
+            (Self::HighContrast, SemanticRole::Service) => RoleToken {
+                fill: 0xffffff,
+                stroke: 0x000000,
+                font: TextFont::Sans,
+                radius: Some(4),
+                stroke_width: Some(3),
+            },
+            (Self::HighContrast, SemanticRole::Store) => RoleToken {
+                fill: 0xe0f2fe,
+                stroke: 0x000000,
+                font: TextFont::Sans,
+                radius: Some(4),
+                stroke_width: Some(3),
+            },
+            (Self::HighContrast, SemanticRole::External) => RoleToken {
+                fill: 0xf3e8ff,
+                stroke: 0x000000,
+                font: TextFont::Sans,
+                radius: Some(4),
+                stroke_width: Some(3),
+            },
+            (Self::HighContrast, SemanticRole::Decision) => RoleToken {
+                fill: 0xfef08a,
+                stroke: 0x000000,
+                font: TextFont::Sans,
+                radius: Some(0),
+                stroke_width: Some(3),
+            },
+            (Self::HighContrast, SemanticRole::Queue) => RoleToken {
+                fill: 0xdcfce7,
+                stroke: 0x000000,
+                font: TextFont::Sans,
+                radius: Some(12),
+                stroke_width: Some(3),
+            },
+            (Self::HighContrast, SemanticRole::Risk) => RoleToken {
+                fill: 0xfecdd3,
+                stroke: 0x991b1b,
+                font: TextFont::Sans,
+                radius: Some(4),
+                stroke_width: Some(3),
+            },
+            (Self::HighContrast, SemanticRole::Boundary) => RoleToken {
+                fill: 0xf8fafc,
+                stroke: 0x000000,
+                font: TextFont::Sans,
+                radius: Some(4),
+                stroke_width: Some(3),
+            },
+            (Self::PrintMono, SemanticRole::Service) => RoleToken {
+                fill: 0xf8fafc,
+                stroke: 0x1e293b,
+                font: TextFont::Mono,
+                radius: Some(2),
+                stroke_width: None,
+            },
+            (Self::PrintMono, SemanticRole::Store) => RoleToken {
+                fill: 0xe2e8f0,
+                stroke: 0x0f172a,
+                font: TextFont::Mono,
+                radius: Some(2),
+                stroke_width: None,
+            },
+            (Self::PrintMono, SemanticRole::External) => RoleToken {
+                fill: 0xcbd5e1,
+                stroke: 0x0f172a,
+                font: TextFont::Mono,
+                radius: Some(2),
+                stroke_width: None,
+            },
+            (Self::PrintMono, SemanticRole::Decision) => RoleToken {
+                fill: 0xf1f5f9,
+                stroke: 0x0f172a,
+                font: TextFont::Mono,
+                radius: Some(0),
+                stroke_width: None,
+            },
+            (Self::PrintMono, SemanticRole::Queue) => RoleToken {
+                fill: 0xdce3ec,
+                stroke: 0x1e293b,
+                font: TextFont::Mono,
+                radius: Some(8),
+                stroke_width: None,
+            },
+            (Self::PrintMono, SemanticRole::Risk) => RoleToken {
+                fill: 0x1e293b,
+                stroke: 0x020617,
+                font: TextFont::Mono,
+                radius: Some(2),
+                stroke_width: None,
+            },
+            (Self::PrintMono, SemanticRole::Boundary) => RoleToken {
+                fill: 0xf1f5f9,
+                stroke: 0x334155,
+                font: TextFont::Mono,
+                radius: Some(2),
+                stroke_width: None,
+            },
+        }
+    }
+}
+
+fn is_default_preset(preset: &DesignSystemPreset) -> bool {
+    preset.is_default()
+}
+
+/// Reusable design system configuration applied to semantic diagram roles.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DesignSystem {
+    #[serde(default, skip_serializing_if = "is_default_preset")]
+    pub preset: DesignSystemPreset,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub overrides: std::collections::BTreeMap<SemanticRole, RoleToken>,
+}
+
+impl DesignSystem {
+    pub fn is_default(&self) -> bool {
+        self.preset.is_default() && self.name.trim().is_empty() && self.overrides.is_empty()
+    }
+
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() {
+            self.preset.label()
+        } else {
+            trimmed
+        }
+    }
+
+    pub fn from_preset(preset: DesignSystemPreset) -> Self {
+        Self {
+            preset,
+            name: String::new(),
+            overrides: std::collections::BTreeMap::new(),
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.name.chars().count() <= MAX_DESIGN_SYSTEM_NAME_LEN
+            && !self.name.chars().any(char::is_control)
+            && self.overrides.values().all(|token| token.is_valid())
+    }
+
+    pub fn token(&self, role: SemanticRole) -> RoleToken {
+        self.overrides
+            .get(&role)
+            .copied()
+            .unwrap_or_else(|| self.preset.token(role))
+    }
+
+    pub fn resolved_tokens(&self) -> std::collections::BTreeMap<SemanticRole, RoleToken> {
+        SemanticRole::ALL
+            .into_iter()
+            .map(|role| (role, self.token(role)))
+            .collect()
+    }
+
+    pub fn resolve_node_token(
+        &self,
+        explicit_role: Option<SemanticRole>,
+        kind: &str,
+    ) -> Option<(SemanticRole, RoleToken)> {
+        if let Some(role) = explicit_role {
+            Some((role, self.token(role)))
+        } else if !self.is_default() {
+            SemanticRole::inferred_from_kind(kind).map(|role| (role, self.token(role)))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_role_token(&mut self, role: SemanticRole, token: RoleToken) {
+        if token == self.preset.token(role) {
+            self.overrides.remove(&role);
+        } else {
+            self.overrides.insert(role, token);
+        }
+    }
+
+    pub fn to_json(&self) -> Result<String, String> {
+        if !self.is_valid() {
+            return Err("design system is invalid".to_string());
+        }
+        serde_json::to_string_pretty(self).map_err(|err| err.to_string())
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.len() > MAX_DESIGN_SYSTEM_JSON_BYTES {
+            return Err("design system JSON exceeds maximum size".to_string());
+        }
+        let mut system: Self = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+        system.name = system.name.trim().to_string();
+        let preset = system.preset;
+        system
+            .overrides
+            .retain(|role, token| *token != preset.token(*role));
+        if !system.is_valid() {
+            return Err("design system is invalid".to_string());
+        }
+        Ok(system)
+    }
+}
+
 /// Relative label size preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -1059,6 +1583,9 @@ pub struct FlowNode {
     /// Typography overrides for the node label.
     #[serde(default, skip_serializing_if = "TextStyle::is_default")]
     pub text_style: TextStyle,
+    /// Optional semantic role used by the document design system.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_role: Option<SemanticRole>,
     /// Optional reusable component this node is an instance of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub component_id: Option<SharedString>,
@@ -1194,6 +1721,7 @@ impl FlowNode {
             expanded_size: None,
             link_page: None,
             text_style: TextStyle::default(),
+            semantic_role: None,
             component_id: None,
             component_overrides: ComponentOverrides::default(),
             width: None,
@@ -1269,6 +1797,11 @@ impl FlowNode {
 
     pub fn text_style(mut self, style: TextStyle) -> Self {
         self.text_style = style;
+        self
+    }
+
+    pub fn semantic_role(mut self, role: SemanticRole) -> Self {
+        self.semantic_role = Some(role);
         self
     }
 
@@ -1423,6 +1956,8 @@ pub struct ComponentDef {
     pub text_style: TextStyle,
     #[serde(default, skip_serializing_if = "FrameStyle::is_default")]
     pub frame_style: FrameStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_role: Option<SemanticRole>,
     pub width: f32,
     pub height: f32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1472,6 +2007,7 @@ impl ComponentDef {
             shape_style: node.shape_style,
             text_style: node.text_style,
             frame_style: node.frame_style,
+            semantic_role: node.semantic_role,
             width,
             height,
             handles: node.handles.clone(),
@@ -1510,6 +2046,7 @@ impl ComponentDef {
         if !overrides.frame {
             node.frame_style = self.frame_style;
         }
+        node.semantic_role = self.semantic_role;
         if !overrides.size {
             node.width = Some(self.width);
             node.height = Some(self.height);
@@ -3528,6 +4065,7 @@ mod tests {
                 padding: 16,
                 ..FrameStyle::default()
             },
+            semantic_role: None,
             width: 240.0,
             height: 120.0,
             handles: vec![
@@ -3631,6 +4169,7 @@ mod tests {
             shape_style: ShapeStyle::default(),
             text_style: TextStyle::default(),
             frame_style: FrameStyle::default(),
+            semantic_role: None,
             width: 160.0,
             height: 56.0,
             handles: Vec::new(),
@@ -4558,5 +5097,405 @@ mod layout_constraint_tests {
         assert!(playback.journey_edges.is_empty());
         assert!(!playback.dim_unrevealed);
         assert!(!playback.paused);
+    }
+
+    #[test]
+    fn semantic_role_lookup_serde_and_kind_inference() {
+        assert_eq!(SemanticRole::ALL.len(), 7);
+        for role in SemanticRole::ALL {
+            assert_eq!(SemanticRole::from_id(role.id()), Some(role));
+            assert_eq!(
+                SemanticRole::from_id(&format!("  {}  ", role.id().to_uppercase())),
+                Some(role)
+            );
+            let encoded = serde_json::to_string(&role).unwrap();
+            assert_eq!(encoded, format!("\"{}\"", role.id()));
+            let decoded: SemanticRole = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, role);
+            assert_eq!(role.label().to_uppercase(), role.tag());
+        }
+        assert_eq!(SemanticRole::from_id("unknown"), None);
+        assert_eq!(
+            SemanticRole::inferred_from_kind("Boundary"),
+            Some(SemanticRole::Boundary)
+        );
+        assert_eq!(
+            SemanticRole::inferred_from_kind("diamond"),
+            Some(SemanticRole::Decision)
+        );
+        for kind in ["cylinder", "database", "Database", "store"] {
+            assert_eq!(
+                SemanticRole::inferred_from_kind(kind),
+                Some(SemanticRole::Store),
+                "{kind}"
+            );
+        }
+        for kind in ["queue", "ellipse", "Queue"] {
+            assert_eq!(
+                SemanticRole::inferred_from_kind(kind),
+                Some(SemanticRole::Queue),
+                "{kind}"
+            );
+        }
+        for kind in ["External", "cloud", "person", "Person", "System"] {
+            assert_eq!(
+                SemanticRole::inferred_from_kind(kind),
+                Some(SemanticRole::External),
+                "{kind}"
+            );
+        }
+        for kind in [
+            "Container",
+            "Component",
+            "rectangle",
+            "oval",
+            "hexagon",
+            "parallelogram",
+            "document",
+            "triangle",
+        ] {
+            assert_eq!(
+                SemanticRole::inferred_from_kind(kind),
+                Some(SemanticRole::Service),
+                "{kind}"
+            );
+        }
+        assert_eq!(SemanticRole::inferred_from_kind("unknown"), None);
+        assert_eq!(SemanticRole::inferred_from_kind("service"), None);
+    }
+
+    #[test]
+    fn design_system_presets_are_valid_and_lookup_by_id() {
+        assert_eq!(DesignSystemPreset::ALL.len(), 5);
+        for preset in DesignSystemPreset::ALL {
+            assert_eq!(DesignSystemPreset::from_id(preset.id()), Some(preset));
+            assert_eq!(
+                DesignSystemPreset::from_id(&format!("  {}  ", preset.id().to_uppercase())),
+                Some(preset)
+            );
+            assert!(!preset.label().is_empty());
+            assert!(!preset.summary().is_empty());
+            assert_eq!(
+                serde_json::to_string(&preset).unwrap(),
+                format!("\"{}\"", preset.id())
+            );
+            for role in SemanticRole::ALL {
+                assert!(
+                    preset.token(role).is_valid(),
+                    "{:?} token for {:?} is invalid",
+                    preset,
+                    role
+                );
+            }
+            let system = DesignSystem::from_preset(preset);
+            assert!(system.is_valid());
+            assert_eq!(system.display_name(), preset.label());
+        }
+        assert_eq!(DesignSystemPreset::from_id("missing"), None);
+        assert!(DesignSystemPreset::default().is_default());
+        assert!(!DesignSystemPreset::CloudNeon.is_default());
+        let expected = RoleToken {
+            fill: 0x1d4ed8,
+            stroke: 0x60a5fa,
+            font: TextFont::Mono,
+            radius: Some(10),
+            stroke_width: None,
+        };
+        assert_eq!(
+            DesignSystemPreset::CloudNeon.token(SemanticRole::Service),
+            expected
+        );
+        let high_contrast = RoleToken {
+            fill: 0xffffff,
+            stroke: 0x000000,
+            font: TextFont::Sans,
+            radius: Some(4),
+            stroke_width: Some(3),
+        };
+        assert_eq!(
+            DesignSystemPreset::HighContrast.token(SemanticRole::Service),
+            high_contrast
+        );
+    }
+
+    #[test]
+    fn design_system_default_omission_round_trip_and_tokens() {
+        let default = DesignSystem::default();
+        assert!(default.is_default());
+        assert_eq!(default.display_name(), "Subspace Default");
+        assert_eq!(serde_json::to_string(&default).unwrap(), "{}");
+        let decoded: DesignSystem = serde_json::from_str("{}").unwrap();
+        assert_eq!(decoded, default);
+        assert_eq!(
+            serde_json::to_string(&DesignSystem::from_preset(DesignSystemPreset::Default)).unwrap(),
+            "{}"
+        );
+        assert_eq!(default.resolved_tokens().len(), SemanticRole::ALL.len());
+        assert_eq!(
+            default.token(SemanticRole::Risk),
+            DesignSystemPreset::Default.token(SemanticRole::Risk)
+        );
+
+        let whitespace_name = DesignSystem {
+            name: "   ".to_string(),
+            ..DesignSystem::default()
+        };
+        assert!(whitespace_name.is_default());
+        assert_eq!(whitespace_name.display_name(), "Subspace Default");
+
+        let mut system = DesignSystem::from_preset(DesignSystemPreset::ExecutiveSlate);
+        assert!(!system.is_default());
+        system.name = "Board Deck".to_string();
+        let token = RoleToken {
+            fill: 0x123456,
+            stroke: 0x654321,
+            font: TextFont::Hand,
+            radius: Some(12),
+            stroke_width: Some(4),
+        };
+        system.set_role_token(SemanticRole::Service, token);
+        assert_eq!(system.display_name(), "Board Deck");
+        let json = serde_json::to_string(&system).unwrap();
+        let decoded: DesignSystem = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, system);
+        assert_eq!(decoded.token(SemanticRole::Service), token);
+        assert_eq!(
+            decoded.token(SemanticRole::Store),
+            DesignSystemPreset::ExecutiveSlate.token(SemanticRole::Store)
+        );
+        let resolved = decoded.resolved_tokens();
+        assert_eq!(resolved.len(), 7);
+        assert_eq!(resolved.get(&SemanticRole::Service), Some(&token));
+    }
+
+    #[test]
+    fn design_system_role_token_prunes_preset_matches() {
+        let mut system = DesignSystem::from_preset(DesignSystemPreset::HighContrast);
+        let custom = RoleToken {
+            fill: 0x112233,
+            stroke: 0x445566,
+            font: TextFont::Hand,
+            radius: Some(10),
+            stroke_width: Some(3),
+        };
+        system.set_role_token(SemanticRole::Service, custom);
+        assert_eq!(system.overrides.len(), 1);
+        system.set_role_token(
+            SemanticRole::Service,
+            DesignSystemPreset::HighContrast.token(SemanticRole::Service),
+        );
+        assert!(system.overrides.is_empty());
+    }
+
+    #[test]
+    fn design_system_json_round_trip_prunes_and_trims() {
+        let mut system = DesignSystem::from_preset(DesignSystemPreset::CloudNeon);
+        system.name = "  Acme Cloud  ".to_string();
+        let token = RoleToken {
+            fill: 0x112233,
+            stroke: 0x445566,
+            font: TextFont::Hand,
+            radius: Some(10),
+            stroke_width: Some(3),
+        };
+        system.set_role_token(SemanticRole::Risk, token);
+        let json = system.to_json().unwrap();
+        assert!(json.contains('\n'));
+        let mut expected = system.clone();
+        expected.name = "Acme Cloud".to_string();
+        assert_eq!(DesignSystem::from_json(&json).unwrap(), expected);
+
+        let store = DesignSystemPreset::CloudNeon.token(SemanticRole::Store);
+        let raw = format!(
+            r#"{{"preset":"cloud-neon","name":"  Trim Me  ","overrides":{{"store":{{"fill":{},"stroke":{},"font":"mono","radius":10}}}}}}"#,
+            store.fill, store.stroke
+        );
+        let parsed = DesignSystem::from_json(&raw).unwrap();
+        assert_eq!(parsed.name, "Trim Me");
+        assert!(parsed.overrides.is_empty());
+        assert_eq!(parsed.preset, DesignSystemPreset::CloudNeon);
+    }
+
+    #[test]
+    fn design_system_rejects_invalid_tokens_fields_and_oversized_json() {
+        let valid = RoleToken {
+            fill: 0xffffff,
+            stroke: 0x000000,
+            font: TextFont::Auto,
+            radius: Some(32),
+            stroke_width: Some(8),
+        };
+        assert!(valid.is_valid());
+        assert!(
+            RoleToken {
+                stroke_width: Some(1),
+                ..valid
+            }
+            .is_valid()
+        );
+        assert!(
+            !RoleToken {
+                fill: 0x1000000,
+                ..valid
+            }
+            .is_valid()
+        );
+        assert!(
+            !RoleToken {
+                stroke: 0x1000000,
+                ..valid
+            }
+            .is_valid()
+        );
+        assert!(
+            !RoleToken {
+                radius: Some(33),
+                ..valid
+            }
+            .is_valid()
+        );
+        assert!(
+            !RoleToken {
+                stroke_width: Some(0),
+                ..valid
+            }
+            .is_valid()
+        );
+        assert!(
+            !RoleToken {
+                stroke_width: Some(9),
+                ..valid
+            }
+            .is_valid()
+        );
+
+        assert!(DesignSystem::from_json("not json").is_err());
+        assert!(DesignSystem::from_json(r#"{"unknown":true}"#).is_err());
+        assert!(DesignSystem::from_json(r#"{"preset":"missing"}"#).is_err());
+        assert!(
+            DesignSystem::from_json(
+                r#"{"overrides":{"service":{"fill":1,"stroke":2,"unknown":true}}}"#
+            )
+            .is_err()
+        );
+        assert!(
+            DesignSystem::from_json(r#"{"overrides":{"service":{"fill":16777216,"stroke":2}}}"#)
+                .is_err()
+        );
+        assert!(
+            DesignSystem::from_json(r#"{"overrides":{"service":{"fill":1,"stroke":2}}}"#).is_ok()
+        );
+        assert!(DesignSystem::from_json(r#"{"name":"bad\nname"}"#).is_err());
+        let too_long = format!(
+            r#"{{"name":"{}"}}"#,
+            "x".repeat(MAX_DESIGN_SYSTEM_NAME_LEN + 1)
+        );
+        assert!(DesignSystem::from_json(&too_long).is_err());
+        let max_name = format!(r#"{{"name":"{}"}}"#, "x".repeat(MAX_DESIGN_SYSTEM_NAME_LEN));
+        assert!(DesignSystem::from_json(&max_name).is_ok());
+        let oversized = " ".repeat(MAX_DESIGN_SYSTEM_JSON_BYTES + 1);
+        assert!(DesignSystem::from_json(&oversized).is_err());
+
+        let invalid = DesignSystem {
+            name: "bad\nname".to_string(),
+            ..DesignSystem::default()
+        };
+        assert!(!invalid.is_valid());
+        assert!(invalid.to_json().is_err());
+        let mut invalid_token = DesignSystem::from_preset(DesignSystemPreset::Default);
+        invalid_token.set_role_token(
+            SemanticRole::Service,
+            RoleToken {
+                fill: 0x1000000,
+                stroke: 0,
+                font: TextFont::Auto,
+                radius: None,
+                stroke_width: None,
+            },
+        );
+        assert!(!invalid_token.is_valid());
+        assert!(invalid_token.to_json().is_err());
+    }
+
+    #[test]
+    fn design_system_resolve_node_token_handles_default_and_inference() {
+        let default = DesignSystem::default();
+        assert_eq!(default.resolve_node_token(None, "database"), None);
+        assert_eq!(
+            default.resolve_node_token(Some(SemanticRole::Risk), "database"),
+            Some((
+                SemanticRole::Risk,
+                DesignSystemPreset::Default.token(SemanticRole::Risk)
+            ))
+        );
+
+        let named = DesignSystem {
+            name: "Named Only".to_string(),
+            ..DesignSystem::default()
+        };
+        assert!(!named.is_default());
+        assert_eq!(
+            named.resolve_node_token(None, "diamond"),
+            Some((
+                SemanticRole::Decision,
+                DesignSystemPreset::Default.token(SemanticRole::Decision)
+            ))
+        );
+        assert_eq!(named.resolve_node_token(None, "unknown-kind"), None);
+
+        let neon = DesignSystem::from_preset(DesignSystemPreset::CloudNeon);
+        assert_eq!(
+            neon.resolve_node_token(None, "database"),
+            Some((
+                SemanticRole::Store,
+                DesignSystemPreset::CloudNeon.token(SemanticRole::Store)
+            ))
+        );
+        assert_eq!(
+            neon.resolve_node_token(Some(SemanticRole::Queue), "database"),
+            Some((
+                SemanticRole::Queue,
+                DesignSystemPreset::CloudNeon.token(SemanticRole::Queue)
+            ))
+        );
+
+        let token = RoleToken {
+            fill: 0x112233,
+            stroke: 0x445566,
+            font: TextFont::Sans,
+            radius: Some(4),
+            stroke_width: Some(2),
+        };
+        let mut overridden = DesignSystem::from_preset(DesignSystemPreset::PrintMono);
+        overridden.set_role_token(SemanticRole::Store, token);
+        assert_eq!(
+            overridden.resolve_node_token(None, "cylinder"),
+            Some((SemanticRole::Store, token))
+        );
+        assert_eq!(overridden.token(SemanticRole::Store), token);
+    }
+
+    #[test]
+    fn flow_node_semantic_role_defaults_omitted_and_round_trips() {
+        let default_node = FlowNode::new("n", 0., 0.);
+        assert_eq!(default_node.semantic_role, None);
+        let default_json = serde_json::to_string(&default_node).unwrap();
+        assert!(!default_json.contains("semantic_role"));
+        let decoded: FlowNode = serde_json::from_str(&default_json).unwrap();
+        assert_eq!(decoded.semantic_role, None);
+        assert_eq!(decoded, default_node);
+
+        let risk_node = FlowNode::new("n", 0., 0.).semantic_role(SemanticRole::Risk);
+        assert_eq!(risk_node.semantic_role, Some(SemanticRole::Risk));
+        let json = serde_json::to_string(&risk_node).unwrap();
+        assert!(json.contains(r#""semantic_role":"risk""#));
+        let decoded: FlowNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, risk_node);
+
+        let def = ComponentDef::from_node("comp".to_string(), "Risk Card".to_string(), &risk_node);
+        assert_eq!(def.semantic_role, Some(SemanticRole::Risk));
+        let mut target = FlowNode::new("target", 10., 10.);
+        def.apply_to_node(&mut target, ComponentOverrides::default());
+        assert_eq!(target.semantic_role, Some(SemanticRole::Risk));
     }
 }
