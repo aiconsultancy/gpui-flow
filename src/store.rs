@@ -4519,7 +4519,7 @@ impl FlowState {
         FlowPoint::new((point.x / gx).round() * gx, (point.y / gy).round() * gy)
     }
 
-    pub(crate) fn handle_slot_fraction(count: usize, slot_idx: usize) -> f32 {
+    pub fn handle_slot_fraction(count: usize, slot_idx: usize) -> f32 {
         if count <= 1 {
             0.5
         } else {
@@ -5175,6 +5175,330 @@ impl FlowState {
     /// Update the midpoint label of an edge by id.
     pub fn set_edge_label(&mut self, id: &EdgeId, label: Option<SharedString>) -> bool {
         self.edit_edge(id, |edge| edge.label = label)
+    }
+
+    /// Set or clear an endpoint cardinality label on a visible, selectable edge.
+    pub fn set_edge_cardinality(
+        &mut self,
+        edge_id: &EdgeId,
+        is_source: bool,
+        value: Option<SharedString>,
+    ) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let normalized = value.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| SharedString::from(trimmed))
+        });
+        if let Some(value) = &normalized
+            && !is_valid_cardinality(value)
+        {
+            return false;
+        }
+        let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id) else {
+            return false;
+        };
+        if edge.hidden || !edge.selectable {
+            return false;
+        }
+        let current = if is_source {
+            edge.source_cardinality.as_ref()
+        } else {
+            edge.target_cardinality.as_ref()
+        };
+        if current == normalized.as_ref() {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == *edge_id) {
+            if is_source {
+                edge.source_cardinality = normalized;
+            } else {
+                edge.target_cardinality = normalized;
+            }
+        }
+        true
+    }
+
+    /// Reassign an edge's source and target named handles in one undo step.
+    pub fn set_edge_handles(
+        &mut self,
+        edge_id: &EdgeId,
+        source_handle: Option<SharedString>,
+        target_handle: Option<SharedString>,
+    ) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let (source, target, changed) = {
+            let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id) else {
+                return false;
+            };
+            if edge.hidden || !edge.selectable {
+                return false;
+            }
+            let changed = edge.source_handle.as_ref() != source_handle.as_ref()
+                || edge.target_handle.as_ref() != target_handle.as_ref();
+            (edge.source.clone(), edge.target.clone(), changed)
+        };
+        let valid_handle = |node_id: &NodeId, handle: &Option<SharedString>| {
+            handle.as_ref().is_none_or(|id| {
+                self.get_node(node_id).is_some_and(|node| {
+                    node.handles
+                        .iter()
+                        .any(|candidate| candidate.id.as_ref() == Some(id))
+                })
+            })
+        };
+        if !valid_handle(&source, &source_handle) || !valid_handle(&target, &target_handle) {
+            return false;
+        }
+        let connection = Connection {
+            source,
+            target,
+            source_handle: source_handle.clone(),
+            target_handle: target_handle.clone(),
+        };
+        if !self.is_valid_reconnection(&connection, Some(edge_id)) || !changed {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == *edge_id) {
+            edge.source_handle = source_handle;
+            edge.target_handle = target_handle;
+            if edge.source_handle.is_some() || edge.target_handle.is_some() {
+                edge.floating = false;
+            }
+        }
+        true
+    }
+
+    fn node_ports_editable(node: &FlowNode) -> bool {
+        !node.locked
+            && !node.hidden
+            && !node.user_hidden
+            && node.node_type.as_deref() != Some("Boundary")
+            && node.stroke_points.is_empty()
+    }
+
+    /// Add a named port to an editable node, recording one undo step.
+    pub fn add_node_port(
+        &mut self,
+        node_id: &NodeId,
+        id: SharedString,
+        handle_type: HandleType,
+        position: HandlePosition,
+    ) -> bool {
+        if !self.interactive || !is_valid_handle_id(&id) {
+            return false;
+        }
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if !Self::node_ports_editable(node) || node.handles.len() >= MAX_NODE_HANDLES {
+            return false;
+        }
+        if node
+            .handles
+            .iter()
+            .any(|handle| handle.handle_type == handle_type && handle.id.as_ref() == Some(&id))
+        {
+            return false;
+        }
+        self.push_undo();
+        if let Some(node) = self.get_node_mut(node_id) {
+            node.handles.push(HandleDef {
+                id: Some(id),
+                handle_type,
+                position,
+                is_connectable: true,
+                max_connections: None,
+                color: None,
+            });
+        }
+        true
+    }
+
+    /// Rename a named port and cascade the new identifier to referencing edges.
+    pub fn rename_node_port(
+        &mut self,
+        node_id: &NodeId,
+        handle_type: HandleType,
+        old_id: &str,
+        new_id: SharedString,
+    ) -> bool {
+        if !self.interactive || !is_valid_handle_id(&new_id) || old_id == new_id.as_ref() {
+            return false;
+        }
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if !Self::node_ports_editable(node) {
+            return false;
+        }
+        let Some(index) = node.handles.iter().position(|handle| {
+            handle.handle_type == handle_type && handle.id.as_deref() == Some(old_id)
+        }) else {
+            return false;
+        };
+        if node
+            .handles
+            .iter()
+            .any(|handle| handle.handle_type == handle_type && handle.id.as_ref() == Some(&new_id))
+        {
+            return false;
+        }
+        self.push_undo();
+        if let Some(node) = self.get_node_mut(node_id) {
+            node.handles[index].id = Some(new_id.clone());
+        }
+        for edge in &mut self.edges {
+            match handle_type {
+                HandleType::Source => {
+                    if edge.source == *node_id && edge.source_handle.as_deref() == Some(old_id) {
+                        edge.source_handle = Some(new_id.clone());
+                    }
+                }
+                HandleType::Target => {
+                    if edge.target == *node_id && edge.target_handle.as_deref() == Some(old_id) {
+                        edge.target_handle = Some(new_id.clone());
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Move a named port to another side of its node in one undo step.
+    pub fn move_node_port(
+        &mut self,
+        node_id: &NodeId,
+        handle_type: HandleType,
+        id: &str,
+        position: HandlePosition,
+    ) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if !Self::node_ports_editable(node) {
+            return false;
+        }
+        let Some(index) = node.handles.iter().position(|handle| {
+            handle.handle_type == handle_type && handle.id.as_deref() == Some(id)
+        }) else {
+            return false;
+        };
+        if node.handles[index].position == position {
+            return false;
+        }
+        self.push_undo();
+        if let Some(node) = self.get_node_mut(node_id) {
+            node.handles[index].position = position;
+        }
+        true
+    }
+
+    /// Remove a named port and detach any edge handles that referenced it.
+    pub fn remove_node_port(
+        &mut self,
+        node_id: &NodeId,
+        handle_type: HandleType,
+        id: &str,
+    ) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if !Self::node_ports_editable(node) {
+            return false;
+        }
+        if !node
+            .handles
+            .iter()
+            .any(|handle| handle.handle_type == handle_type && handle.id.as_deref() == Some(id))
+        {
+            return false;
+        }
+        self.push_undo();
+        if let Some(node) = self.get_node_mut(node_id) {
+            node.handles.retain(|handle| {
+                !(handle.handle_type == handle_type && handle.id.as_deref() == Some(id))
+            });
+        }
+        for edge in &mut self.edges {
+            match handle_type {
+                HandleType::Source => {
+                    if edge.source == *node_id && edge.source_handle.as_deref() == Some(id) {
+                        edge.source_handle = None;
+                    }
+                }
+                HandleType::Target => {
+                    if edge.target == *node_id && edge.target_handle.as_deref() == Some(id) {
+                        edge.target_handle = None;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Replace a node's handles, clearing any edge references to removed named ports.
+    pub fn set_node_handles(&mut self, node_id: &NodeId, handles: Vec<HandleDef>) -> bool {
+        if !self.interactive || handles.len() > MAX_NODE_HANDLES {
+            return false;
+        }
+        let Some(node) = self.get_node(node_id) else {
+            return false;
+        };
+        if !Self::node_ports_editable(node) {
+            return false;
+        }
+        let mut seen: HashSet<(HandleType, SharedString)> = HashSet::new();
+        for handle in &handles {
+            if let Some(id) = handle.id.as_ref()
+                && (!is_valid_handle_id(id) || !seen.insert((handle.handle_type, id.clone())))
+            {
+                return false;
+            }
+        }
+        if node.handles == handles {
+            return false;
+        }
+        let removed: HashSet<SharedString> = node
+            .handles
+            .iter()
+            .filter_map(|handle| handle.id.clone())
+            .filter(|id| !handles.iter().any(|new| new.id.as_ref() == Some(id)))
+            .collect();
+        self.push_undo();
+        if let Some(node) = self.get_node_mut(node_id) {
+            node.handles = handles;
+        }
+        for edge in &mut self.edges {
+            if edge.source == *node_id
+                && edge
+                    .source_handle
+                    .as_ref()
+                    .is_some_and(|id| removed.contains(id))
+            {
+                edge.source_handle = None;
+            }
+            if edge.target == *node_id
+                && edge
+                    .target_handle
+                    .as_ref()
+                    .is_some_and(|id| removed.contains(id))
+            {
+                edge.target_handle = None;
+            }
+        }
+        true
     }
 
     /// Pick a free position along an edge for a newly added extra label.
@@ -8401,5 +8725,455 @@ mod layout_constraint_state_tests {
                 .iter()
                 .all(LayoutConstraint::is_valid)
         );
+    }
+}
+
+#[cfg(test)]
+mod cardinality_port_state_tests {
+    use super::*;
+
+    fn port_state() -> FlowState {
+        let a = FlowNode::new("a", 0.0, 0.0).size(120.0, 80.0).handles(vec![
+            HandleDef::source(HandlePosition::Right).id("out"),
+            HandleDef::source(HandlePosition::Right).id("aux"),
+        ]);
+        let b = FlowNode::new("b", 320.0, 0.0)
+            .size(120.0, 80.0)
+            .handles(vec![HandleDef::target(HandlePosition::Left).id("in")]);
+        FlowState::new(
+            vec![a, b],
+            vec![
+                FlowEdge::new("e", "a", "b")
+                    .source_handle("out")
+                    .target_handle("in"),
+            ],
+        )
+    }
+
+    #[test]
+    fn set_edge_cardinality_normalizes_validates_and_records_single_undo() {
+        let mut state = port_state();
+        assert!(state.set_edge_cardinality(&"e".into(), true, Some(" 1 ".into())));
+        assert_eq!(state.edges[0].source_cardinality.as_deref(), Some("1"));
+        assert_eq!(state.edges[0].target_cardinality, None);
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(!state.set_edge_cardinality(&"e".into(), true, Some("1".into())));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(state.set_edge_cardinality(&"e".into(), true, Some("   ".into())));
+        assert_eq!(state.edges[0].source_cardinality, None);
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(state.set_edge_cardinality(&"e".into(), false, Some("0..*".into())));
+        assert_eq!(state.edges[0].target_cardinality.as_deref(), Some("0..*"));
+        assert_eq!(state.undo_depth(), 3);
+
+        assert!(state.undo());
+        assert_eq!(state.edges[0].source_cardinality, None);
+        assert_eq!(state.edges[0].target_cardinality, None);
+        assert!(state.undo());
+        assert_eq!(state.edges[0].source_cardinality.as_deref(), Some("1"));
+        assert_eq!(state.edges[0].target_cardinality, None);
+        assert!(state.redo());
+        assert_eq!(state.edges[0].source_cardinality, None);
+        assert!(state.redo());
+        assert_eq!(state.edges[0].target_cardinality.as_deref(), Some("0..*"));
+
+        let depth = state.undo_depth();
+        assert!(!state.set_edge_cardinality(&"e".into(), true, Some("1\u{7}".into())));
+        assert!(!state.set_edge_cardinality(
+            &"e".into(),
+            true,
+            Some("x".repeat(MAX_CARDINALITY_LEN + 1).into())
+        ));
+        assert!(!state.set_edge_cardinality(&"missing".into(), true, Some("1".into())));
+        state.edges[0].hidden = true;
+        assert!(!state.set_edge_cardinality(&"e".into(), true, Some("1".into())));
+        state.edges[0].hidden = false;
+        state.edges[0].selectable = false;
+        assert!(!state.set_edge_cardinality(&"e".into(), true, Some("1".into())));
+        state.edges[0].selectable = true;
+        state.interactive = false;
+        assert!(!state.set_edge_cardinality(&"e".into(), true, Some("1".into())));
+        assert_eq!(state.undo_depth(), depth);
+    }
+
+    #[test]
+    fn set_edge_handles_validates_handles_floating_and_single_undo() {
+        let mut state = port_state();
+        assert!(!state.set_edge_handles(&"e".into(), Some("missing".into()), Some("in".into())));
+        assert!(!state.set_edge_handles(&"e".into(), Some("aux".into()), Some("out".into())));
+        assert_eq!(state.undo_depth(), 0);
+        assert!(state.set_edge_handles(&"e".into(), Some("aux".into()), Some("in".into())));
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("aux"));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_edge_handles(&"e".into(), Some("aux".into()), Some("in".into())));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_edge_handles(&"e".into(), None, Some("in".into())));
+
+        state
+            .get_node_mut(&"a".into())
+            .unwrap()
+            .handles
+            .push(HandleDef::source(HandlePosition::Bottom));
+        state.edges[0].floating = true;
+        assert!(state.set_edge_handles(&"e".into(), None, Some("in".into())));
+        assert_eq!(state.edges[0].source_handle, None);
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in"));
+        assert!(!state.edges[0].floating);
+        assert_eq!(state.undo_depth(), 2);
+        assert!(state.undo());
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("aux"));
+        assert!(state.edges[0].floating);
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.redo());
+        assert_eq!(state.edges[0].source_handle, None);
+        assert!(!state.edges[0].floating);
+
+        let mut guarded = port_state();
+        guarded.interactive = false;
+        assert!(!guarded.set_edge_handles(&"e".into(), Some("aux".into()), Some("in".into())));
+        guarded.interactive = true;
+        guarded.edges[0].hidden = true;
+        assert!(!guarded.set_edge_handles(&"e".into(), Some("aux".into()), Some("in".into())));
+        guarded.edges[0].hidden = false;
+        guarded.edges[0].selectable = false;
+        assert!(!guarded.set_edge_handles(&"e".into(), Some("aux".into()), Some("in".into())));
+        assert!(!guarded.set_edge_handles(&"missing".into(), None, None));
+        assert_eq!(guarded.undo_depth(), 0);
+    }
+
+    #[test]
+    fn named_ports_add_rename_move_remove_and_cascade_in_one_step() {
+        let mut state = port_state();
+        assert!(state.add_node_port(
+            &"a".into(),
+            "added".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert_eq!(state.undo_depth(), 1);
+        let a = state.get_node(&"a".into()).unwrap();
+        assert_eq!(a.handles.len(), 3);
+        assert_eq!(a.handles[2].id.as_deref(), Some("added"));
+        assert!(a.handles[2].is_connectable);
+        assert_eq!(a.handles[2].max_connections, None);
+        assert_eq!(a.handles[2].color, None);
+        assert!(!state.add_node_port(
+            &"a".into(),
+            "added".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert!(!state.add_node_port(
+            &"a".into(),
+            "".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert!(!state.add_node_port(
+            &"a".into(),
+            " bad".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert!(!state.add_node_port(
+            &"a".into(),
+            "in\n".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert!(!state.add_node_port(
+            &"a".into(),
+            "x".repeat(MAX_HANDLE_ID_LEN + 1).into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(!state.rename_node_port(&"a".into(), HandleType::Source, "out", "out".into()));
+        assert!(!state.rename_node_port(&"a".into(), HandleType::Source, "missing", "new".into()));
+        assert!(!state.rename_node_port(&"a".into(), HandleType::Source, "out", "aux".into()));
+        assert!(!state.rename_node_port(&"a".into(), HandleType::Source, "out", " bad".into()));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.rename_node_port(&"a".into(), HandleType::Source, "out", "published".into()));
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().handles[0]
+                .id
+                .as_deref(),
+            Some("published")
+        );
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("published"));
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in"));
+        assert_eq!(state.undo_depth(), 2);
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().handles[0]
+                .id
+                .as_deref(),
+            Some("out")
+        );
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("out"));
+        assert!(state.redo());
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("published"));
+
+        assert!(!state.move_node_port(
+            &"a".into(),
+            HandleType::Source,
+            "published",
+            HandlePosition::Right
+        ));
+        assert!(!state.move_node_port(
+            &"a".into(),
+            HandleType::Source,
+            "missing",
+            HandlePosition::Top
+        ));
+        assert!(state.move_node_port(
+            &"a".into(),
+            HandleType::Source,
+            "published",
+            HandlePosition::Bottom
+        ));
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().handles[0].position,
+            HandlePosition::Bottom
+        );
+        assert_eq!(state.undo_depth(), 3);
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().handles[0].position,
+            HandlePosition::Right
+        );
+        assert!(state.redo());
+
+        assert!(!state.remove_node_port(&"a".into(), HandleType::Source, "missing"));
+        assert!(state.remove_node_port(&"a".into(), HandleType::Source, "published"));
+        assert_eq!(state.get_node(&"a".into()).unwrap().handles.len(), 2);
+        assert_eq!(state.edges[0].source_handle, None);
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in"));
+        assert_eq!(state.undo_depth(), 4);
+        assert!(state.undo());
+        assert_eq!(state.get_node(&"a".into()).unwrap().handles.len(), 3);
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("published"));
+        assert!(state.redo());
+        assert_eq!(state.edges[0].source_handle, None);
+
+        assert!(state.remove_node_port(&"b".into(), HandleType::Target, "in"));
+        assert_eq!(state.edges[0].target_handle, None);
+        assert_eq!(state.get_node(&"b".into()).unwrap().handles.len(), 0);
+        assert!(state.undo());
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in"));
+    }
+
+    #[test]
+    fn named_port_mutations_reject_restricted_nodes_and_respect_cap() {
+        let mut hidden = FlowNode::new("hidden", 0.0, 0.0)
+            .handles(vec![HandleDef::source(HandlePosition::Right).id("out")]);
+        hidden.hidden = true;
+        let mut user_hidden = FlowNode::new("user_hidden", 0.0, 0.0)
+            .handles(vec![HandleDef::source(HandlePosition::Right).id("out")]);
+        user_hidden.user_hidden = true;
+        let mut ink = FlowNode::new("ink", 0.0, 0.0)
+            .handles(vec![HandleDef::source(HandlePosition::Right).id("out")]);
+        ink.stroke_points = vec![FlowPoint::new(0.1, 0.1)];
+        let locked = FlowNode::new("locked", 0.0, 0.0)
+            .handles(vec![HandleDef::source(HandlePosition::Right).id("out")])
+            .locked(true);
+        let boundary = FlowNode::new("frame", 0.0, 0.0)
+            .handles(vec![HandleDef::source(HandlePosition::Right).id("out")])
+            .node_type("Boundary");
+        let mut state = FlowState::new(vec![hidden, user_hidden, ink, locked, boundary], vec![]);
+        for id in ["hidden", "user_hidden", "ink", "locked", "frame"] {
+            let node_id: NodeId = id.into();
+            assert!(!state.add_node_port(
+                &node_id,
+                "extra".into(),
+                HandleType::Source,
+                HandlePosition::Right
+            ));
+            assert!(!state.rename_node_port(&node_id, HandleType::Source, "out", "renamed".into()));
+            assert!(!state.move_node_port(
+                &node_id,
+                HandleType::Source,
+                "out",
+                HandlePosition::Bottom
+            ));
+            assert!(!state.remove_node_port(&node_id, HandleType::Source, "out"));
+            assert!(!state.set_node_handles(
+                &node_id,
+                vec![HandleDef::source(HandlePosition::Top).id("out")]
+            ));
+            assert_eq!(state.get_node(&node_id).unwrap().handles.len(), 1);
+        }
+        assert!(!state.add_node_port(
+            &"missing".into(),
+            "extra".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert!(!state.rename_node_port(
+            &"missing".into(),
+            HandleType::Source,
+            "out",
+            "renamed".into()
+        ));
+        assert!(!state.move_node_port(
+            &"missing".into(),
+            HandleType::Source,
+            "out",
+            HandlePosition::Bottom
+        ));
+        assert!(!state.remove_node_port(&"missing".into(), HandleType::Source, "out"));
+        assert!(!state.set_node_handles(&"missing".into(), vec![]));
+        assert_eq!(state.undo_depth(), 0);
+
+        let mut capped = FlowState::new(vec![FlowNode::new("node", 0.0, 0.0)], vec![]);
+        for index in 0..MAX_NODE_HANDLES {
+            assert!(capped.add_node_port(
+                &"node".into(),
+                format!("p{index}").into(),
+                HandleType::Source,
+                HandlePosition::Right
+            ));
+        }
+        assert_eq!(
+            capped.get_node(&"node".into()).unwrap().handles.len(),
+            MAX_NODE_HANDLES
+        );
+        assert!(!capped.add_node_port(
+            &"node".into(),
+            "overflow".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        let depth = capped.undo_depth();
+        let too_many: Vec<HandleDef> = (0..=MAX_NODE_HANDLES)
+            .map(|index| HandleDef::source(HandlePosition::Right).id(format!("h{index}")))
+            .collect();
+        assert!(!capped.set_node_handles(&"node".into(), too_many));
+        assert_eq!(capped.undo_depth(), depth);
+        assert!(capped.set_node_handles(&"node".into(), vec![]));
+        assert_eq!(capped.get_node(&"node".into()).unwrap().handles.len(), 0);
+        assert!(capped.undo());
+        assert_eq!(
+            capped.get_node(&"node".into()).unwrap().handles.len(),
+            MAX_NODE_HANDLES
+        );
+
+        capped.interactive = false;
+        assert!(!capped.add_node_port(
+            &"node".into(),
+            "z".into(),
+            HandleType::Source,
+            HandlePosition::Right
+        ));
+        assert!(!capped.rename_node_port(
+            &"node".into(),
+            HandleType::Source,
+            "p0",
+            "renamed".into()
+        ));
+        assert!(!capped.move_node_port(
+            &"node".into(),
+            HandleType::Source,
+            "p0",
+            HandlePosition::Bottom
+        ));
+        assert!(!capped.remove_node_port(&"node".into(), HandleType::Source, "p0"));
+        assert!(!capped.set_node_handles(&"node".into(), vec![]));
+    }
+
+    #[test]
+    fn set_node_handles_validates_replaces_and_clears_removed_references() {
+        let mut state = port_state();
+        assert!(!state.set_node_handles(
+            &"a".into(),
+            vec![
+                HandleDef::source(HandlePosition::Right).id("dup"),
+                HandleDef::source(HandlePosition::Bottom).id("dup"),
+            ]
+        ));
+        assert!(!state.set_node_handles(
+            &"a".into(),
+            vec![HandleDef::source(HandlePosition::Right).id(" bad")]
+        ));
+        let unchanged = state.get_node(&"a".into()).unwrap().handles.clone();
+        assert!(!state.set_node_handles(&"a".into(), unchanged));
+        assert_eq!(state.undo_depth(), 0);
+
+        let replacement = vec![
+            HandleDef::source(HandlePosition::Bottom).id("published"),
+            HandleDef::target(HandlePosition::Left).id("feedback"),
+        ];
+        assert!(state.set_node_handles(&"a".into(), replacement.clone()));
+        assert_eq!(state.get_node(&"a".into()).unwrap().handles, replacement);
+        assert_eq!(state.edges[0].source_handle, None);
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in"));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("out"));
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().handles[0]
+                .id
+                .as_deref(),
+            Some("out")
+        );
+        assert!(state.redo());
+        assert_eq!(state.edges[0].source_handle, None);
+        assert_eq!(state.get_node(&"a".into()).unwrap().handles.len(), 2);
+
+        let mut kept = port_state();
+        assert!(kept.set_node_handles(
+            &"a".into(),
+            vec![HandleDef::source(HandlePosition::Top).id("out")]
+        ));
+        assert_eq!(kept.edges[0].source_handle.as_deref(), Some("out"));
+    }
+
+    #[test]
+    fn complete_connection_persists_named_handles_and_reconnect_undoes_in_one_step() {
+        let state_nodes = vec![
+            FlowNode::new("a", 0.0, 0.0).handles(vec![
+                HandleDef::source(HandlePosition::Right).id("out"),
+                HandleDef::source(HandlePosition::Right).id("alt"),
+            ]),
+            FlowNode::new("b", 300.0, 0.0).handles(vec![
+                HandleDef::target(HandlePosition::Left).id("in"),
+                HandleDef::target(HandlePosition::Left).id("in2"),
+            ]),
+        ];
+        let mut state = FlowState::new(state_nodes, vec![]);
+        let connection = Connection {
+            source: "a".into(),
+            target: "b".into(),
+            source_handle: Some("out".into()),
+            target_handle: Some("in".into()),
+        };
+        assert!(state.complete_connection(&connection, None, None, None));
+        assert_eq!(state.edges.len(), 1);
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("out"));
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in"));
+        assert_eq!(state.undo_depth(), 1);
+        let edge_id = state.edges[0].id.clone();
+        let reconnect = Connection {
+            source: "a".into(),
+            target: "b".into(),
+            source_handle: Some("alt".into()),
+            target_handle: Some("in2".into()),
+        };
+        assert!(state.complete_connection(&reconnect, Some(&edge_id), None, None));
+        assert_eq!(state.edges.len(), 1);
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("alt"));
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in2"));
+        assert_eq!(state.undo_depth(), 2);
+        assert!(state.undo());
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("out"));
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in"));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.redo());
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("alt"));
+        assert_eq!(state.edges[0].target_handle.as_deref(), Some("in2"));
     }
 }

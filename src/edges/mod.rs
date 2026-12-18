@@ -34,14 +34,13 @@ fn node_screen_center(node: &FlowNode, viewport: &Viewport) -> ((f32, f32), (f32
 /// Compute the intersection point of a ray from `from_node`'s center toward
 /// `to_node`'s center with `from_node`'s outline, plus the
 /// corresponding `HandlePosition` side.
-fn floating_perimeter_point(
+fn floating_perimeter_point_toward(
     from_node: &FlowNode,
-    to_node: &FlowNode,
     viewport: &Viewport,
+    (tx, ty): (f32, f32),
 ) -> ((f32, f32), HandlePosition) {
     let ((fcx, fcy), (hw, hh)) = node_screen_center(from_node, viewport);
-    let ((tcx, tcy), _) = node_screen_center(to_node, viewport);
-    let (dx, dy) = (tcx - fcx, tcy - fcy);
+    let (dx, dy) = (tx - fcx, ty - fcy);
     let (hw, hh) = (hw.max(1.0), hh.max(1.0));
 
     if dx.abs() < 0.001 && dy.abs() < 0.001 {
@@ -76,8 +75,10 @@ fn floating_perimeter_point(
 
     ((ix, iy), side)
 }
+
 /// Compute canvas-local source and target handle centers and positions for an edge.
-/// For `edge.floating`, dynamically computes perimeter intersections and closest sides.
+/// Named handles stay pinned to their exact port even on floating edges; unnamed
+/// floating ends attach to the nearest perimeter point aiming at the opposite end.
 pub fn edge_endpoints(
     state: &FlowState,
     edge: &FlowEdge,
@@ -91,40 +92,65 @@ pub fn edge_endpoints(
     let target_node = state.get_node(&tgt_id)?;
     let src_proxied = src_id != edge.source;
     let tgt_proxied = tgt_id != edge.target;
-    if edge.floating || (src_proxied && tgt_proxied) {
-        let (src, src_pos) = floating_perimeter_point(source_node, target_node, &state.viewport);
-        let (dst, dst_pos) = floating_perimeter_point(target_node, source_node, &state.viewport);
-        return Some((src, src_pos, dst, dst_pos));
-    }
-    if src_proxied || tgt_proxied {
-        let (src, source_pos) = if src_proxied {
-            floating_perimeter_point(source_node, target_node, &state.viewport)
-        } else {
-            let (source_handle, source_pos) =
-                resolve_handle(source_node, &edge.source_handle, HandleType::Source);
-            (
-                state.find_handle_center(&src_id, source_handle, source_pos)?,
-                source_pos,
-            )
-        };
-        let (dst, target_pos) = if tgt_proxied {
-            floating_perimeter_point(target_node, source_node, &state.viewport)
-        } else {
-            let (target_handle, target_pos) =
-                resolve_handle(target_node, &edge.target_handle, HandleType::Target);
-            (
-                state.find_handle_center(&tgt_id, target_handle, target_pos)?,
-                target_pos,
-            )
-        };
-        return Some((src, source_pos, dst, target_pos));
-    }
-    let (source_handle, source_pos) =
-        resolve_handle(source_node, &edge.source_handle, HandleType::Source);
-    let (target_handle, target_pos) =
-        resolve_handle(target_node, &edge.target_handle, HandleType::Target);
-    let src = state.find_handle_center(&edge.source, source_handle, source_pos)?;
-    let dst = state.find_handle_center(&edge.target, target_handle, target_pos)?;
+    let source_named = !src_proxied && edge.source_handle.is_some();
+    let target_named = !tgt_proxied && edge.target_handle.is_some();
+    let source_floats = src_proxied || (edge.floating && !source_named);
+    let target_floats = tgt_proxied || (edge.floating && !target_named);
+    let resolve_pinned = |node: &FlowNode,
+                          node_id: &NodeId,
+                          handle_id: &Option<SharedString>,
+                          handle_type: HandleType| {
+        let (handle, position) = resolve_handle(node, handle_id, handle_type);
+        state
+            .find_handle_center(node_id, handle, position)
+            .map(|point| (point, position))
+    };
+    let source_pin = if source_floats {
+        None
+    } else {
+        Some(resolve_pinned(
+            source_node,
+            &src_id,
+            &edge.source_handle,
+            HandleType::Source,
+        )?)
+    };
+    let target_pin = if target_floats {
+        None
+    } else {
+        Some(resolve_pinned(
+            target_node,
+            &tgt_id,
+            &edge.target_handle,
+            HandleType::Target,
+        )?)
+    };
+    let source_named_point = if source_named {
+        Some(source_pin?.0)
+    } else {
+        None
+    };
+    let target_named_point = if target_named {
+        Some(target_pin?.0)
+    } else {
+        None
+    };
+    let (src, source_pos) = match source_pin {
+        Some((point, position)) => (point, position),
+        None => {
+            let toward = target_named_point
+                .unwrap_or_else(|| node_screen_center(target_node, &state.viewport).0);
+            floating_perimeter_point_toward(source_node, &state.viewport, toward)
+        }
+    };
+    let (dst, target_pos) = match target_pin {
+        Some((point, position)) => (point, position),
+        None => {
+            let toward = source_named_point
+                .unwrap_or_else(|| node_screen_center(source_node, &state.viewport).0);
+            floating_perimeter_point_toward(target_node, &state.viewport, toward)
+        }
+    };
     Some((src, source_pos, dst, target_pos))
 }
 
@@ -159,6 +185,16 @@ pub struct PlacedEdgeLabel {
     pub size: (f32, f32),
     pub pinned: bool,
     pub t: f32,
+}
+
+/// An endpoint cardinality tag resolved to a world-space position.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedCardinality {
+    pub edge_id: EdgeId,
+    pub is_source: bool,
+    pub text: SharedString,
+    pub center: (f32, f32),
+    pub size: (f32, f32),
 }
 
 fn point_along_polyline(points: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> {
@@ -924,6 +960,137 @@ fn route_label_anchor(
     Some(FlowPoint::new(x + offset_x, y + offset_y))
 }
 
+/// Resolve endpoint cardinality tags near arrow tips, avoiding cards and sibling tags.
+pub fn layout_edge_cardinalities(state: &FlowState) -> Vec<PlacedCardinality> {
+    let scene = resolve_edges(state, None);
+    let mut node_obstacles: Vec<LabelBox> = state
+        .nodes
+        .iter()
+        .filter(|n| !n.hidden && (n.z_index >= 0 || n.collapsed))
+        .map(|n| {
+            let (w, h) = n.dimensions();
+            LabelBox {
+                x: n.position.x,
+                y: n.position.y,
+                w,
+                h,
+            }
+            .inflate(4.0)
+        })
+        .collect();
+    // Reserve space for visible named-port pill tags so cardinality badges never overlap port labels.
+    for node in state
+        .nodes
+        .iter()
+        .filter(|n| !n.hidden && !n.collapsed && n.z_index >= 0)
+    {
+        for (idx, handle) in node.handles.iter().enumerate() {
+            let Some(port_id) = handle.id.as_deref() else {
+                continue;
+            };
+            let Some(pos) = crate::node_handle_world_position(node, idx) else {
+                continue;
+            };
+            let tag_w = (port_id.chars().count() as f32 * 6.2 + 12.0).max(22.0);
+            let tag_h = 18.0;
+            let center = match handle.position {
+                HandlePosition::Left => FlowPoint::new(pos.x - 10.0 - tag_w * 0.5, pos.y),
+                HandlePosition::Right => FlowPoint::new(pos.x + 10.0 + tag_w * 0.5, pos.y),
+                HandlePosition::Top => FlowPoint::new(pos.x, pos.y - 10.0 - tag_h * 0.5),
+                HandlePosition::Bottom => FlowPoint::new(pos.x, pos.y + 10.0 + tag_h * 0.5),
+            };
+            node_obstacles.push(LabelBox::centered(center, (tag_w, tag_h)).inflate(2.0));
+        }
+    }
+    let mut placed_rects: Vec<LabelBox> = Vec::new();
+    let mut placed: Vec<PlacedCardinality> = Vec::new();
+    for resolved in &scene.edges {
+        if resolved.temporary || resolved.is_collapsed_trunk {
+            continue;
+        }
+        let Some(edge) = state.edges.iter().find(|edge| edge.id == resolved.edge_id) else {
+            continue;
+        };
+        if edge.hidden {
+            continue;
+        }
+        let anchors = resolved.route.marker_anchors();
+        for (is_source, value, has_named_port, anchor_index) in [
+            (
+                true,
+                edge.source_cardinality.as_ref(),
+                edge.source_handle.is_some(),
+                0usize,
+            ),
+            (
+                false,
+                edge.target_cardinality.as_ref(),
+                edge.target_handle.is_some(),
+                1usize,
+            ),
+        ] {
+            let Some(text) = value else {
+                continue;
+            };
+            if text.trim().is_empty() {
+                continue;
+            }
+            let (tip, inner) = anchors[anchor_index];
+            let dx = inner.0 - tip.0;
+            let dy = inner.1 - tip.1;
+            let len = dx.hypot(dy);
+            let (tx, ty) = if len > 1e-4 {
+                (dx / len, dy / len)
+            } else {
+                (1.0, 0.0)
+            };
+            let mut nx = -ty;
+            let mut ny = tx;
+            if !(ny < 0.0 || (ny.abs() < 0.01 && nx > 0.0)) {
+                nx = -nx;
+                ny = -ny;
+            }
+            let width = (text.chars().count() as f32 * 6.8 + 10.0).max(18.0);
+            let height = 16.0;
+            let perp_dist = if has_named_port { 21.0 } else { 14.0 };
+            let mut chosen = None;
+            for (along, perp_sign) in [
+                (24.0, 1.0),
+                (24.0, -1.0),
+                (36.0, 1.0),
+                (36.0, -1.0),
+                (18.0, 1.0),
+                (18.0, -1.0),
+            ] {
+                let cx = tip.0 + tx * along + nx * perp_sign * perp_dist;
+                let cy = tip.1 + ty * along + ny * perp_sign * perp_dist;
+                let rect = LabelBox::centered(FlowPoint::new(cx, cy), (width, height));
+                if !node_obstacles.iter().any(|b| rect.intersects(*b))
+                    && !placed_rects.iter().any(|b| rect.intersects(*b))
+                {
+                    chosen = Some((FlowPoint::new(cx, cy), rect));
+                    break;
+                }
+            }
+            let (center, rect) = chosen.unwrap_or_else(|| {
+                let cx = tip.0 + tx * 24.0 + nx * perp_dist;
+                let cy = tip.1 + ty * 24.0 + ny * perp_dist;
+                let center = FlowPoint::new(cx, cy);
+                (center, LabelBox::centered(center, (width, height)))
+            });
+            placed_rects.push(rect);
+            placed.push(PlacedCardinality {
+                edge_id: edge.id.clone(),
+                is_source,
+                text: text.clone(),
+                center: (center.x, center.y),
+                size: (width, height),
+            });
+        }
+    }
+    placed
+}
+
 /// Resolve every connector label in world space, avoiding nodes, markers, and other labels.
 pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
     let scene = resolve_edges(state, None);
@@ -940,6 +1107,16 @@ pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
                 h,
             }
             .inflate(6.0)
+        })
+        .collect();
+    let cardinality_obstacles: Vec<LabelBox> = layout_edge_cardinalities(state)
+        .into_iter()
+        .map(|placed| {
+            LabelBox::centered(
+                FlowPoint::new(placed.center.0, placed.center.1),
+                placed.size,
+            )
+            .inflate(2.0)
         })
         .collect();
     node_obstacles.extend(
@@ -1012,6 +1189,7 @@ pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
                 let rect = LabelBox::centered(center, (w, h));
                 marker_boxes.iter().any(|b| rect.intersects(*b))
                     || node_obstacles.iter().any(|b| rect.intersects(*b))
+                    || cardinality_obstacles.iter().any(|b| rect.intersects(*b))
                     || placed_rects.iter().any(|b| rect.intersects(*b))
             };
             let overlap_area = |center: FlowPoint| -> f32 {
@@ -1019,7 +1197,14 @@ pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
                 let label_overlap: f32 = placed_rects.iter().map(|b| rect.overlap_area(*b)).sum();
                 let marker_overlap: f32 = marker_boxes.iter().map(|b| rect.overlap_area(*b)).sum();
                 let node_overlap: f32 = node_obstacles.iter().map(|b| rect.overlap_area(*b)).sum();
-                label_overlap * 4.0 + marker_overlap * 3.0 + node_overlap
+                let cardinality_overlap: f32 = cardinality_obstacles
+                    .iter()
+                    .map(|b| rect.overlap_area(*b))
+                    .sum();
+                label_overlap * 4.0
+                    + marker_overlap * 3.0
+                    + node_overlap
+                    + cardinality_overlap * 4.0
             };
             let normal_at = |t: f32| {
                 point_and_normal_along_polyline(samples.as_ref(), t.clamp(0.02, 0.98))
@@ -1028,7 +1213,9 @@ pub fn layout_edge_labels(state: &FlowState) -> Vec<PlacedEdgeLabel> {
             };
             let chosen = if pinned {
                 let rect = LabelBox::centered(desired, (w, h));
-                if !placed_rects.iter().any(|placed| rect.intersects(*placed)) {
+                if !placed_rects.iter().any(|placed| rect.intersects(*placed))
+                    && !cardinality_obstacles.iter().any(|b| rect.intersects(*b))
+                {
                     desired
                 } else {
                     let normal = normal_at(placement.t);

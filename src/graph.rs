@@ -893,21 +893,33 @@ impl FlowGraph {
         let half = handle_size / 2.0;
         let detail_level = state.read(cx).detail_level();
         let node_selected = state.read(cx).get_node(node_id).is_some_and(|n| n.selected);
-        if detail_level == DetailLevel::System && !is_connecting && !node_selected {
+        let has_named = handles.iter().any(|handle| handle.id.is_some());
+        let system_quiet = detail_level == DetailLevel::System && !is_connecting && !node_selected;
+        if system_quiet && !has_named {
             return Vec::new();
         }
         let draft = state.read(cx).connecting.as_ref();
-        let quiet = self.quiet_ports && !is_connecting && !node_selected;
 
         handles
             .iter()
             .enumerate()
+            .filter(|(_, handle)| !(system_quiet && handle.id.is_none()))
             .map(|(i, handle)| {
                 let node_id = node_id.clone();
                 let handle_id = handle.id.clone();
+                let is_named = handle_id.is_some();
                 let handle_type = handle.handle_type;
                 let handle_position = handle.position;
                 let state = state.clone();
+                let group_name = SharedString::from(format!("port-{}-{i}", node_id));
+                let quiet = if is_named {
+                    detail_level != DetailLevel::Detail
+                        && !is_connecting
+                        && !node_selected
+                        && (self.quiet_ports || detail_level == DetailLevel::System)
+                } else {
+                    self.quiet_ports && !is_connecting && !node_selected
+                };
 
                 let same_side_count = handles
                     .iter()
@@ -961,10 +973,8 @@ impl FlowGraph {
 
                 let dot = div()
                     .when(quiet, |el| {
-                        el.invisible().group_hover(
-                            SharedString::from(format!("port-{}-{i}", node_id)),
-                            |style| style.visible(),
-                        )
+                        el.invisible()
+                            .group_hover(group_name.clone(), |style| style.visible())
                     })
                     .w(px(dot_size))
                     .h(px(dot_size))
@@ -981,7 +991,7 @@ impl FlowGraph {
                 };
                 let container = div()
                     .id(ElementId::Integer(i as u64))
-                    .group(SharedString::from(format!("port-{}-{i}", node_id)))
+                    .group(group_name.clone())
                     .role(gpui::Role::Button)
                     .aria_label(SharedString::from(format!(
                         "{type_label} {}",
@@ -1077,31 +1087,59 @@ impl FlowGraph {
                 let label = handle_id
                     .as_ref()
                     .map_or_else(|| type_label.to_string(), |id| id.to_string());
-                let port_label = div()
-                    .absolute()
-                    .when(handle_position == HandlePosition::Left, |el| {
-                        el.right(px(16.0))
-                    })
-                    .when(handle_position != HandlePosition::Left, |el| {
-                        el.left(px(16.0))
-                    })
-                    .top(px(-6.0))
-                    .px_2()
-                    .py_1()
-                    .rounded_sm()
+                let quiet_tag =
+                    !is_snap_target && !(is_named && detail_level == DetailLevel::Detail);
+                let pill = div()
+                    .flex()
+                    .items_center()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
                     .bg(gpui::rgb(default_bg))
                     .border_1()
                     .border_color(gpui::rgb(default_border))
-                    .text_xs()
+                    .text_size(px(10.0))
+                    .line_height(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(gpui::rgb(readable_ink(default_bg)))
                     .whitespace_nowrap()
-                    .when(!is_snap_target, |el| {
-                        el.invisible().group_hover(
-                            SharedString::from(format!("port-{}-{i}", node_id)),
-                            |style| style.visible(),
-                        )
-                    })
                     .child(label);
+                let port_label = match handle_position {
+                    HandlePosition::Left | HandlePosition::Right => {
+                        let pill = pill
+                            .absolute()
+                            .top(px(-6.0))
+                            .when(handle_position == HandlePosition::Left, |el| {
+                                el.right(px(16.0))
+                            });
+                        let pill = if handle_position == HandlePosition::Left {
+                            pill
+                        } else {
+                            pill.left(px(16.0))
+                        };
+                        pill.when(quiet_tag, |el| {
+                            el.invisible()
+                                .group_hover(group_name.clone(), |style| style.visible())
+                        })
+                    }
+                    HandlePosition::Top | HandlePosition::Bottom => div()
+                        .absolute()
+                        .left(px(-72.0))
+                        .w(px(160.0))
+                        .flex()
+                        .justify_center()
+                        .when(handle_position == HandlePosition::Top, |el| {
+                            el.bottom(px(10.0))
+                        })
+                        .when(handle_position == HandlePosition::Bottom, |el| {
+                            el.top(px(10.0))
+                        })
+                        .when(quiet_tag, |el| {
+                            el.invisible()
+                                .group_hover(group_name.clone(), |style| style.visible())
+                        })
+                        .child(pill),
+                };
                 container.child(dot).child(port_label).into_any_element()
             })
             .collect()
@@ -1527,6 +1565,7 @@ impl Render for FlowGraph {
                 })
                 .collect();
             let placed_labels = edges::layout_edge_labels(state);
+            let placed_cardinalities = edges::layout_edge_cardinalities(state);
             // Edge labels & reconnectable endpoint handles for selected edges
             let bg = bg_color;
             let mut edge_label_elements: Vec<AnyElement> = Vec::new();
@@ -1758,6 +1797,90 @@ impl Render for FlowGraph {
                     })
                     .child(label);
                 edge_label_elements.push(pill.into_any_element());
+            }
+
+            for placed in &placed_cardinalities {
+                let Some(edge) = state.edges.iter().find(|edge| edge.id == placed.edge_id) else {
+                    continue;
+                };
+                if edge.hidden {
+                    continue;
+                }
+                let edge_focused =
+                    state.focused_element.as_ref() == Some(&FocusedElement::Edge(edge.id.clone()));
+                let hovered = self.hovered_edge.borrow().as_ref() == Some(&edge.id);
+                let edge_matched = search_active && search.matches_edge(&edge.id);
+                let edge_active = search_active && search.is_active_edge(&edge.id);
+                let show_cardinality = detail_level != DetailLevel::System
+                    || edge.selected
+                    || hovered
+                    || edge_focused
+                    || edge_matched;
+                if !show_cardinality {
+                    continue;
+                }
+                let (cx, cy) =
+                    viewport.flow_to_screen(FlowPoint::new(placed.center.0, placed.center.1));
+                obstacles.push(crate::overlay::Rect::centered(
+                    (cx, cy),
+                    (placed.size.0 + 4.0, placed.size.1 + 4.0),
+                ));
+                let mut opacity = trace
+                    .as_ref()
+                    .filter(|path| !path.edges.contains(&edge.id))
+                    .map_or(1.0, |path| 1.0 - 0.7 * path.strength);
+                if search_active && !edge_matched {
+                    opacity = opacity.min(0.24);
+                }
+                if let Some(ref isolated) = isolated_layer {
+                    let source_isolated = state
+                        .resolved_endpoint_id(&edge.source)
+                        .is_some_and(|id| isolated.contains(&id));
+                    let target_isolated = state
+                        .resolved_endpoint_id(&edge.target)
+                        .is_some_and(|id| isolated.contains(&id));
+                    match (source_isolated, target_isolated) {
+                        (false, false) => opacity = opacity.min(0.18),
+                        (true, false) | (false, true) => opacity = opacity.min(0.65),
+                        (true, true) => {}
+                    }
+                }
+                let ink = if search_active && edge_active {
+                    0x2563eb
+                } else if search_active && edge_matched {
+                    0xd97706
+                } else if edge.selected || hovered || edge_focused {
+                    0x2563eb
+                } else {
+                    readable_ink(bg_color)
+                };
+                let badge = div()
+                    .absolute()
+                    .left(px(cx - placed.size.0 * 0.5))
+                    .top(px(cy - placed.size.1 * 0.5))
+                    .min_w(px(placed.size.0))
+                    .h(px(placed.size.1))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(4.0))
+                    .bg(gpui::rgba((bg_color << 8) | 0xe6))
+                    .border_1()
+                    .border_color(gpui::rgba((self.node_border_color << 8) | 0x99))
+                    .text_size(px(10.5))
+                    .line_height(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_features(gpui::FontFeatures(std::sync::Arc::new(vec![(
+                        "tnum".to_string(),
+                        1,
+                    )])))
+                    .text_color(gpui::rgb(ink))
+                    .whitespace_nowrap()
+                    .opacity(opacity)
+                    .child(placed.text.clone());
+                edge_label_elements.push(badge.into_any_element());
             }
 
             let helper_lines = state.helper_lines;

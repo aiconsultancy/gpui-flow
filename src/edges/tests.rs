@@ -1213,3 +1213,230 @@ fn sketch_edge_hops_bridges_before_sketch_strokes_are_generated() {
     assert_eq!(markers[0].0, (60.0, 120.0));
     assert_eq!(markers[1].0, (300.0, 120.0));
 }
+
+#[test]
+fn floating_edges_pin_named_ports_and_aim_unnamed_ends_at_named_ports() {
+    let source = FlowNode::new("s", 0.0, 0.0)
+        .size(100.0, 100.0)
+        .handles(vec![
+            HandleDef::source(HandlePosition::Right).id("out"),
+            HandleDef::source(HandlePosition::Bottom).id("lower"),
+        ]);
+    let target = FlowNode::new("t", 400.0, 0.0)
+        .size(100.0, 100.0)
+        .handles(vec![
+            HandleDef::target(HandlePosition::Left).id("in"),
+            HandleDef::target(HandlePosition::Top).id("top"),
+        ]);
+    let pinned = FlowEdge::new("pin", "s", "t")
+        .floating(true)
+        .source_handle("lower")
+        .target_handle("top");
+    let half_named = FlowEdge::new("half", "s", "t")
+        .floating(true)
+        .target_handle("top");
+    let plain = FlowEdge::new("plain", "s", "t").floating(true);
+    let state = FlowState::new(
+        vec![source, target],
+        vec![pinned.clone(), half_named.clone(), plain.clone()],
+    );
+
+    let (src, src_side, dst, dst_side) = edge_endpoints(&state, &pinned).unwrap();
+    assert_eq!((src, src_side), ((50.0, 100.0), HandlePosition::Bottom));
+    assert_eq!((dst, dst_side), ((450.0, 0.0), HandlePosition::Top));
+
+    let (src, src_side, dst, dst_side) = edge_endpoints(&state, &half_named).unwrap();
+    assert_eq!(src_side, HandlePosition::Right);
+    assert!((src.0 - 100.0).abs() < 0.001);
+    assert!((src.1 - 43.75).abs() < 0.001, "got {src:?}");
+    assert_eq!((dst, dst_side), ((450.0, 0.0), HandlePosition::Top));
+
+    let (src, src_side, dst, dst_side) = edge_endpoints(&state, &plain).unwrap();
+    assert_eq!((src, src_side), ((100.0, 50.0), HandlePosition::Right));
+    assert_eq!((dst, dst_side), ((400.0, 50.0), HandlePosition::Left));
+
+    let multi_source = FlowNode::new("m", 0.0, 0.0)
+        .size(100.0, 100.0)
+        .handles(vec![
+            HandleDef::source(HandlePosition::Right).id("first"),
+            HandleDef::source(HandlePosition::Right).id("second"),
+        ]);
+    let multi_target = FlowNode::new("n", 300.0, 0.0).size(100.0, 100.0);
+    let first = FlowEdge::new("first", "m", "n")
+        .floating(true)
+        .source_handle("first");
+    let second = FlowEdge::new("second", "m", "n")
+        .floating(true)
+        .source_handle("second");
+    let multi = FlowState::new(
+        vec![multi_source, multi_target],
+        vec![first.clone(), second.clone()],
+    );
+    assert_eq!(edge_endpoints(&multi, &first).unwrap().0, (100.0, 14.0));
+    assert_eq!(edge_endpoints(&multi, &second).unwrap().0, (100.0, 86.0));
+}
+
+#[test]
+fn cardinality_edges_are_excluded_from_shared_trunks() {
+    let nodes = vec![
+        FlowNode::new("a", 0.0, 0.0).size(120.0, 80.0),
+        FlowNode::new("b", 500.0, 0.0).size(120.0, 80.0),
+    ];
+    let source_card = FlowState::new(
+        nodes.clone(),
+        vec![
+            FlowEdge::new("c", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .source_cardinality("1"),
+            FlowEdge::new("p", "a", "b").edge_type(EdgeType::Straight),
+        ],
+    );
+    assert!(detect_trunks(&source_card).is_empty());
+
+    let mixed = FlowState::new(
+        nodes,
+        vec![
+            FlowEdge::new("s", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .source_cardinality("1"),
+            FlowEdge::new("t", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .target_cardinality("0..*"),
+            FlowEdge::new("p1", "a", "b").edge_type(EdgeType::Straight),
+            FlowEdge::new("p2", "a", "b").edge_type(EdgeType::Straight),
+        ],
+    );
+    let trunks = detect_trunks(&mixed);
+    assert_eq!(trunks.len(), 1);
+    assert_eq!(trunks[0].edge_ids, vec!["p1", "p2"]);
+}
+
+fn cardinality_rect(placed: &PlacedCardinality) -> (f32, f32, f32, f32) {
+    (
+        placed.center.0 - placed.size.0 * 0.5,
+        placed.center.1 - placed.size.1 * 0.5,
+        placed.center.0 + placed.size.0 * 0.5,
+        placed.center.1 + placed.size.1 * 0.5,
+    )
+}
+
+#[test]
+fn cardinality_layout_places_tags_clear_of_cards_arrows_and_siblings() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(100.0, 50.0),
+            FlowNode::new("b", 500.0, 0.0).size(100.0, 50.0),
+        ],
+        vec![
+            FlowEdge::new("e1", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .source_cardinality("1")
+                .target_cardinality("0..*"),
+            FlowEdge::new("e2", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .source_cardinality("0..1")
+                .target_cardinality("*"),
+        ],
+    );
+    let placed = layout_edge_cardinalities(&state);
+    assert_eq!(placed.len(), 4);
+    assert_eq!(placed, layout_edge_cardinalities(&state));
+    let e1_source = placed
+        .iter()
+        .find(|p| p.edge_id == "e1" && p.is_source)
+        .unwrap();
+    let e1_target = placed
+        .iter()
+        .find(|p| p.edge_id == "e1" && !p.is_source)
+        .unwrap();
+    let e2_source = placed
+        .iter()
+        .find(|p| p.edge_id == "e2" && p.is_source)
+        .unwrap();
+    let e2_target = placed
+        .iter()
+        .find(|p| p.edge_id == "e2" && !p.is_source)
+        .unwrap();
+    assert_eq!(e1_source.text.as_ref(), "1");
+    assert_eq!(e1_target.text.as_ref(), "0..*");
+    assert_eq!(e1_source.size, (18.0, 16.0));
+    assert!((e1_target.size.0 - (4.0 * 6.8 + 10.0)).abs() < 0.01);
+    assert!(e1_source.center.1 < e2_source.center.1);
+    assert!(e1_target.center.1 < e2_target.center.1);
+
+    let node_rects: Vec<(f32, f32, f32, f32)> = state
+        .nodes
+        .iter()
+        .map(|node| {
+            let (w, h) = node.dimensions();
+            (
+                node.position.x - 4.0,
+                node.position.y - 4.0,
+                node.position.x + w + 4.0,
+                node.position.y + h + 4.0,
+            )
+        })
+        .collect();
+    for (index, item) in placed.iter().enumerate() {
+        let rect = cardinality_rect(item);
+        for obstacle in &node_rects {
+            assert!(
+                !rects_overlap(rect, *obstacle),
+                "cardinality {:?} overlaps a card: {rect:?} vs {obstacle:?}",
+                item.edge_id
+            );
+        }
+        for other in &placed[index + 1..] {
+            assert!(
+                !rects_overlap(rect, cardinality_rect(other)),
+                "cardinality tags overlap: {:?} and {:?}",
+                item.edge_id,
+                other.edge_id
+            );
+        }
+        let edge = state
+            .edges
+            .iter()
+            .find(|edge| edge.id == item.edge_id)
+            .unwrap();
+        let route = world_route(&state, edge).unwrap();
+        let [start, end] = route.marker_anchors();
+        let tip = if item.is_source { start.0 } else { end.0 };
+        let distance = (item.center.0 - tip.0).hypot(item.center.1 - tip.1);
+        assert!(
+            distance > 15.0,
+            "cardinality tag should clear the arrow tip, got distance {distance}"
+        );
+        if item.is_source {
+            assert!(item.center.0 > tip.0);
+        } else {
+            assert!(item.center.0 < tip.0);
+        }
+    }
+}
+
+#[test]
+fn connector_labels_avoid_endpoint_cardinality_tags() {
+    let state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(100.0, 50.0),
+            FlowNode::new("b", 500.0, 0.0).size(100.0, 50.0),
+        ],
+        vec![
+            FlowEdge::new("e", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .source_cardinality("1")
+                .extra_labels(vec![EdgeLabel::new("near", "Near", 0.05)]),
+        ],
+    );
+    let cardinalities = layout_edge_cardinalities(&state);
+    assert_eq!(cardinalities.len(), 1);
+    let labels = layout_edge_labels(&state);
+    assert_eq!(labels.len(), 1);
+    let card_rect = cardinality_rect(&cardinalities[0]);
+    let label_rect = placed_label_rect(&labels[0]);
+    assert!(
+        !rects_overlap(card_rect, label_rect),
+        "label {label_rect:?} overlaps cardinality {card_rect:?}"
+    );
+}
