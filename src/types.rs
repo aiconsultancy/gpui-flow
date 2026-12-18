@@ -69,6 +69,34 @@ pub fn is_valid_cardinality(value: &str) -> bool {
         && !value.chars().any(char::is_control)
 }
 
+/// Maximum number of pages persisted alongside a flow document.
+pub const MAX_PAGES: usize = 32;
+
+/// Maximum accepted byte length of a page identifier.
+pub const MAX_PAGE_ID_LEN: usize = 64;
+
+/// Maximum accepted character length of a page name.
+pub const MAX_PAGE_NAME_LEN: usize = 64;
+
+/// Whether `id` is a bounded, trimmed page identifier using only ASCII
+/// alphanumerics, hyphens, and underscores.
+pub fn is_valid_page_id(id: &str) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id.len() <= MAX_PAGE_ID_LEN
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+}
+
+/// Whether `name` is a bounded, trimmed page name without control characters.
+pub fn is_valid_page_name(name: &str) -> bool {
+    !name.is_empty()
+        && name == name.trim()
+        && name.chars().count() <= MAX_PAGE_NAME_LEN
+        && !name.chars().any(char::is_control)
+}
+
 /// Whether `id` is a bounded, trimmed handle identifier without control characters.
 pub fn is_valid_handle_id(id: &str) -> bool {
     !id.is_empty()
@@ -669,6 +697,9 @@ pub struct FlowNode {
     /// Size of the boundary before it was collapsed, restored on expansion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expanded_size: Option<(f32, f32)>,
+    /// Optional target page ID for multi-page drill-down navigation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_page: Option<SharedString>,
     /// Explicit width override (e.g. from Node Resizer).
     pub width: Option<f32>,
     /// Explicit height override (e.g. from Node Resizer).
@@ -796,6 +827,7 @@ impl FlowNode {
             locked: false,
             pinned: false,
             expanded_size: None,
+            link_page: None,
             width: None,
             height: None,
             min_width: None,
@@ -859,6 +891,11 @@ impl FlowNode {
 
     pub fn pinned(mut self, pinned: bool) -> Self {
         self.pinned = pinned;
+        self
+    }
+
+    pub fn link_page(mut self, page_id: impl Into<SharedString>) -> Self {
+        self.link_page = Some(page_id.into());
         self
     }
 
@@ -2500,6 +2537,47 @@ mod layout_constraint_tests {
         let repinned = FlowNode::new("n", 0., 0.).pinned(true).pinned(false);
         assert!(!repinned.pinned);
         assert!(!serde_json::to_string(&repinned).unwrap().contains("pinned"));
+    }
+
+    #[test]
+    fn flow_node_link_page_omits_default_and_round_trips_when_set() {
+        let default_node = FlowNode::new("n", 10., 20.);
+        assert_eq!(default_node.link_page, None);
+        let default_json = serde_json::to_string(&default_node).unwrap();
+        assert!(!default_json.contains("link_page"));
+        let decoded: FlowNode = serde_json::from_str(&default_json).unwrap();
+        assert_eq!(decoded.link_page, None);
+
+        let linked = FlowNode::new("n", 10., 20.).link_page("page-payments");
+        assert_eq!(linked.link_page.as_deref(), Some("page-payments"));
+        let json = serde_json::to_string(&linked).unwrap();
+        assert!(json.contains(r#""link_page":"page-payments""#));
+        let decoded: FlowNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, linked);
+    }
+
+    #[test]
+    fn page_id_and_name_validation_rejects_invalid_inputs() {
+        assert!(is_valid_page_id("page-payments"));
+        assert!(is_valid_page_id("Page_2"));
+        assert!(is_valid_page_id(&"a".repeat(MAX_PAGE_ID_LEN)));
+        assert!(!is_valid_page_id(""));
+        assert!(!is_valid_page_id(" page"));
+        assert!(!is_valid_page_id("page "));
+        assert!(!is_valid_page_id("page/payments"));
+        assert!(!is_valid_page_id("page payments"));
+        assert!(!is_valid_page_id("page\npayments"));
+        assert!(!is_valid_page_id(&"a".repeat(MAX_PAGE_ID_LEN + 1)));
+
+        assert!(is_valid_page_name("Payments"));
+        assert!(is_valid_page_name("Payment flows"));
+        assert!(is_valid_page_name(&"é".repeat(MAX_PAGE_NAME_LEN)));
+        assert!(!is_valid_page_name(""));
+        assert!(!is_valid_page_name(" Payments"));
+        assert!(!is_valid_page_name("Payments "));
+        assert!(!is_valid_page_name("Pay\tments"));
+        assert!(!is_valid_page_name("Pay\nments"));
+        assert!(!is_valid_page_name(&"é".repeat(MAX_PAGE_NAME_LEN + 1)));
     }
 
     #[test]
