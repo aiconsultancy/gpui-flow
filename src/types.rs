@@ -17,6 +17,74 @@ pub const RADIAL_DEAD_ZONE_PX: f32 = 24.0;
 /// Nominal visual radius of a radial context menu in screen pixels.
 pub const RADIAL_RADIUS_PX: f32 = 88.0;
 
+/// Alignment and distribution action for a multi-node selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AlignAction {
+    Left,
+    CenterX,
+    Right,
+    Top,
+    MiddleY,
+    Bottom,
+    Row,
+    DistributeH,
+    DistributeV,
+}
+
+impl AlignAction {
+    pub const ALL: [Self; 9] = [
+        Self::Left,
+        Self::CenterX,
+        Self::Right,
+        Self::Top,
+        Self::MiddleY,
+        Self::Bottom,
+        Self::Row,
+        Self::DistributeH,
+        Self::DistributeV,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::CenterX => "center-x",
+            Self::Right => "right",
+            Self::Top => "top",
+            Self::MiddleY => "middle-y",
+            Self::Bottom => "bottom",
+            Self::Row => "row",
+            Self::DistributeH => "distribute-h",
+            Self::DistributeV => "distribute-v",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::CenterX => "Center",
+            Self::Right => "Right",
+            Self::Top => "Top",
+            Self::MiddleY => "Middle",
+            Self::Bottom => "Bottom",
+            Self::Row => "Row",
+            Self::DistributeH => "Distribute H",
+            Self::DistributeV => "Distribute V",
+        }
+    }
+
+    pub fn min_nodes(self) -> usize {
+        match self {
+            Self::DistributeH | Self::DistributeV => 3,
+            _ => 2,
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|action| action.id() == id)
+    }
+}
+
 /// Compass direction of a radial menu gesture, ordered clockwise from North.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -3469,6 +3537,36 @@ impl VersionDiffOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn align_action_ids_labels_min_nodes_and_kebab_case_round_trip() {
+        assert_eq!(AlignAction::ALL.len(), 9);
+        let expected = [
+            (AlignAction::Left, "left", "Left", 2),
+            (AlignAction::CenterX, "center-x", "Center", 2),
+            (AlignAction::Right, "right", "Right", 2),
+            (AlignAction::Top, "top", "Top", 2),
+            (AlignAction::MiddleY, "middle-y", "Middle", 2),
+            (AlignAction::Bottom, "bottom", "Bottom", 2),
+            (AlignAction::Row, "row", "Row", 2),
+            (AlignAction::DistributeH, "distribute-h", "Distribute H", 3),
+            (AlignAction::DistributeV, "distribute-v", "Distribute V", 3),
+        ];
+        for (index, (action, id, label, min_nodes)) in expected.into_iter().enumerate() {
+            assert_eq!(AlignAction::ALL[index], action);
+            assert_eq!(action.id(), id);
+            assert_eq!(action.label(), label);
+            assert_eq!(action.min_nodes(), min_nodes);
+            assert_eq!(AlignAction::from_id(id), Some(action));
+            let json = serde_json::to_string(&action).expect("serialize align action");
+            assert_eq!(json, format!("\"{id}\""));
+            let decoded: AlignAction =
+                serde_json::from_str(&json).expect("deserialize align action");
+            assert_eq!(decoded, action);
+        }
+        assert_eq!(AlignAction::from_id("center"), None);
+        assert_eq!(AlignAction::from_id(""), None);
+    }
 
     #[test]
     fn shape_appearance_round_trips_and_exports_separately_from_text() {
