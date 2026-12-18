@@ -1636,7 +1636,41 @@ pub(crate) fn paint_paths(
             color_rgb = 0x0d9488;
             stroke = base_stroke + 1.6;
         }
-        let color: Background = if search_active {
+        let (version_status, version_focused) = if state.version_diff.active {
+            let focused = resolved
+                .member_ids
+                .iter()
+                .any(|id| state.version_diff.focused_edge.as_ref() == Some(id));
+            if focused {
+                (None, true)
+            } else {
+                (
+                    resolved
+                        .member_ids
+                        .iter()
+                        .find_map(|id| state.version_diff.status_for_edge(id)),
+                    false,
+                )
+            }
+        } else {
+            (None, false)
+        };
+        let version_paint: Option<u32> = if version_focused {
+            Some(0x06b6d4)
+        } else {
+            match version_status {
+                Some(DiffStatus::Deleted) => Some(0x10b981),
+                Some(DiffStatus::Modified) => Some(0xf59e0b),
+                _ => None,
+            }
+        };
+        if let Some(paint) = version_paint {
+            color_rgb = paint;
+            stroke = base_stroke + if version_focused { 2.5 } else { 1.5 };
+        }
+        let color: Background = if version_paint.is_some() {
+            gpui::rgb(color_rgb).into()
+        } else if search_active {
             if is_search_active {
                 color_rgb = 0x2563eb;
                 stroke = base_stroke + 1.5;
@@ -1681,7 +1715,13 @@ pub(crate) fn paint_paths(
             Some(FocusedElement::Edge(id)) if resolved.member_ids.contains(id)
         );
         // Optional focus / selection halo behind focused, selected, or connected-path edges
-        let (halo_color, halo_width): (Option<Background>, f32) = if is_journey {
+        let (halo_color, halo_width): (Option<Background>, f32) = if version_focused {
+            (Some(gpui::rgba(0x06b6d488).into()), stroke + 10.0)
+        } else if version_status == Some(DiffStatus::Deleted) {
+            (Some(gpui::rgba(0x10b98166).into()), stroke + 8.0)
+        } else if version_status == Some(DiffStatus::Modified) {
+            (Some(gpui::rgba(0xf59e0b66).into()), stroke + 8.0)
+        } else if is_journey {
             (Some(gpui::rgba(0x0d948842).into()), stroke + 8.0)
         } else if search_active {
             if is_search_active {

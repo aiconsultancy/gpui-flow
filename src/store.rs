@@ -3496,6 +3496,10 @@ pub struct FlowState {
     pub presentation_frames: Vec<PresentationFrame>,
     /// Reusable component masters defined in this document.
     pub components: Vec<ComponentDef>,
+    /// Saved version snapshots belonging to this document (not part of undo history).
+    pub version_snapshots: Vec<VersionSnapshot>,
+    /// Ephemeral snapshot-diff highlight overlay (not part of document history).
+    pub version_diff: VersionDiffOverlay,
     /// Ephemeral presentation playback state (not part of document history).
     pub presentation: PresentationPlayback,
     /// Ephemeral collaborator presence (not part of document history).
@@ -3677,6 +3681,8 @@ impl FlowState {
             layout_constraints: Vec::new(),
             presentation_frames: Vec::new(),
             components: Vec::new(),
+            version_snapshots: Vec::new(),
+            version_diff: VersionDiffOverlay::default(),
             presentation: PresentationPlayback::default(),
             collaborators: Vec::new(),
             search_highlight: SearchHighlight::default(),
@@ -3776,6 +3782,8 @@ impl FlowState {
         self.layout_constraints.clear();
         self.presentation_frames.clear();
         self.components.clear();
+        self.version_snapshots.clear();
+        self.version_diff.clear();
         self.presentation.clear();
         self.collaborators.clear();
         self.search_highlight.clear();
@@ -3927,6 +3935,7 @@ impl FlowState {
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
+        self.version_diff.clear();
         self.clear_interactions();
         self.rebuild_lookup();
         self.prune_isolated_layer();
@@ -9756,6 +9765,765 @@ impl FlowState {
         self.presentation.clear();
         was_active
     }
+
+    /// Build an immutable snapshot of the current document state.
+    pub fn build_version_snapshot(
+        &self,
+        id: impl Into<String>,
+        label: impl Into<String>,
+        trigger: SnapshotTrigger,
+        created_at: u64,
+    ) -> VersionSnapshot {
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let mut node = node.clone();
+                node.selected = false;
+                node.dragging = false;
+                if node.width.is_none() {
+                    node.width = node.measured_width.map(|value| value.as_f32());
+                }
+                if node.height.is_none() {
+                    node.height = node.measured_height.map(|value| value.as_f32());
+                }
+                node.measured_width = None;
+                node.measured_height = None;
+                node
+            })
+            .collect();
+        let edges = self
+            .edges
+            .iter()
+            .map(|edge| {
+                let mut edge = edge.clone();
+                edge.selected = false;
+                edge
+            })
+            .collect();
+        VersionSnapshot {
+            id: id.into(),
+            label: label.into(),
+            created_at,
+            trigger,
+            nodes,
+            edges,
+            paper: (!self.paper.is_default()).then_some(self.paper),
+            style: self.style,
+            design_system: self.design_system.clone(),
+            bookmarks: self.bookmarks.clone(),
+            expanded_trunks: self.expanded_trunks.clone(),
+            layout_constraints: self.layout_constraints.clone(),
+            presentation_frames: self.presentation_frames.clone(),
+            components: self.components.clone(),
+        }
+    }
+
+    fn next_snapshot_index(&self) -> usize {
+        self.version_snapshots
+            .iter()
+            .filter_map(|snapshot| snapshot.id.strip_prefix("snap-"))
+            .filter_map(|suffix| suffix.parse::<usize>().ok())
+            .filter(|index| *index > 0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1)
+    }
+
+    /// Capture and store a new version snapshot, enforcing the snapshot cap.
+    pub fn capture_version_snapshot(
+        &mut self,
+        label: impl Into<String>,
+        trigger: SnapshotTrigger,
+        created_at: u64,
+    ) -> VersionSnapshot {
+        let index = self.next_snapshot_index();
+        let raw: String = label
+            .into()
+            .chars()
+            .filter(|character| !character.is_control())
+            .collect();
+        let trimmed = raw.trim();
+        let mut label: String = trimmed.chars().take(MAX_SNAPSHOT_LABEL_LEN).collect();
+        label = label.trim().to_string();
+        if !is_valid_snapshot_label(&label) {
+            let fallback = match trigger {
+                SnapshotTrigger::Checkpoint => format!("Checkpoint {index}"),
+                SnapshotTrigger::Save => "Saved".to_string(),
+                SnapshotTrigger::Auto => "Auto snapshot".to_string(),
+            };
+            label = fallback
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(MAX_SNAPSHOT_LABEL_LEN)
+                .collect::<String>()
+                .trim()
+                .to_string();
+        }
+        while self.version_snapshots.len() >= MAX_VERSION_SNAPSHOTS {
+            let remove_index = self
+                .version_snapshots
+                .iter()
+                .position(|snapshot| snapshot.trigger != SnapshotTrigger::Checkpoint)
+                .unwrap_or(0);
+            self.version_snapshots.remove(remove_index);
+        }
+        let id = format!("snap-{index}");
+        let snapshot = self.build_version_snapshot(id, label, trigger, created_at);
+        self.version_snapshots.push(snapshot.clone());
+        snapshot
+    }
+
+    /// Record a save snapshot unless the document is empty or unchanged since the last snapshot.
+    pub fn record_save_snapshot(
+        &mut self,
+        label: impl Into<String>,
+        created_at: u64,
+    ) -> Option<VersionSnapshot> {
+        if self.nodes.is_empty() && self.edges.is_empty() {
+            return None;
+        }
+        let label = label.into();
+        let candidate =
+            self.build_version_snapshot("", label.clone(), SnapshotTrigger::Save, created_at);
+        if self
+            .version_snapshots
+            .last()
+            .is_some_and(|last| last.content_matches(&candidate))
+        {
+            return None;
+        }
+        Some(self.capture_version_snapshot(label, SnapshotTrigger::Save, created_at))
+    }
+
+    /// Rename a stored snapshot, rejecting blank, invalid, or unchanged labels.
+    pub fn rename_version_snapshot(&mut self, id: &str, label: &str) -> bool {
+        let trimmed = label.trim();
+        if !is_valid_snapshot_label(trimmed) {
+            return false;
+        }
+        let Some(snapshot) = self
+            .version_snapshots
+            .iter_mut()
+            .find(|snapshot| snapshot.id == id)
+        else {
+            return false;
+        };
+        if snapshot.label == trimmed {
+            return false;
+        }
+        snapshot.label = trimmed.to_string();
+        true
+    }
+
+    /// Remove a stored snapshot by ID.
+    pub fn delete_version_snapshot(&mut self, id: &str) -> bool {
+        let Some(index) = self
+            .version_snapshots
+            .iter()
+            .position(|snapshot| snapshot.id == id)
+        else {
+            return false;
+        };
+        self.version_snapshots.remove(index);
+        true
+    }
+
+    /// Replace the document's stored version snapshots.
+    pub fn set_version_snapshots(&mut self, snapshots: Vec<VersionSnapshot>) {
+        self.version_snapshots = snapshots;
+    }
+
+    /// Replace the ephemeral snapshot-diff highlight overlay.
+    pub fn set_version_diff(&mut self, overlay: VersionDiffOverlay) {
+        self.version_diff = overlay;
+    }
+
+    /// Clear the ephemeral snapshot-diff highlight overlay.
+    pub fn clear_version_diff(&mut self) {
+        self.version_diff.clear();
+    }
+
+    /// Compare the live document against a stored snapshot.
+    pub fn diff_against_snapshot(&self, snapshot: &VersionSnapshot) -> SnapshotDiff {
+        let live_nodes: HashMap<&str, &FlowNode> = self
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node))
+            .collect();
+        let mut deleted_nodes: Vec<SnapshotNodeDiff> = Vec::new();
+        let mut modified_nodes: Vec<SnapshotNodeDiff> = Vec::new();
+        let mut added_nodes: Vec<SnapshotNodeDiff> = Vec::new();
+        let mut unchanged_nodes = 0usize;
+        for snap_node in &snapshot.nodes {
+            match live_nodes.get(snap_node.id.as_str()) {
+                None => deleted_nodes.push(SnapshotNodeDiff {
+                    id: snap_node.id.clone(),
+                    label: snapshot_node_label(snap_node),
+                    node_type: snap_node
+                        .node_type
+                        .as_deref()
+                        .unwrap_or_default()
+                        .to_string(),
+                    status: DiffStatus::Deleted,
+                    summary: "Deleted since snapshot".to_string(),
+                    connected_edges: snapshot
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.source == snap_node.id || edge.target == snap_node.id)
+                        .count(),
+                }),
+                Some(live) => {
+                    let reasons = node_diff_reasons(live, snap_node);
+                    if reasons.is_empty() {
+                        unchanged_nodes += 1;
+                    } else {
+                        modified_nodes.push(SnapshotNodeDiff {
+                            id: live.id.clone(),
+                            label: snapshot_node_label(live),
+                            node_type: live.node_type.as_deref().unwrap_or_default().to_string(),
+                            status: DiffStatus::Modified,
+                            summary: join_diff_reasons(reasons),
+                            connected_edges: self
+                                .edges
+                                .iter()
+                                .filter(|edge| edge.source == live.id || edge.target == live.id)
+                                .count(),
+                        });
+                    }
+                }
+            }
+        }
+        let snapshot_node_ids: HashSet<&str> =
+            snapshot.nodes.iter().map(|node| node.id.as_str()).collect();
+        for live in &self.nodes {
+            if !snapshot_node_ids.contains(live.id.as_str()) {
+                added_nodes.push(SnapshotNodeDiff {
+                    id: live.id.clone(),
+                    label: snapshot_node_label(live),
+                    node_type: live.node_type.as_deref().unwrap_or_default().to_string(),
+                    status: DiffStatus::Added,
+                    summary: "Added since snapshot".to_string(),
+                    connected_edges: self
+                        .edges
+                        .iter()
+                        .filter(|edge| edge.source == live.id || edge.target == live.id)
+                        .count(),
+                });
+            }
+        }
+
+        let live_edges: HashMap<&str, &FlowEdge> = self
+            .edges
+            .iter()
+            .map(|edge| (edge.id.as_str(), edge))
+            .collect();
+        let mut deleted_edges: Vec<SnapshotEdgeDiff> = Vec::new();
+        let mut modified_edges: Vec<SnapshotEdgeDiff> = Vec::new();
+        let mut added_edges: Vec<SnapshotEdgeDiff> = Vec::new();
+        for snap_edge in &snapshot.edges {
+            match live_edges.get(snap_edge.id.as_str()) {
+                None => deleted_edges.push(SnapshotEdgeDiff {
+                    id: snap_edge.id.clone(),
+                    source: snap_edge.source.clone(),
+                    target: snap_edge.target.clone(),
+                    label: snapshot_edge_label(snap_edge),
+                    status: DiffStatus::Deleted,
+                    summary: "Deleted since snapshot".to_string(),
+                }),
+                Some(live) => {
+                    let reasons = edge_diff_reasons(live, snap_edge);
+                    if !reasons.is_empty() {
+                        modified_edges.push(SnapshotEdgeDiff {
+                            id: live.id.clone(),
+                            source: live.source.clone(),
+                            target: live.target.clone(),
+                            label: snapshot_edge_label(live),
+                            status: DiffStatus::Modified,
+                            summary: join_diff_reasons(reasons),
+                        });
+                    }
+                }
+            }
+        }
+        let snapshot_edge_ids: HashSet<&str> =
+            snapshot.edges.iter().map(|edge| edge.id.as_str()).collect();
+        for live in &self.edges {
+            if !snapshot_edge_ids.contains(live.id.as_str()) {
+                added_edges.push(SnapshotEdgeDiff {
+                    id: live.id.clone(),
+                    source: live.source.clone(),
+                    target: live.target.clone(),
+                    label: snapshot_edge_label(live),
+                    status: DiffStatus::Added,
+                    summary: "Added since snapshot".to_string(),
+                });
+            }
+        }
+
+        let mut nodes = deleted_nodes;
+        nodes.extend(modified_nodes);
+        nodes.extend(added_nodes);
+        let mut edges = deleted_edges;
+        edges.extend(modified_edges);
+        edges.extend(added_edges);
+        let deleted_nodes = nodes
+            .iter()
+            .filter(|node| node.status == DiffStatus::Deleted)
+            .count();
+        let modified_nodes = nodes
+            .iter()
+            .filter(|node| node.status == DiffStatus::Modified)
+            .count();
+        let added_nodes = nodes
+            .iter()
+            .filter(|node| node.status == DiffStatus::Added)
+            .count();
+        let deleted_edges = edges
+            .iter()
+            .filter(|edge| edge.status == DiffStatus::Deleted)
+            .count();
+        let modified_edges = edges
+            .iter()
+            .filter(|edge| edge.status == DiffStatus::Modified)
+            .count();
+        let added_edges = edges
+            .iter()
+            .filter(|edge| edge.status == DiffStatus::Added)
+            .count();
+        SnapshotDiff {
+            snapshot_id: snapshot.id.clone(),
+            nodes,
+            edges,
+            deleted_nodes,
+            modified_nodes,
+            added_nodes,
+            unchanged_nodes,
+            deleted_edges,
+            modified_edges,
+            added_edges,
+            style_changed: self.style != snapshot.style,
+            paper_changed: (!self.paper.is_default()).then_some(self.paper) != snapshot.paper,
+            design_system_changed: self.design_system != snapshot.design_system,
+        }
+    }
+
+    /// Compare the live document against a stored snapshot by ID.
+    pub fn diff_snapshot(&self, snapshot_id: &str) -> Option<SnapshotDiff> {
+        let snapshot = self
+            .version_snapshots
+            .iter()
+            .find(|snapshot| snapshot.id == snapshot_id)?;
+        Some(self.diff_against_snapshot(snapshot))
+    }
+
+    /// Replace the entire live document with a validated snapshot in one undo step.
+    pub fn apply_raw_snapshot(&mut self, snapshot: &VersionSnapshot) -> bool {
+        if !self.interactive || !snapshot.is_valid() {
+            return false;
+        }
+        let current = self.build_version_snapshot("", "", SnapshotTrigger::Checkpoint, 0);
+        if current.content_matches(snapshot) {
+            return false;
+        }
+        self.push_undo();
+        self.nodes = snapshot.nodes.clone();
+        self.edges = snapshot.edges.clone();
+        self.paper = snapshot.paper.unwrap_or_default();
+        self.style = snapshot.style;
+        self.design_system = snapshot.design_system.clone();
+        self.bookmarks = snapshot.bookmarks.clone();
+        self.expanded_trunks = snapshot.expanded_trunks.clone();
+        self.layout_constraints = snapshot.layout_constraints.clone();
+        self.presentation_frames = snapshot.presentation_frames.clone();
+        self.components = snapshot.components.clone();
+        self.version_diff.clear();
+        self.clear_interactions();
+        self.rebuild_lookup();
+        self.sync_boundary_collapse();
+        self.prune_isolated_layer();
+        self.refresh_active_presentation();
+        true
+    }
+
+    /// Restore the live document to a stored snapshot in one undo step.
+    pub fn restore_version_snapshot(&mut self, snapshot_id: &str) -> bool {
+        let Some(snapshot) = self
+            .version_snapshots
+            .iter()
+            .find(|snapshot| snapshot.id == snapshot_id)
+            .cloned()
+        else {
+            return false;
+        };
+        self.apply_raw_snapshot(&snapshot)
+    }
+
+    fn sanitize_recovered_node(
+        &mut self,
+        mut node: FlowNode,
+        snapshot: &VersionSnapshot,
+        selected: bool,
+    ) -> FlowNode {
+        if let Some(parent_id) = node.parent_id.clone() {
+            let valid_parent = self.nodes.iter().any(|existing| {
+                existing.id == parent_id && existing.node_type.as_deref() == Some("Boundary")
+            });
+            if !valid_parent {
+                node.parent_id = None;
+            }
+        }
+        if let Some(component_id) = node.component_id.clone() {
+            let exists = self
+                .components
+                .iter()
+                .any(|component| component.id == component_id.as_str());
+            if !exists {
+                let recoverable = snapshot
+                    .components
+                    .iter()
+                    .find(|component| component.id == component_id.as_str() && component.is_valid())
+                    .cloned();
+                if let Some(definition) = recoverable
+                    && self.components.len() < MAX_COMPONENTS
+                {
+                    self.components.push(definition);
+                } else {
+                    node.component_id = None;
+                    node.component_overrides.clear();
+                }
+            }
+        }
+        node.dragging = false;
+        node.selected = selected;
+        node.hidden = false;
+        node
+    }
+
+    fn recover_visible_z_index(node: &mut FlowNode) {
+        if node.node_type.as_deref() != Some("Boundary") && node.z_index < 0 {
+            node.z_index = 0;
+        }
+    }
+
+    /// Recover one node from a snapshot, reconnecting recoverable edges and dependencies.
+    pub fn recover_node_from_snapshot(
+        &mut self,
+        snapshot_id: &str,
+        node_id: &NodeId,
+    ) -> Option<RecoveryOutcome> {
+        if !self.interactive {
+            return None;
+        }
+        let snapshot = self
+            .version_snapshots
+            .iter()
+            .find(|snapshot| snapshot.id == snapshot_id)?
+            .clone();
+        if !snapshot.is_valid() {
+            return None;
+        }
+        let snap_node = snapshot
+            .nodes
+            .iter()
+            .find(|node| node.id == *node_id)?
+            .clone();
+        self.push_undo();
+        self.version_diff.clear();
+        for node in &mut self.nodes {
+            node.selected = false;
+        }
+        for edge in &mut self.edges {
+            edge.selected = false;
+        }
+        let mut outcome = RecoveryOutcome::default();
+        let exists = self.nodes.iter().any(|node| node.id == *node_id);
+        if !exists {
+            let mut recovered = self.sanitize_recovered_node(snap_node, &snapshot, true);
+            Self::recover_visible_z_index(&mut recovered);
+            self.nodes.push(recovered);
+            outcome.recovered_nodes.push(node_id.clone());
+            let live_node_ids: HashSet<NodeId> =
+                self.nodes.iter().map(|node| node.id.clone()).collect();
+            for snap_edge in &snapshot.edges {
+                if snap_edge.source != *node_id && snap_edge.target != *node_id {
+                    continue;
+                }
+                if self.edges.iter().any(|edge| edge.id == snap_edge.id) {
+                    continue;
+                }
+                if !live_node_ids.contains(&snap_edge.source)
+                    || !live_node_ids.contains(&snap_edge.target)
+                {
+                    continue;
+                }
+                let mut recovered_edge = snap_edge.clone();
+                recovered_edge.selected = false;
+                sanitize_recovered_edge_handles(&self.nodes, &mut recovered_edge);
+                self.edges.push(recovered_edge);
+                outcome.recovered_edges.push(snap_edge.id.clone());
+            }
+        } else {
+            let replacement = self.sanitize_recovered_node(snap_node, &snapshot, true);
+            if let Some(index) = self.nodes.iter().position(|node| node.id == *node_id) {
+                self.nodes[index] = replacement;
+            }
+            outcome.recovered_nodes.push(node_id.clone());
+            for edge in &mut self.edges {
+                if edge.source == *node_id || edge.target == *node_id {
+                    sanitize_recovered_edge_handles(&self.nodes, edge);
+                }
+            }
+        }
+        self.rebuild_lookup();
+        self.sync_boundary_collapse();
+        self.prune_isolated_layer();
+        self.refresh_active_presentation();
+        self.sync_component_overrides();
+        Some(outcome)
+    }
+
+    /// Recover one edge from a snapshot, restoring missing endpoints as needed.
+    pub fn recover_edge_from_snapshot(
+        &mut self,
+        snapshot_id: &str,
+        edge_id: &EdgeId,
+    ) -> Option<RecoveryOutcome> {
+        if !self.interactive {
+            return None;
+        }
+        let snapshot = self
+            .version_snapshots
+            .iter()
+            .find(|snapshot| snapshot.id == snapshot_id)?
+            .clone();
+        if !snapshot.is_valid() {
+            return None;
+        }
+        let snap_edge = snapshot
+            .edges
+            .iter()
+            .find(|edge| edge.id == *edge_id)?
+            .clone();
+        for endpoint in [&snap_edge.source, &snap_edge.target] {
+            let live = self.nodes.iter().any(|node| node.id == *endpoint);
+            let in_snapshot = snapshot.nodes.iter().any(|node| node.id == *endpoint);
+            if !live && !in_snapshot {
+                return None;
+            }
+        }
+        self.push_undo();
+        self.version_diff.clear();
+        for node in &mut self.nodes {
+            node.selected = false;
+        }
+        for edge in &mut self.edges {
+            edge.selected = false;
+        }
+        let mut outcome = RecoveryOutcome::default();
+        for endpoint in [snap_edge.source.clone(), snap_edge.target.clone()] {
+            if self.nodes.iter().any(|node| node.id == endpoint) {
+                continue;
+            }
+            let Some(snap_node) = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.id == endpoint)
+                .cloned()
+            else {
+                continue;
+            };
+            let mut recovered = self.sanitize_recovered_node(snap_node, &snapshot, false);
+            Self::recover_visible_z_index(&mut recovered);
+            self.nodes.push(recovered);
+            outcome.recovered_nodes.push(endpoint);
+        }
+        let mut recovered_edge = snap_edge;
+        sanitize_recovered_edge_handles(&self.nodes, &mut recovered_edge);
+        recovered_edge.selected = true;
+        if let Some(index) = self.edges.iter().position(|edge| edge.id == *edge_id) {
+            self.edges[index] = recovered_edge;
+        } else {
+            self.edges.push(recovered_edge);
+        }
+        outcome.recovered_edges.push(edge_id.clone());
+        self.rebuild_lookup();
+        self.sync_boundary_collapse();
+        self.refresh_active_presentation();
+        Some(outcome)
+    }
+}
+
+fn snapshot_node_label(node: &FlowNode) -> String {
+    let stripped = crate::strip_rich_markup(&node.label);
+    if let Some(line) = stripped
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        return line.to_string();
+    }
+    if let Some(node_type) = node
+        .node_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|node_type| !node_type.is_empty())
+    {
+        return node_type.to_string();
+    }
+    node.id.to_string()
+}
+
+fn snapshot_edge_label(edge: &FlowEdge) -> String {
+    if let Some(label) = edge.label.as_deref() {
+        let stripped = crate::strip_rich_markup(label);
+        if let Some(line) = stripped
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+        {
+            return line.to_string();
+        }
+    }
+    format!("{} → {}", edge.source, edge.target)
+}
+
+fn push_diff_reason(reasons: &mut Vec<&'static str>, reason: &'static str) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+fn join_diff_reasons(reasons: Vec<&'static str>) -> String {
+    let mut unique: Vec<&'static str> = Vec::new();
+    for reason in reasons {
+        if !unique.contains(&reason) {
+            unique.push(reason);
+            if unique.len() >= 3 {
+                break;
+            }
+        }
+    }
+    unique.join(", ")
+}
+
+fn node_diff_reasons(live: &FlowNode, snap: &FlowNode) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if live.label != snap.label {
+        push_diff_reason(&mut reasons, "Renamed");
+    }
+    if (live.position.x - snap.position.x).abs() > 0.5
+        || (live.position.y - snap.position.y).abs() > 0.5
+    {
+        push_diff_reason(&mut reasons, "Moved");
+    }
+    let (live_width, live_height) = live.dimensions();
+    let (snap_width, snap_height) = snap.dimensions();
+    if (live_width - snap_width).abs() > 0.5 || (live_height - snap_height).abs() > 0.5 {
+        push_diff_reason(&mut reasons, "Resized");
+    }
+    if live.shape != snap.shape
+        || live.fill_color != snap.fill_color
+        || live.stroke_color != snap.stroke_color
+        || live.shape_style != snap.shape_style
+        || live.sketch != snap.sketch
+        || live.card_style != snap.card_style
+        || live.frame_style != snap.frame_style
+        || live.text_style != snap.text_style
+    {
+        push_diff_reason(&mut reasons, "Restyled");
+    }
+    if live.semantic_role != snap.semantic_role {
+        push_diff_reason(&mut reasons, "Role changed");
+    }
+    if live.handles != snap.handles {
+        push_diff_reason(&mut reasons, "Ports changed");
+    }
+    if live.node_type != snap.node_type
+        || live.collapsed != snap.collapsed
+        || live.user_hidden != snap.user_hidden
+        || live.locked != snap.locked
+        || live.pinned != snap.pinned
+        || live.parent_id != snap.parent_id
+        || live.link_page != snap.link_page
+        || live.component_id != snap.component_id
+        || live.component_overrides != snap.component_overrides
+        || live.stroke_points != snap.stroke_points
+    {
+        push_diff_reason(&mut reasons, "Changed");
+    }
+    reasons
+}
+
+fn edge_diff_reasons(live: &FlowEdge, snap: &FlowEdge) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    if live.source != snap.source || live.target != snap.target {
+        push_diff_reason(&mut reasons, "Reconnected");
+    }
+    if live.source_handle != snap.source_handle || live.target_handle != snap.target_handle {
+        push_diff_reason(&mut reasons, "Ports changed");
+    }
+    if live.source_cardinality != snap.source_cardinality
+        || live.target_cardinality != snap.target_cardinality
+    {
+        push_diff_reason(&mut reasons, "Cardinality changed");
+    }
+    if live.edge_type != snap.edge_type
+        || live.marker_start != snap.marker_start
+        || live.marker_end != snap.marker_end
+        || live.waypoints != snap.waypoints
+        || live.floating != snap.floating
+    {
+        push_diff_reason(&mut reasons, "Rerouted");
+    }
+    if live.label != snap.label
+        || live.label_placement != snap.label_placement
+        || live.extra_labels != snap.extra_labels
+    {
+        push_diff_reason(&mut reasons, "Relabeled");
+    }
+    if live.color != snap.color
+        || live.stroke_width != snap.stroke_width
+        || live.dashed != snap.dashed
+        || live.sketch != snap.sketch
+        || live.animated != snap.animated
+    {
+        push_diff_reason(&mut reasons, "Restyled");
+    }
+    reasons
+}
+
+fn sanitize_recovered_endpoint_handle(
+    nodes: &[FlowNode],
+    endpoint: &NodeId,
+    handle: &mut Option<SharedString>,
+) {
+    let Some(handle_id) = handle.clone() else {
+        return;
+    };
+    let Some(node) = nodes.iter().find(|node| node.id == *endpoint) else {
+        return;
+    };
+    let has_named_handles = node
+        .handles
+        .iter()
+        .any(|definition| definition.id.is_some());
+    if has_named_handles
+        && !node
+            .handles
+            .iter()
+            .any(|definition| definition.id.as_ref() == Some(&handle_id))
+    {
+        *handle = None;
+    }
+}
+
+fn sanitize_recovered_edge_handles(nodes: &[FlowNode], edge: &mut FlowEdge) {
+    let source = edge.source.clone();
+    sanitize_recovered_endpoint_handle(nodes, &source, &mut edge.source_handle);
+    let target = edge.target.clone();
+    sanitize_recovered_endpoint_handle(nodes, &target, &mut edge.target_handle);
 }
 
 struct JourneySearch<'a> {
@@ -12878,5 +13646,825 @@ mod design_system_state_tests {
             state.get_node(&inst).unwrap().semantic_role,
             Some(SemanticRole::Store)
         );
+    }
+}
+
+#[cfg(test)]
+mod version_history_tests {
+    use super::*;
+
+    fn bookmark(id: &str, name: &str) -> ViewportBookmark {
+        ViewportBookmark {
+            id: id.to_string(),
+            name: name.to_string(),
+            viewport: Viewport {
+                x: 1.0,
+                y: 2.0,
+                zoom: 1.5,
+            },
+        }
+    }
+
+    fn frame(id: &str, title: &str) -> PresentationFrame {
+        PresentationFrame {
+            id: id.to_string(),
+            title: title.to_string(),
+            notes: String::new(),
+            viewport: Some(Viewport::default()),
+            target_node: Some("a".into()),
+            reveal_nodes: vec!["a".into()],
+            progressive: false,
+            journey_edges: vec!["e1".into()],
+        }
+    }
+
+    #[test]
+    fn capture_version_snapshot_sanitizes_labels_builds_canonical_content_and_caps() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 10.0, 20.0).label("Alpha"),
+                FlowNode::new("b", 120.0, 20.0).label("Beta"),
+            ],
+            vec![FlowEdge::new("e1", "a", "b").label("link")],
+        );
+        state.nodes[0].selected = true;
+        state.nodes[0].dragging = true;
+        state.nodes[0].measured_width = Some(gpui::px(200.0));
+        state.nodes[0].measured_height = Some(gpui::px(100.0));
+        state.nodes[1].measured_width = Some(gpui::px(160.0));
+        state.nodes[1].measured_height = Some(gpui::px(60.0));
+        state.edges[0].selected = true;
+        state.paper = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        state.style = VisualStyle::Pencil;
+        state.design_system = DesignSystem {
+            name: "Named".to_string(),
+            ..DesignSystem::default()
+        };
+        state.bookmarks.push(bookmark("bm-1", "Overview"));
+        state
+            .expanded_trunks
+            .push("trunk::a::right::left".to_string());
+        state.layout_constraints.push(LayoutConstraint::new(
+            "lc-1",
+            "a",
+            "b",
+            ConstraintKind::LeftOf,
+        ));
+        state.presentation_frames.push(frame("slide-1", "Intro"));
+        state.components.push(ComponentDef::from_node(
+            "comp-1".to_string(),
+            "Card".to_string(),
+            &FlowNode::new("c", 0.0, 0.0),
+        ));
+
+        let built = state.build_version_snapshot("raw-id", "Raw Label", SnapshotTrigger::Auto, 42);
+        assert_eq!(built.id, "raw-id");
+        assert_eq!(built.label, "Raw Label");
+        assert_eq!(built.trigger, SnapshotTrigger::Auto);
+        assert_eq!(built.created_at, 42);
+        assert_eq!(built.paper, Some(state.paper));
+        assert_eq!(built.style, VisualStyle::Pencil);
+        assert_eq!(built.design_system, state.design_system);
+        assert_eq!(built.bookmarks, state.bookmarks);
+        assert_eq!(built.expanded_trunks, state.expanded_trunks);
+        assert_eq!(built.layout_constraints, state.layout_constraints);
+        assert_eq!(built.presentation_frames, state.presentation_frames);
+        assert_eq!(built.components, state.components);
+        let node_a = built.nodes.iter().find(|node| node.id == "a").unwrap();
+        assert!(!node_a.selected && !node_a.dragging);
+        assert_eq!(node_a.width, Some(200.0));
+        assert_eq!(node_a.height, Some(100.0));
+        assert!(node_a.measured_width.is_none());
+        assert!(node_a.measured_height.is_none());
+        assert!(!built.edges[0].selected);
+
+        let mut default_state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let default_built =
+            default_state.build_version_snapshot("snap-x", "Label", SnapshotTrigger::Checkpoint, 0);
+        assert!(default_built.paper.is_none());
+
+        let first = default_state.capture_version_snapshot("   ", SnapshotTrigger::Checkpoint, 1);
+        assert_eq!(first.id, "snap-1");
+        assert_eq!(first.label, "Checkpoint 1");
+        let second = default_state.capture_version_snapshot(
+            "bad
+label	",
+            SnapshotTrigger::Save,
+            2,
+        );
+        assert_eq!(second.id, "snap-2");
+        assert_eq!(second.label, "badlabel");
+        let long = "x".repeat(MAX_SNAPSHOT_LABEL_LEN + 20);
+        let third = default_state.capture_version_snapshot(long, SnapshotTrigger::Auto, 3);
+        assert_eq!(third.id, "snap-3");
+        assert_eq!(third.label.chars().count(), MAX_SNAPSHOT_LABEL_LEN);
+        assert!(is_valid_snapshot_label(&third.label));
+        let auto = default_state.capture_version_snapshot("   \n ", SnapshotTrigger::Auto, 4);
+        assert_eq!(auto.label, "Auto snapshot");
+        let save = default_state.capture_version_snapshot("", SnapshotTrigger::Save, 5);
+        assert_eq!(save.label, "Saved");
+        assert_eq!(default_state.version_snapshots.len(), 5);
+        assert!(
+            default_state
+                .version_snapshots
+                .iter()
+                .all(|snapshot| snapshot.is_valid())
+        );
+    }
+
+    #[test]
+    fn capture_prunes_oldest_non_checkpoint_before_checkpoints_and_caps_at_40() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let mut created = Vec::new();
+        for index in 0..MAX_VERSION_SNAPSHOTS {
+            let trigger = if index == 1 {
+                SnapshotTrigger::Save
+            } else {
+                SnapshotTrigger::Checkpoint
+            };
+            created.push(
+                state
+                    .capture_version_snapshot(format!("Snap {index}"), trigger, index as u64)
+                    .id,
+            );
+        }
+        assert_eq!(state.version_snapshots.len(), MAX_VERSION_SNAPSHOTS);
+        let overflow = state.capture_version_snapshot("Overflow", SnapshotTrigger::Auto, 100);
+        assert_eq!(state.version_snapshots.len(), MAX_VERSION_SNAPSHOTS);
+        assert!(
+            !state
+                .version_snapshots
+                .iter()
+                .any(|snapshot| snapshot.id == created[1]),
+            "oldest non-checkpoint should be pruned first"
+        );
+        assert!(
+            state
+                .version_snapshots
+                .iter()
+                .any(|snapshot| snapshot.id == created[0]),
+            "oldest checkpoint should survive while a non-checkpoint exists"
+        );
+        assert_eq!(state.version_snapshots.last().unwrap().id, overflow.id);
+        assert_eq!(state.version_snapshots.last().unwrap().label, "Overflow");
+
+        let mut all_checkpoints = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let mut ids = Vec::new();
+        for index in 0..MAX_VERSION_SNAPSHOTS {
+            ids.push(
+                all_checkpoints
+                    .capture_version_snapshot(
+                        format!("Cp {index}"),
+                        SnapshotTrigger::Checkpoint,
+                        index as u64,
+                    )
+                    .id,
+            );
+        }
+        let overflow =
+            all_checkpoints.capture_version_snapshot("One more", SnapshotTrigger::Checkpoint, 999);
+        assert_eq!(
+            all_checkpoints.version_snapshots.len(),
+            MAX_VERSION_SNAPSHOTS
+        );
+        assert!(
+            !all_checkpoints
+                .version_snapshots
+                .iter()
+                .any(|snapshot| snapshot.id == ids[0])
+        );
+        assert_eq!(
+            all_checkpoints.version_snapshots.last().unwrap().id,
+            overflow.id
+        );
+    }
+
+    #[test]
+    fn record_save_snapshot_skips_empty_and_deduplicates_last_content() {
+        let mut empty = FlowState::new(vec![], vec![]);
+        assert!(empty.record_save_snapshot("Saved", 1).is_none());
+        assert!(empty.version_snapshots.is_empty());
+
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let first = state.record_save_snapshot("First save", 10).unwrap();
+        assert_eq!(first.id, "snap-1");
+        assert_eq!(first.trigger, SnapshotTrigger::Save);
+        assert_eq!(state.version_snapshots.len(), 1);
+        state.nodes[0].selected = true;
+        state.nodes[0].dragging = true;
+        assert!(state.record_save_snapshot("Ignored", 11).is_none());
+        state.nodes[0].label = "Changed".into();
+        let second = state.record_save_snapshot("Second save", 12).unwrap();
+        assert_ne!(second.id, first.id);
+        assert_eq!(state.version_snapshots.len(), 2);
+        state.paper = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        let third = state.record_save_snapshot("Paper", 13).unwrap();
+        assert_eq!(third.paper, Some(state.paper));
+        state.style = VisualStyle::Pencil;
+        assert!(state.record_save_snapshot("Style", 14).is_some());
+        state.design_system = DesignSystem {
+            name: "Named".to_string(),
+            ..DesignSystem::default()
+        };
+        assert!(state.record_save_snapshot("Design", 15).is_some());
+
+        let mut checkpoint_state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let checkpoint =
+            checkpoint_state.capture_version_snapshot("CP", SnapshotTrigger::Checkpoint, 1);
+        assert!(checkpoint_state.record_save_snapshot("Skip", 2).is_none());
+        assert_eq!(checkpoint_state.version_snapshots.len(), 1);
+        assert!(checkpoint_state.version_snapshots[0].content_matches(&checkpoint));
+    }
+
+    #[test]
+    fn rename_delete_and_set_version_snapshots() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let first = state.capture_version_snapshot("One", SnapshotTrigger::Checkpoint, 1);
+        let second = state.capture_version_snapshot("Two", SnapshotTrigger::Save, 2);
+        assert!(state.rename_version_snapshot(&first.id, "  Renamed  "));
+        assert_eq!(state.version_snapshots[0].label, "Renamed");
+        assert!(!state.rename_version_snapshot(&first.id, "Renamed"));
+        assert!(!state.rename_version_snapshot("missing", "Valid"));
+        assert!(!state.rename_version_snapshot(&first.id, "   "));
+        assert!(!state.rename_version_snapshot(
+            &first.id,
+            "bad
+label"
+        ));
+        assert!(!state.rename_version_snapshot(&first.id, &"x".repeat(MAX_SNAPSHOT_LABEL_LEN + 1)));
+        assert!(state.delete_version_snapshot(&first.id));
+        assert_eq!(state.version_snapshots.len(), 1);
+        assert!(!state.delete_version_snapshot(&first.id));
+        let replacement = vec![second];
+        state.set_version_snapshots(replacement.clone());
+        assert_eq!(state.version_snapshots, replacement);
+    }
+
+    #[test]
+    fn diff_against_snapshot_reports_deleted_modified_added_and_style_changes() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0)
+                    .label(
+                        "**Alpha**
+Details",
+                    )
+                    .node_type("service")
+                    .size(160.0, 60.0),
+                FlowNode::new("b", 200.0, 0.0)
+                    .label("**Beta**")
+                    .size(160.0, 60.0),
+                FlowNode::new("c", 400.0, 0.0)
+                    .label("Gamma")
+                    .size(160.0, 60.0),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b").edge_type(EdgeType::Straight),
+                FlowEdge::new("e2", "b", "c")
+                    .edge_type(EdgeType::Straight)
+                    .label("old"),
+                FlowEdge::new("e4", "c", "b").edge_type(EdgeType::Straight),
+            ],
+        );
+        let snapshot = state.capture_version_snapshot("Baseline", SnapshotTrigger::Checkpoint, 10);
+        assert!(snapshot.is_valid());
+        let clean = state.diff_snapshot(&snapshot.id).unwrap();
+        assert!(!clean.has_changes());
+        assert_eq!(clean.unchanged_nodes, 3);
+        assert!(clean.nodes.is_empty());
+        assert!(clean.edges.is_empty());
+        assert!(state.diff_snapshot("missing").is_none());
+
+        state.nodes.retain(|node| node.id != "a");
+        let b = state.nodes.iter_mut().find(|node| node.id == "b").unwrap();
+        b.label = "**Beta 2**".into();
+        b.position.x += 50.0;
+        b.semantic_role = Some(SemanticRole::Risk);
+        state
+            .nodes
+            .push(FlowNode::new("d", 600.0, 100.0).label("Delta"));
+        state.edges.retain(|edge| edge.id != "e1");
+        let e2 = state.edges.iter_mut().find(|edge| edge.id == "e2").unwrap();
+        e2.label = Some("new".into());
+        e2.color = Some(0x123456);
+        state
+            .edges
+            .push(FlowEdge::new("e3", "c", "d").label("Added link"));
+        state.style = VisualStyle::Pencil;
+        state.paper = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        state.design_system = DesignSystem {
+            name: "Named".to_string(),
+            ..DesignSystem::default()
+        };
+
+        let diff = state.diff_against_snapshot(&snapshot);
+        assert!(diff.has_changes());
+        assert_eq!(diff.snapshot_id, snapshot.id);
+        assert_eq!(diff.deleted_nodes, 1);
+        assert_eq!(diff.modified_nodes, 1);
+        assert_eq!(diff.added_nodes, 1);
+        assert_eq!(diff.unchanged_nodes, 1);
+        assert_eq!(diff.deleted_edges, 1);
+        assert_eq!(diff.modified_edges, 1);
+        assert_eq!(diff.added_edges, 1);
+        assert!(diff.style_changed);
+        assert!(diff.paper_changed);
+        assert!(diff.design_system_changed);
+
+        let node_order: Vec<(&str, DiffStatus)> = diff
+            .nodes
+            .iter()
+            .map(|node| (node.id.as_str(), node.status))
+            .collect();
+        assert_eq!(
+            node_order,
+            vec![
+                ("a", DiffStatus::Deleted),
+                ("b", DiffStatus::Modified),
+                ("d", DiffStatus::Added),
+            ]
+        );
+        let deleted = &diff.nodes[0];
+        assert_eq!(deleted.label, "Alpha");
+        assert_eq!(deleted.node_type, "service");
+        assert_eq!(deleted.summary, "Deleted since snapshot");
+        assert_eq!(deleted.connected_edges, 1);
+        let modified = &diff.nodes[1];
+        assert_eq!(modified.label, "Beta 2");
+        assert_eq!(modified.summary, "Renamed, Moved, Role changed");
+        let added = &diff.nodes[2];
+        assert_eq!(added.label, "Delta");
+        assert_eq!(added.summary, "Added since snapshot");
+
+        let edge_order: Vec<(&str, DiffStatus)> = diff
+            .edges
+            .iter()
+            .map(|edge| (edge.id.as_str(), edge.status))
+            .collect();
+        assert_eq!(
+            edge_order,
+            vec![
+                ("e1", DiffStatus::Deleted),
+                ("e2", DiffStatus::Modified),
+                ("e3", DiffStatus::Added),
+            ]
+        );
+        assert_eq!(diff.edges[0].summary, "Deleted since snapshot");
+        assert_eq!(diff.edges[0].label, "a → b");
+        assert_eq!(diff.edges[1].summary, "Relabeled, Restyled");
+        assert_eq!(diff.edges[1].source, "b");
+        assert_eq!(diff.edges[1].target, "c");
+        assert_eq!(diff.edges[1].label, "new");
+        assert_eq!(diff.edges[2].summary, "Added since snapshot");
+        assert_eq!(diff.edges[2].label, "Added link");
+    }
+
+    #[test]
+    fn restore_version_snapshot_restores_document_with_single_undo_and_preserves_snapshots() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 10.0, 20.0)
+                    .label("Alpha")
+                    .semantic_role(SemanticRole::Service)
+                    .size(160.0, 60.0),
+                FlowNode::new("b", 200.0, 20.0)
+                    .label("Beta")
+                    .size(160.0, 60.0),
+            ],
+            vec![FlowEdge::new("e1", "a", "b").label("link")],
+        );
+        state.paper = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        state.style = VisualStyle::Pencil;
+        state.design_system = DesignSystem {
+            name: "House".to_string(),
+            ..DesignSystem::default()
+        };
+        state.bookmarks.push(bookmark("bm-1", "Overview"));
+        state.expanded_trunks.push("trunk::x".to_string());
+        state.layout_constraints.push(LayoutConstraint::new(
+            "lc-1",
+            "a",
+            "b",
+            ConstraintKind::LeftOf,
+        ));
+        state.presentation_frames.push(frame("slide-1", "Intro"));
+        state.components.push(ComponentDef::from_node(
+            "comp-1".to_string(),
+            "Card".to_string(),
+            &FlowNode::new("c", 0.0, 0.0),
+        ));
+        let original =
+            state.capture_version_snapshot("Checkpoint", SnapshotTrigger::Checkpoint, 100);
+        assert!(original.is_valid());
+
+        let mut invalid = original.clone();
+        invalid.id = "bad id".to_string();
+        assert!(!state.apply_raw_snapshot(&invalid));
+        assert_eq!(state.undo_depth(), 0);
+
+        state.set_version_diff(VersionDiffOverlay {
+            active: true,
+            snapshot_id: Some(original.id.clone()),
+            ..VersionDiffOverlay::default()
+        });
+        state.nodes.retain(|node| node.id != "a");
+        state.nodes[0].label = "Beta changed".into();
+        state
+            .nodes
+            .push(FlowNode::new("c-live", 500.0, 0.0).label("Live only"));
+        state.edges[0].label = Some("changed".into());
+        state.paper = Paper::default();
+        state.style = VisualStyle::Clean;
+        state.design_system = DesignSystem::default();
+        state.bookmarks.clear();
+        state.expanded_trunks.clear();
+        state.layout_constraints.clear();
+        state.presentation_frames.clear();
+        state.components.clear();
+
+        assert!(state.restore_version_snapshot(&original.id));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.version_diff, VersionDiffOverlay::default());
+        assert_eq!(
+            state.paper,
+            Paper {
+                pattern: PaperPattern::Dots,
+                tone: PaperTone::Warm
+            }
+        );
+        assert_eq!(state.style, VisualStyle::Pencil);
+        assert_eq!(state.design_system.name, "House");
+        assert_eq!(state.bookmarks.len(), 1);
+        assert_eq!(state.expanded_trunks, vec!["trunk::x".to_string()]);
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert_eq!(state.presentation_frames.len(), 1);
+        assert_eq!(state.components.len(), 1);
+        assert_eq!(state.nodes.len(), 2);
+        assert_eq!(state.edges.len(), 1);
+        let current = state.build_version_snapshot("", "", SnapshotTrigger::Checkpoint, 0);
+        assert!(current.content_matches(&original));
+        assert!(!state.restore_version_snapshot(&original.id));
+        assert!(!state.restore_version_snapshot("missing"));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(state.undo());
+        assert_eq!(state.nodes.len(), 2);
+        assert!(state.nodes.iter().any(|node| node.id == "c-live"));
+        assert_eq!(
+            state
+                .nodes
+                .iter()
+                .find(|node| node.id == "b")
+                .unwrap()
+                .label,
+            "Beta changed"
+        );
+        assert_eq!(state.edges[0].label.as_deref(), Some("changed"));
+        assert!(
+            state
+                .version_snapshots
+                .iter()
+                .any(|snapshot| snapshot.id == original.id)
+        );
+        assert_eq!(state.version_diff, VersionDiffOverlay::default());
+
+        assert!(state.redo());
+        let current = state.build_version_snapshot("", "", SnapshotTrigger::Checkpoint, 0);
+        assert!(current.content_matches(&original));
+        assert!(
+            state
+                .version_snapshots
+                .iter()
+                .any(|snapshot| snapshot.id == original.id)
+        );
+
+        let extra = state.capture_version_snapshot("Extra", SnapshotTrigger::Save, 101);
+        assert!(
+            state
+                .version_snapshots
+                .iter()
+                .any(|snapshot| snapshot.id == extra.id)
+        );
+        state.set_version_diff(VersionDiffOverlay {
+            active: true,
+            snapshot_id: Some(extra.id.clone()),
+            ..VersionDiffOverlay::default()
+        });
+        state.open_document(
+            vec![FlowNode::new("x", 0.0, 0.0)],
+            vec![],
+            Viewport::default(),
+        );
+        assert!(state.version_snapshots.is_empty());
+        assert_eq!(state.version_diff, VersionDiffOverlay::default());
+        assert_eq!(state.undo_depth(), 0);
+    }
+
+    #[test]
+    fn recover_deleted_node_restores_edges_parents_components_and_undoes_once() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("frame", 0.0, 0.0)
+                    .node_type("Boundary")
+                    .z_index(-1),
+                FlowNode::new("keepframe", 0.0, 400.0)
+                    .node_type("Boundary")
+                    .z_index(-1),
+                FlowNode::new("a", 100.0, 100.0)
+                    .label("Alpha")
+                    .parent("frame")
+                    .handles(vec![HandleDef::source(HandlePosition::Right).id("out")])
+                    .size(160.0, 60.0),
+                FlowNode::new("b", 400.0, 100.0)
+                    .label("Beta")
+                    .handles(vec![HandleDef::target(HandlePosition::Left).id("in")])
+                    .size(160.0, 60.0),
+                FlowNode::new("child", 700.0, 100.0)
+                    .label("Child")
+                    .parent("keepframe"),
+                FlowNode::new("gone", 700.0, 300.0).label("Gone"),
+                FlowNode::new("u", 900.0, 100.0)
+                    .label("Unresolved")
+                    .component_id("missing-comp"),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b")
+                    .source_handle("out")
+                    .target_handle("in"),
+                FlowEdge::new("e2", "b", "a").target_handle("out"),
+                FlowEdge::new("e3", "a", "gone").source_handle("out"),
+            ],
+        );
+        let component = state
+            .create_component_from_node(&"a".into(), Some("Alpha Card"))
+            .unwrap();
+        assert_eq!(component, "comp-1");
+        let snapshot = state.capture_version_snapshot("Before", SnapshotTrigger::Checkpoint, 1);
+        assert!(snapshot.is_valid());
+        assert_eq!(state.components.len(), 1);
+        let baseline = state.undo_depth();
+
+        state
+            .nodes
+            .retain(|node| !matches!(node.id.as_str(), "frame" | "a" | "gone" | "u" | "child"));
+        state.edges.retain(|edge| edge.id == "e2");
+        state.components.clear();
+        state.nodes[0].selected = true;
+        state.set_version_diff(VersionDiffOverlay {
+            active: true,
+            snapshot_id: Some(snapshot.id.clone()),
+            ..VersionDiffOverlay::default()
+        });
+
+        let outcome = state
+            .recover_node_from_snapshot(&snapshot.id, &"a".into())
+            .expect("deleted node should recover");
+        assert_eq!(outcome.recovered_nodes, vec![NodeId::from("a")]);
+        assert_eq!(outcome.recovered_edges, vec![EdgeId::from("e1")]);
+        assert_eq!(state.version_diff, VersionDiffOverlay::default());
+        assert_eq!(state.components.len(), 1);
+        assert!(state.components[0].is_valid());
+        assert_eq!(state.components[0].id, "comp-1");
+        let recovered_a = state.get_node(&"a".into()).unwrap();
+        assert_eq!(recovered_a.label, "Alpha");
+        assert!(recovered_a.selected);
+        assert!(!recovered_a.dragging);
+        assert!(!recovered_a.hidden);
+        assert_eq!(
+            recovered_a.parent_id, None,
+            "missing boundary parent cleared"
+        );
+        assert_eq!(recovered_a.component_id.as_deref(), Some("comp-1"));
+        assert!(!state.get_node(&"b".into()).unwrap().selected);
+        assert!(state.edges.iter().any(|edge| edge.id == "e2"));
+        let e1 = state.edges.iter().find(|edge| edge.id == "e1").unwrap();
+        assert!(!e1.selected);
+        assert_eq!(e1.source_handle.as_deref(), Some("out"));
+        assert_eq!(e1.target_handle.as_deref(), Some("in"));
+        assert!(!state.edges.iter().any(|edge| edge.id == "e3"));
+        assert_eq!(state.edges.len(), 2);
+        assert_eq!(state.undo_depth(), baseline + 1);
+
+        assert!(state.undo());
+        assert!(state.get_node(&"a".into()).is_none());
+        assert!(state.components.is_empty());
+        assert!(!state.edges.iter().any(|edge| edge.id == "e1"));
+        assert!(state.edges.iter().any(|edge| edge.id == "e2"));
+        assert_eq!(state.undo_depth(), baseline);
+        assert!(state.version_snapshots.iter().any(|s| s.id == snapshot.id));
+
+        let child = state
+            .recover_node_from_snapshot(&snapshot.id, &"child".into())
+            .expect("child should recover");
+        assert_eq!(child.recovered_nodes, vec![NodeId::from("child")]);
+        let recovered_child = state.get_node(&"child".into()).unwrap();
+        assert_eq!(recovered_child.parent_id.as_deref(), Some("keepframe"));
+        assert!(recovered_child.selected);
+        assert!(state.undo());
+
+        let unresolved = state
+            .recover_node_from_snapshot(&snapshot.id, &"u".into())
+            .expect("unresolved component node should still recover");
+        assert_eq!(unresolved.recovered_nodes, vec![NodeId::from("u")]);
+        let recovered_u = state.get_node(&"u".into()).unwrap();
+        assert_eq!(recovered_u.component_id, None);
+        assert!(recovered_u.component_overrides.is_empty());
+        assert!(state.undo());
+
+        let boundary = state
+            .recover_node_from_snapshot(&snapshot.id, &"frame".into())
+            .expect("boundary should recover");
+        assert_eq!(boundary.recovered_nodes, vec![NodeId::from("frame")]);
+        let recovered_frame = state.get_node(&"frame".into()).unwrap();
+        assert_eq!(recovered_frame.z_index, -1);
+        assert_eq!(recovered_frame.parent_id, None);
+    }
+
+    #[test]
+    fn recover_modified_node_reverts_only_that_node_and_undoes_once() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 10.0, 10.0)
+                    .label("Alpha")
+                    .fill_color(0x112233)
+                    .handles(vec![HandleDef::source(HandlePosition::Right).id("out")])
+                    .size(160.0, 60.0),
+                FlowNode::new("b", 300.0, 10.0).label("Beta"),
+            ],
+            vec![FlowEdge::new("e1", "a", "b").source_handle("out")],
+        );
+        let snapshot = state.capture_version_snapshot("Baseline", SnapshotTrigger::Checkpoint, 1);
+        assert!(snapshot.is_valid());
+        let baseline = state.undo_depth();
+
+        {
+            let a = state.nodes.iter_mut().find(|node| node.id == "a").unwrap();
+            a.label = "Alpha changed".into();
+            a.position = FlowPoint::new(90.0, 120.0);
+            a.fill_color = Some(0xabcdef);
+            a.handles = vec![HandleDef::source(HandlePosition::Top).id("other")];
+        }
+        state.edges[0].source_handle = Some("missing".into());
+        {
+            let b = state.nodes.iter_mut().find(|node| node.id == "b").unwrap();
+            b.label = "Beta live edit".into();
+            b.position = FlowPoint::new(555.0, 66.0);
+        }
+        state
+            .nodes
+            .push(FlowNode::new("c", 800.0, 10.0).label("Live only"));
+        state.set_version_diff(VersionDiffOverlay::from_diff(
+            &state.diff_against_snapshot(&snapshot),
+        ));
+        assert!(state.version_diff.active);
+
+        let outcome = state
+            .recover_node_from_snapshot(&snapshot.id, &"a".into())
+            .expect("modified node should recover");
+        assert_eq!(outcome.recovered_nodes, vec![NodeId::from("a")]);
+        assert!(outcome.recovered_edges.is_empty());
+        assert_eq!(state.version_diff, VersionDiffOverlay::default());
+        let a = state.get_node(&"a".into()).unwrap();
+        assert_eq!(a.label, "Alpha");
+        assert_eq!(a.position, FlowPoint::new(10.0, 10.0));
+        assert_eq!(a.fill_color, Some(0x112233));
+        assert!(a.selected);
+        assert!(!a.dragging);
+        assert!(!a.hidden);
+        assert_eq!(a.handles, snapshot.nodes[0].handles);
+        let b = state.get_node(&"b".into()).unwrap();
+        assert_eq!(b.label, "Beta live edit");
+        assert_eq!(b.position, FlowPoint::new(555.0, 66.0));
+        assert!(state.get_node(&"c".into()).is_some());
+        assert_eq!(state.edges.len(), 1);
+        assert_eq!(state.edges[0].source_handle, None);
+        assert!(!state.edges[0].selected);
+        assert_eq!(state.undo_depth(), baseline + 1);
+
+        assert!(state.undo());
+        let a = state.get_node(&"a".into()).unwrap();
+        assert_eq!(a.label, "Alpha changed");
+        assert_eq!(a.fill_color, Some(0xabcdef));
+        assert_eq!(state.edges[0].source_handle.as_deref(), Some("missing"));
+        assert_eq!(state.get_node(&"b".into()).unwrap().label, "Beta live edit");
+        assert!(state.get_node(&"c".into()).is_some());
+    }
+
+    #[test]
+    fn recover_deleted_edge_restores_missing_endpoint_sanitizes_handles_and_undoes_once() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0)
+                    .label("Alpha")
+                    .handles(vec![HandleDef::source(HandlePosition::Right).id("out")])
+                    .size(160.0, 60.0),
+                FlowNode::new("b", 300.0, 0.0)
+                    .label("Beta")
+                    .handles(vec![HandleDef::target(HandlePosition::Left).id("in")])
+                    .size(160.0, 60.0),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b")
+                    .source_handle("out")
+                    .target_handle("in")
+                    .label("link"),
+            ],
+        );
+        let snapshot = state.capture_version_snapshot("Before", SnapshotTrigger::Checkpoint, 1);
+        assert!(snapshot.is_valid());
+        let baseline = state.undo_depth();
+
+        state.edges.clear();
+        state.nodes.retain(|node| node.id != "a");
+        let b = state.nodes.iter_mut().find(|node| node.id == "b").unwrap();
+        b.handles = vec![HandleDef::target(HandlePosition::Top).id("renamed")];
+        b.label = "Beta live edit".into();
+        state.set_version_diff(VersionDiffOverlay {
+            active: true,
+            snapshot_id: Some(snapshot.id.clone()),
+            ..VersionDiffOverlay::default()
+        });
+
+        let outcome = state
+            .recover_edge_from_snapshot(&snapshot.id, &"e1".into())
+            .expect("deleted edge should recover");
+        assert_eq!(outcome.recovered_edges, vec![EdgeId::from("e1")]);
+        assert_eq!(outcome.recovered_nodes, vec![NodeId::from("a")]);
+        assert_eq!(state.version_diff, VersionDiffOverlay::default());
+        let recovered_a = state.get_node(&"a".into()).unwrap();
+        assert_eq!(recovered_a.label, "Alpha");
+        assert!(!recovered_a.selected);
+        assert!(!recovered_a.dragging);
+        assert!(!recovered_a.hidden);
+        assert_eq!(state.edges.len(), 1);
+        let edge = &state.edges[0];
+        assert_eq!(edge.id, "e1");
+        assert!(edge.selected);
+        assert_eq!(edge.source_handle.as_deref(), Some("out"));
+        assert_eq!(edge.target_handle, None);
+        assert_eq!(edge.label.as_deref(), Some("link"));
+        let b = state.get_node(&"b".into()).unwrap();
+        assert_eq!(b.label, "Beta live edit");
+        assert_eq!(b.handles.len(), 1);
+        assert!(!b.selected);
+        assert_eq!(state.undo_depth(), baseline + 1);
+
+        assert!(state.undo());
+        assert!(state.edges.is_empty());
+        assert!(state.get_node(&"a".into()).is_none());
+        assert_eq!(state.get_node(&"b".into()).unwrap().label, "Beta live edit");
+        assert!(state.redo());
+        assert_eq!(state.edges.len(), 1);
+        assert!(state.get_node(&"a".into()).is_some());
+        assert!(state.edges[0].selected);
+    }
+
+    #[test]
+    fn non_interactive_state_rejects_restore_apply_and_recover() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).label("Alpha"),
+                FlowNode::new("b", 200.0, 0.0).label("Beta"),
+            ],
+            vec![FlowEdge::new("e1", "a", "b")],
+        );
+        let snapshot = state.capture_version_snapshot("Before", SnapshotTrigger::Checkpoint, 1);
+        assert!(snapshot.is_valid());
+        state.interactive = false;
+        state.nodes[0].label = "Changed".into();
+        let depth = state.undo_depth();
+        assert!(!state.apply_raw_snapshot(&snapshot));
+        assert!(!state.restore_version_snapshot(&snapshot.id));
+        assert!(
+            state
+                .recover_node_from_snapshot(&snapshot.id, &"b".into())
+                .is_none()
+        );
+        assert!(
+            state
+                .recover_node_from_snapshot(&snapshot.id, &"missing".into())
+                .is_none()
+        );
+        assert!(
+            state
+                .recover_edge_from_snapshot(&snapshot.id, &"e1".into())
+                .is_none()
+        );
+        assert_eq!(state.undo_depth(), depth);
+        assert_eq!(state.nodes[0].label, "Changed");
+        assert_eq!(state.nodes.len(), 2);
+        assert_eq!(state.edges.len(), 1);
     }
 }

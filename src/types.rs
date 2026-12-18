@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use gpui::{Pixels, SharedString};
 use serde::{Deserialize, Serialize};
@@ -441,8 +441,8 @@ impl VisualStyle {
             .find(|style| style.id().eq_ignore_ascii_case(id))
     }
 
-    pub fn is_default(self) -> bool {
-        matches!(self, Self::Clean)
+    pub fn is_default(&self) -> bool {
+        *self == Self::Clean
     }
 
     pub fn is_hand_drawn(self) -> bool {
@@ -2954,6 +2954,336 @@ pub struct ViewportTransition {
     pub to: Viewport,
     pub started_at: std::time::Instant,
     pub duration_ms: u64,
+}
+
+/// Maximum number of saved version snapshots retained for a document.
+pub const MAX_VERSION_SNAPSHOTS: usize = 40;
+/// Maximum accepted byte length of a version snapshot identifier.
+pub const MAX_SNAPSHOT_ID_LEN: usize = 64;
+/// Maximum accepted character length of a version snapshot label.
+pub const MAX_SNAPSHOT_LABEL_LEN: usize = 80;
+/// Maximum number of nodes stored inside one version snapshot.
+pub const MAX_SNAPSHOT_NODES: usize = 2000;
+/// Maximum number of edges stored inside one version snapshot.
+pub const MAX_SNAPSHOT_EDGES: usize = 5000;
+
+/// Whether `id` is a bounded snapshot identifier using only ASCII
+/// alphanumerics, hyphens, and underscores.
+pub fn is_valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_SNAPSHOT_ID_LEN
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Whether `label` is a trimmed, non-empty snapshot label without control characters.
+pub fn is_valid_snapshot_label(label: &str) -> bool {
+    !label.is_empty()
+        && label == label.trim()
+        && label.chars().count() <= MAX_SNAPSHOT_LABEL_LEN
+        && !label.chars().any(char::is_control)
+}
+
+/// Why a version snapshot was captured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SnapshotTrigger {
+    #[default]
+    Checkpoint,
+    Save,
+    Auto,
+}
+
+impl SnapshotTrigger {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checkpoint => "Checkpoint",
+            Self::Save => "Saved",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+/// Persisted point-in-time copy of a flow document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VersionSnapshot {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub trigger: SnapshotTrigger,
+    #[serde(default)]
+    pub nodes: Vec<FlowNode>,
+    #[serde(default)]
+    pub edges: Vec<FlowEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<Paper>,
+    #[serde(default, skip_serializing_if = "VisualStyle::is_default")]
+    pub style: VisualStyle,
+    #[serde(default, skip_serializing_if = "DesignSystem::is_default")]
+    pub design_system: DesignSystem,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bookmarks: Vec<ViewportBookmark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expanded_trunks: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout_constraints: Vec<LayoutConstraint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub presentation_frames: Vec<PresentationFrame>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentDef>,
+}
+
+impl VersionSnapshot {
+    fn normalized_node(node: &FlowNode) -> FlowNode {
+        let mut node = node.clone();
+        node.selected = false;
+        node.dragging = false;
+        node.measured_width = None;
+        node.measured_height = None;
+        node
+    }
+
+    fn normalized_edge(edge: &FlowEdge) -> FlowEdge {
+        let mut edge = edge.clone();
+        edge.selected = false;
+        edge
+    }
+
+    /// Whether every stored field, reference, and identifier is structurally valid.
+    pub fn is_valid(&self) -> bool {
+        if !is_valid_snapshot_id(&self.id) || !is_valid_snapshot_label(&self.label) {
+            return false;
+        }
+        if self.nodes.len() > MAX_SNAPSHOT_NODES || self.edges.len() > MAX_SNAPSHOT_EDGES {
+            return false;
+        }
+        let mut node_ids: HashSet<&str> = HashSet::with_capacity(self.nodes.len());
+        for node in &self.nodes {
+            if node.id.is_empty() || !node_ids.insert(node.id.as_str()) {
+                return false;
+            }
+            if !node.position.x.is_finite() || !node.position.y.is_finite() {
+                return false;
+            }
+            let dimensions = [
+                node.width,
+                node.height,
+                node.min_width,
+                node.min_height,
+                node.max_width,
+                node.max_height,
+            ];
+            if dimensions
+                .into_iter()
+                .flatten()
+                .any(|value| !value.is_finite())
+            {
+                return false;
+            }
+        }
+        let mut edge_ids: HashSet<&str> = HashSet::with_capacity(self.edges.len());
+        for edge in &self.edges {
+            if edge.id.is_empty() || !edge_ids.insert(edge.id.as_str()) {
+                return false;
+            }
+            if !node_ids.contains(edge.source.as_str()) || !node_ids.contains(edge.target.as_str())
+            {
+                return false;
+            }
+        }
+        if !self.design_system.is_valid() {
+            return false;
+        }
+        if self.bookmarks.len() > MAX_BOOKMARKS {
+            return false;
+        }
+        let mut bookmark_ids: HashSet<&str> = HashSet::with_capacity(self.bookmarks.len());
+        if self
+            .bookmarks
+            .iter()
+            .any(|bookmark| !bookmark.is_valid() || !bookmark_ids.insert(bookmark.id.as_str()))
+        {
+            return false;
+        }
+        if self.expanded_trunks.len() > MAX_EXPANDED_TRUNKS
+            || self
+                .expanded_trunks
+                .iter()
+                .any(|trunk_id| !is_valid_trunk_id(trunk_id))
+        {
+            return false;
+        }
+        if self.layout_constraints.len() > MAX_LAYOUT_CONSTRAINTS
+            || self
+                .layout_constraints
+                .iter()
+                .any(|constraint| !constraint.is_valid())
+        {
+            return false;
+        }
+        if self.presentation_frames.len() > MAX_PRESENTATION_FRAMES {
+            return false;
+        }
+        let mut frame_ids: HashSet<&str> = HashSet::with_capacity(self.presentation_frames.len());
+        if self
+            .presentation_frames
+            .iter()
+            .any(|frame| !frame.is_valid() || !frame_ids.insert(frame.id.as_str()))
+        {
+            return false;
+        }
+        if self.components.len() > MAX_COMPONENTS {
+            return false;
+        }
+        let mut component_ids: HashSet<&str> = HashSet::with_capacity(self.components.len());
+        !self
+            .components
+            .iter()
+            .any(|component| !component.is_valid() || !component_ids.insert(component.id.as_str()))
+    }
+
+    /// Compare document contents while ignoring metadata, selection, drag, and measurement.
+    pub fn content_matches(&self, other: &Self) -> bool {
+        let nodes_match =
+            self.nodes.len() == other.nodes.len()
+                && self.nodes.iter().zip(&other.nodes).all(|(left, right)| {
+                    Self::normalized_node(left) == Self::normalized_node(right)
+                });
+        let edges_match =
+            self.edges.len() == other.edges.len()
+                && self.edges.iter().zip(&other.edges).all(|(left, right)| {
+                    Self::normalized_edge(left) == Self::normalized_edge(right)
+                });
+        nodes_match
+            && edges_match
+            && self.paper == other.paper
+            && self.style == other.style
+            && self.design_system == other.design_system
+            && self.bookmarks == other.bookmarks
+            && self.expanded_trunks == other.expanded_trunks
+            && self.layout_constraints == other.layout_constraints
+            && self.presentation_frames == other.presentation_frames
+            && self.components == other.components
+    }
+}
+
+/// How one element differs between a snapshot and the live graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffStatus {
+    Deleted,
+    Modified,
+    Added,
+    Unchanged,
+}
+
+/// One node row in a snapshot diff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotNodeDiff {
+    pub id: NodeId,
+    pub label: String,
+    pub node_type: String,
+    pub status: DiffStatus,
+    pub summary: String,
+    pub connected_edges: usize,
+}
+
+/// One edge row in a snapshot diff.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotEdgeDiff {
+    pub id: EdgeId,
+    pub source: NodeId,
+    pub target: NodeId,
+    pub label: String,
+    pub status: DiffStatus,
+    pub summary: String,
+}
+
+/// Differences between a saved snapshot and the live document.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SnapshotDiff {
+    pub snapshot_id: String,
+    pub nodes: Vec<SnapshotNodeDiff>,
+    pub edges: Vec<SnapshotEdgeDiff>,
+    pub deleted_nodes: usize,
+    pub modified_nodes: usize,
+    pub added_nodes: usize,
+    pub unchanged_nodes: usize,
+    pub deleted_edges: usize,
+    pub modified_edges: usize,
+    pub added_edges: usize,
+    pub style_changed: bool,
+    pub paper_changed: bool,
+    pub design_system_changed: bool,
+}
+
+impl SnapshotDiff {
+    pub fn has_changes(&self) -> bool {
+        self.deleted_nodes > 0
+            || self.modified_nodes > 0
+            || self.added_nodes > 0
+            || self.deleted_edges > 0
+            || self.modified_edges > 0
+            || self.added_edges > 0
+            || self.style_changed
+            || self.paper_changed
+            || self.design_system_changed
+    }
+}
+
+/// Elements restored by a single-object recovery operation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RecoveryOutcome {
+    pub recovered_nodes: Vec<NodeId>,
+    pub recovered_edges: Vec<EdgeId>,
+}
+
+/// Ephemeral snapshot-diff highlight overlay rendered by the graph and edges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VersionDiffOverlay {
+    pub active: bool,
+    pub snapshot_id: Option<String>,
+    pub node_statuses: HashMap<NodeId, DiffStatus>,
+    pub edge_statuses: HashMap<EdgeId, DiffStatus>,
+    pub focused_node: Option<NodeId>,
+    pub focused_edge: Option<EdgeId>,
+}
+
+impl VersionDiffOverlay {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn from_diff(diff: &SnapshotDiff) -> Self {
+        let mut overlay = Self {
+            active: true,
+            snapshot_id: Some(diff.snapshot_id.clone()),
+            ..Self::default()
+        };
+        for node in &diff.nodes {
+            if node.status != DiffStatus::Unchanged {
+                overlay.node_statuses.insert(node.id.clone(), node.status);
+            }
+        }
+        for edge in &diff.edges {
+            if edge.status != DiffStatus::Unchanged {
+                overlay.edge_statuses.insert(edge.id.clone(), edge.status);
+            }
+        }
+        overlay
+    }
+
+    pub fn status_for_node(&self, id: &NodeId) -> Option<DiffStatus> {
+        self.node_statuses.get(id).copied()
+    }
+
+    pub fn status_for_edge(&self, id: &EdgeId) -> Option<DiffStatus> {
+        self.edge_statuses.get(id).copied()
+    }
 }
 
 #[cfg(test)]
@@ -5497,5 +5827,466 @@ mod layout_constraint_tests {
         let mut target = FlowNode::new("target", 10., 10.);
         def.apply_to_node(&mut target, ComponentOverrides::default());
         assert_eq!(target.semantic_role, Some(SemanticRole::Risk));
+    }
+}
+
+#[cfg(test)]
+mod version_snapshot_tests {
+    use super::*;
+
+    fn valid_snapshot() -> VersionSnapshot {
+        VersionSnapshot {
+            id: "snap-1".to_string(),
+            label: "Checkpoint 1".to_string(),
+            created_at: 10,
+            trigger: SnapshotTrigger::Checkpoint,
+            nodes: vec![FlowNode::new("a", 0.0, 0.0), FlowNode::new("b", 120.0, 0.0)],
+            edges: vec![FlowEdge::new("e1", "a", "b")],
+            paper: None,
+            style: VisualStyle::Clean,
+            design_system: DesignSystem::default(),
+            bookmarks: vec![ViewportBookmark {
+                id: "bm-1".to_string(),
+                name: "Overview".to_string(),
+                viewport: Viewport {
+                    x: 1.0,
+                    y: 2.0,
+                    zoom: 1.0,
+                },
+            }],
+            expanded_trunks: vec!["trunk::a::right::left".to_string()],
+            layout_constraints: vec![LayoutConstraint::new(
+                "lc-1",
+                "a",
+                "b",
+                ConstraintKind::LeftOf,
+            )],
+            presentation_frames: vec![PresentationFrame {
+                id: "slide-1".to_string(),
+                title: "Intro".to_string(),
+                notes: String::new(),
+                viewport: None,
+                target_node: None,
+                reveal_nodes: vec!["a".into()],
+                progressive: false,
+                journey_edges: Vec::new(),
+            }],
+            components: vec![ComponentDef::from_node(
+                "comp-1".to_string(),
+                "Card".to_string(),
+                &FlowNode::new("c", 0.0, 0.0),
+            )],
+        }
+    }
+
+    #[test]
+    fn snapshot_id_and_label_validation_rejects_bad_values() {
+        assert!(is_valid_snapshot_id("snap-1"));
+        assert!(is_valid_snapshot_id("A_b-9"));
+        assert!(is_valid_snapshot_id(&"a".repeat(MAX_SNAPSHOT_ID_LEN)));
+        assert!(!is_valid_snapshot_id(""));
+        assert!(!is_valid_snapshot_id(&"a".repeat(MAX_SNAPSHOT_ID_LEN + 1)));
+        assert!(!is_valid_snapshot_id("snap 1"));
+        assert!(!is_valid_snapshot_id("snap/1"));
+        assert!(!is_valid_snapshot_id(
+            "snap
+1"
+        ));
+        assert!(!is_valid_snapshot_id("snäp"));
+
+        assert!(is_valid_snapshot_label("Checkpoint 1"));
+        assert!(is_valid_snapshot_label(&"x".repeat(MAX_SNAPSHOT_LABEL_LEN)));
+        assert!(!is_valid_snapshot_label(""));
+        assert!(!is_valid_snapshot_label("   "));
+        assert!(!is_valid_snapshot_label(" padded "));
+        assert!(!is_valid_snapshot_label(
+            &"x".repeat(MAX_SNAPSHOT_LABEL_LEN + 1)
+        ));
+        assert!(!is_valid_snapshot_label(
+            "bad
+label"
+        ));
+        assert!(!is_valid_snapshot_label("bad	label"));
+    }
+
+    #[test]
+    fn snapshot_trigger_and_diff_status_serde_labels() {
+        assert_eq!(SnapshotTrigger::default(), SnapshotTrigger::Checkpoint);
+        assert_eq!(SnapshotTrigger::Checkpoint.label(), "Checkpoint");
+        assert_eq!(SnapshotTrigger::Save.label(), "Saved");
+        assert_eq!(SnapshotTrigger::Auto.label(), "Auto");
+        assert_eq!(
+            serde_json::to_string(&SnapshotTrigger::Checkpoint).unwrap(),
+            r#""checkpoint""#
+        );
+        assert_eq!(
+            serde_json::to_string(&SnapshotTrigger::Save).unwrap(),
+            r#""save""#
+        );
+        assert_eq!(
+            serde_json::to_string(&SnapshotTrigger::Auto).unwrap(),
+            r#""auto""#
+        );
+        assert_eq!(
+            serde_json::from_str::<SnapshotTrigger>(r#""save""#).unwrap(),
+            SnapshotTrigger::Save
+        );
+        assert_eq!(
+            serde_json::to_string(&DiffStatus::Deleted).unwrap(),
+            r#""deleted""#
+        );
+        assert_eq!(
+            serde_json::from_str::<DiffStatus>(r#""unchanged""#).unwrap(),
+            DiffStatus::Unchanged
+        );
+    }
+
+    #[test]
+    fn version_snapshot_serde_omits_defaults_round_trips_and_denies_unknown_fields() {
+        let mut minimal = valid_snapshot();
+        minimal.created_at = 0;
+        minimal.trigger = SnapshotTrigger::Checkpoint;
+        minimal.nodes.clear();
+        minimal.edges.clear();
+        minimal.bookmarks.clear();
+        minimal.expanded_trunks.clear();
+        minimal.layout_constraints.clear();
+        minimal.presentation_frames.clear();
+        minimal.components.clear();
+        let json = serde_json::to_string(&minimal).unwrap();
+        assert!(json.contains(r#""trigger":"checkpoint""#));
+        for key in [
+            "paper",
+            "style",
+            "design_system",
+            "bookmarks",
+            "expanded_trunks",
+            "layout_constraints",
+            "presentation_frames",
+            "components",
+        ] {
+            assert!(!json.contains(&format!(r#""{key}""#)), "unexpected {key}");
+        }
+        let decoded: VersionSnapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, minimal);
+        assert!(
+            serde_json::from_str::<VersionSnapshot>(
+                r#"{"id":"snap-1","label":"Checkpoint 1","extra":1}"#
+            )
+            .is_err()
+        );
+
+        let mut populated = valid_snapshot();
+        populated.paper = Some(Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        });
+        populated.style = VisualStyle::Pencil;
+        populated.design_system = DesignSystem {
+            name: "Named".to_string(),
+            ..DesignSystem::default()
+        };
+        let full_json = serde_json::to_string(&populated).unwrap();
+        let full_decoded: VersionSnapshot = serde_json::from_str(&full_json).unwrap();
+        assert_eq!(full_decoded, populated);
+        assert!(full_json.contains(r#""paper""#));
+        assert!(full_json.contains(r#""style":"pencil""#));
+        assert!(full_json.contains(r#""design_system""#));
+        // Default fields deserialize when omitted from partial payloads.
+        let partial: VersionSnapshot =
+            serde_json::from_str(r#"{"id":"snap-2","label":"Minimal"}"#).unwrap();
+        assert_eq!(partial.trigger, SnapshotTrigger::Checkpoint);
+        assert_eq!(partial.created_at, 0);
+        assert!(partial.nodes.is_empty() && partial.edges.is_empty());
+        assert_eq!(partial.style, VisualStyle::Clean);
+        assert!(partial.paper.is_none());
+        assert!(partial.design_system.is_default());
+    }
+
+    #[test]
+    fn version_snapshot_validation_checks_structure_and_limits() {
+        let valid = valid_snapshot();
+        assert!(valid.is_valid());
+
+        let mut candidate = valid.clone();
+        candidate.id = "bad id".to_string();
+        assert!(!candidate.is_valid());
+        candidate.id = "snap-2".to_string();
+        candidate.label = " bad ".to_string();
+        assert!(!candidate.is_valid());
+        candidate.label = "Good".to_string();
+        candidate.nodes.push(FlowNode::new("a", 50.0, 50.0));
+        assert!(!candidate.is_valid(), "duplicate node ids");
+        candidate.nodes.pop();
+        candidate.nodes[0].id = "".into();
+        assert!(!candidate.is_valid(), "empty node id");
+        candidate.nodes[0].id = "a".into();
+        candidate.nodes[0].position.x = f32::NAN;
+        assert!(!candidate.is_valid(), "non-finite node position");
+        candidate.nodes[0].position.x = 0.0;
+        candidate.nodes[0].width = Some(f32::INFINITY);
+        assert!(!candidate.is_valid(), "non-finite node dimensions");
+        candidate.nodes[0].width = None;
+        candidate.edges.push(FlowEdge::new("e1", "a", "b"));
+        assert!(!candidate.is_valid(), "duplicate edge ids");
+        candidate.edges.pop();
+        candidate.edges[0].id = "".into();
+        assert!(!candidate.is_valid(), "empty edge id");
+        candidate.edges[0].id = "e1".into();
+        candidate.edges[0].source = "missing".into();
+        assert!(!candidate.is_valid(), "dangling edge source");
+        candidate.edges[0].source = "a".into();
+        candidate.edges[0].target = "missing".into();
+        assert!(!candidate.is_valid(), "dangling edge target");
+        candidate.edges[0].target = "b".into();
+
+        candidate.design_system.name = "bad
+name"
+            .to_string();
+        assert!(!candidate.is_valid(), "invalid design system");
+        candidate.design_system.name.clear();
+
+        candidate.bookmarks.push(ViewportBookmark {
+            id: "bm-1".to_string(),
+            name: "Duplicate".to_string(),
+            viewport: Viewport::default(),
+        });
+        assert!(!candidate.is_valid(), "duplicate bookmark ids");
+        candidate.bookmarks.pop();
+        candidate.bookmarks[0].name = String::new();
+        assert!(!candidate.is_valid(), "invalid bookmark");
+        candidate.bookmarks = (0..=MAX_BOOKMARKS)
+            .map(|index| ViewportBookmark {
+                id: format!("bm-{index}"),
+                name: "View".to_string(),
+                viewport: Viewport::default(),
+            })
+            .collect();
+        assert!(!candidate.is_valid(), "too many bookmarks");
+        candidate.bookmarks.clear();
+
+        candidate.expanded_trunks = vec![
+            "bad
+trunk"
+                .to_string(),
+        ];
+        assert!(!candidate.is_valid(), "invalid trunk id");
+        candidate.expanded_trunks = (0..=MAX_EXPANDED_TRUNKS)
+            .map(|index| format!("trunk::{index}"))
+            .collect();
+        assert!(!candidate.is_valid(), "too many expanded trunks");
+        candidate.expanded_trunks.clear();
+
+        candidate.layout_constraints[0].anchor = "a".into();
+        assert!(!candidate.is_valid(), "invalid layout constraint");
+        candidate.layout_constraints = (0..=MAX_LAYOUT_CONSTRAINTS)
+            .map(|index| {
+                LayoutConstraint::new(format!("lc-{index}"), "a", "b", ConstraintKind::LeftOf)
+            })
+            .collect();
+        assert!(!candidate.is_valid(), "too many layout constraints");
+        candidate.layout_constraints.clear();
+
+        candidate.presentation_frames[0].title = " padded ".to_string();
+        assert!(!candidate.is_valid(), "invalid presentation frame");
+        candidate.presentation_frames = (0..=MAX_PRESENTATION_FRAMES)
+            .map(|index| PresentationFrame {
+                id: format!("slide-{index}"),
+                title: "Intro".to_string(),
+                notes: String::new(),
+                viewport: None,
+                target_node: None,
+                reveal_nodes: Vec::new(),
+                progressive: false,
+                journey_edges: Vec::new(),
+            })
+            .collect();
+        assert!(!candidate.is_valid(), "too many presentation frames");
+        candidate.presentation_frames.clear();
+
+        candidate.components.push(candidate.components[0].clone());
+        assert!(!candidate.is_valid(), "duplicate component ids");
+        candidate.components.pop();
+        candidate.components[0].id = "bad id".to_string();
+        assert!(!candidate.is_valid(), "invalid component");
+        candidate.components = (0..=MAX_COMPONENTS)
+            .map(|index| {
+                ComponentDef::from_node(
+                    format!("comp-{index}"),
+                    "Card".to_string(),
+                    &FlowNode::new("c", 0.0, 0.0),
+                )
+            })
+            .collect();
+        assert!(!candidate.is_valid(), "too many components");
+        candidate.components.clear();
+
+        candidate.nodes = (0..=MAX_SNAPSHOT_NODES)
+            .map(|index| FlowNode::new(format!("n-{index}"), 0.0, 0.0))
+            .collect();
+        candidate.edges.clear();
+        assert!(!candidate.is_valid(), "too many nodes");
+        candidate.nodes = vec![FlowNode::new("a", 0.0, 0.0), FlowNode::new("b", 20.0, 0.0)];
+        candidate.edges = (0..=MAX_SNAPSHOT_EDGES)
+            .map(|index| FlowEdge::new(format!("e-{index}"), "a", "b"))
+            .collect();
+        assert!(!candidate.is_valid(), "too many edges");
+        candidate.edges.clear();
+        assert!(candidate.is_valid());
+    }
+
+    #[test]
+    fn content_matches_ignores_metadata_selection_drag_and_measurement() {
+        let snapshot = valid_snapshot();
+        let mut equivalent = snapshot.clone();
+        equivalent.id = "snap-99".to_string();
+        equivalent.label = "Other".to_string();
+        equivalent.created_at = 999;
+        equivalent.trigger = SnapshotTrigger::Auto;
+        equivalent.nodes[0].selected = true;
+        equivalent.nodes[0].dragging = true;
+        equivalent.nodes[0].measured_width = Some(gpui::px(999.0));
+        equivalent.nodes[0].measured_height = Some(gpui::px(999.0));
+        equivalent.edges[0].selected = true;
+        assert!(snapshot.content_matches(&equivalent));
+        assert!(equivalent.content_matches(&snapshot));
+
+        let mut measured = snapshot.clone();
+        measured.nodes[1].measured_width = Some(gpui::px(300.0));
+        measured.nodes[1].measured_height = Some(gpui::px(80.0));
+        assert_eq!(measured.nodes[1].width, None);
+        assert!(snapshot.content_matches(&measured));
+
+        let mut changed = snapshot.clone();
+        changed.nodes[0].label = "Renamed".into();
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.edges[0].label = Some("edge".into());
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.paper = Some(Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        });
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.style = VisualStyle::Pencil;
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.design_system.name = "Named".to_string();
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.bookmarks[0].name = "Changed".to_string();
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.expanded_trunks.clear();
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.layout_constraints.clear();
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.presentation_frames[0].title = "Changed".to_string();
+        assert!(!snapshot.content_matches(&changed));
+        changed = snapshot.clone();
+        changed.components[0].name = "Other".to_string();
+        assert!(!snapshot.content_matches(&changed));
+    }
+
+    #[test]
+    fn diff_overlay_populates_changed_statuses_and_clears() {
+        let node = |id: &str, status: DiffStatus| SnapshotNodeDiff {
+            id: id.into(),
+            label: id.to_string(),
+            node_type: String::new(),
+            status,
+            summary: String::new(),
+            connected_edges: 0,
+        };
+        let edge = |id: &str, status: DiffStatus| SnapshotEdgeDiff {
+            id: id.into(),
+            source: "a".into(),
+            target: "b".into(),
+            label: String::new(),
+            status,
+            summary: String::new(),
+        };
+        let mut diff = SnapshotDiff {
+            snapshot_id: "snap-1".to_string(),
+            nodes: vec![
+                node("deleted", DiffStatus::Deleted),
+                node("modified", DiffStatus::Modified),
+                node("added", DiffStatus::Added),
+                node("same", DiffStatus::Unchanged),
+            ],
+            edges: vec![
+                edge("ed", DiffStatus::Deleted),
+                edge("em", DiffStatus::Modified),
+                edge("ea", DiffStatus::Added),
+                edge("eu", DiffStatus::Unchanged),
+            ],
+            deleted_nodes: 1,
+            modified_nodes: 1,
+            added_nodes: 1,
+            unchanged_nodes: 1,
+            deleted_edges: 1,
+            modified_edges: 1,
+            added_edges: 1,
+            style_changed: false,
+            paper_changed: false,
+            design_system_changed: false,
+        };
+        assert!(diff.has_changes());
+        let overlay = VersionDiffOverlay::from_diff(&diff);
+        assert!(overlay.active);
+        assert_eq!(overlay.snapshot_id.as_deref(), Some("snap-1"));
+        assert_eq!(
+            overlay.status_for_node(&"deleted".into()),
+            Some(DiffStatus::Deleted)
+        );
+        assert_eq!(
+            overlay.status_for_node(&"modified".into()),
+            Some(DiffStatus::Modified)
+        );
+        assert_eq!(
+            overlay.status_for_node(&"added".into()),
+            Some(DiffStatus::Added)
+        );
+        assert_eq!(overlay.status_for_node(&"same".into()), None);
+        assert_eq!(
+            overlay.status_for_edge(&"ed".into()),
+            Some(DiffStatus::Deleted)
+        );
+        assert_eq!(
+            overlay.status_for_edge(&"em".into()),
+            Some(DiffStatus::Modified)
+        );
+        assert_eq!(
+            overlay.status_for_edge(&"ea".into()),
+            Some(DiffStatus::Added)
+        );
+        assert_eq!(overlay.status_for_edge(&"eu".into()), None);
+        let mut overlay = overlay;
+        overlay.clear();
+        assert_eq!(overlay, VersionDiffOverlay::default());
+        assert!(!overlay.active);
+        assert_eq!(overlay.status_for_node(&"deleted".into()), None);
+
+        diff.deleted_nodes = 0;
+        diff.modified_nodes = 0;
+        diff.added_nodes = 0;
+        diff.deleted_edges = 0;
+        diff.modified_edges = 0;
+        diff.added_edges = 0;
+        assert!(!diff.has_changes());
+        diff.style_changed = true;
+        assert!(diff.has_changes());
+        diff.style_changed = false;
+        diff.paper_changed = true;
+        assert!(diff.has_changes());
+        diff.paper_changed = false;
+        diff.design_system_changed = true;
+        assert!(diff.has_changes());
+        assert!(RecoveryOutcome::default().recovered_nodes.is_empty());
+        assert!(RecoveryOutcome::default().recovered_edges.is_empty());
     }
 }
