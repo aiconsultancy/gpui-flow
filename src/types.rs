@@ -12,6 +12,186 @@ pub const COLLAPSED_BOUNDARY_WIDTH: f32 = 224.0;
 /// Compact height of a collapsed boundary container in flow pixels.
 pub const COLLAPSED_BOUNDARY_HEIGHT: f32 = 84.0;
 
+/// Minimum pointer travel from the radial menu origin before a gesture selects a direction.
+pub const RADIAL_DEAD_ZONE_PX: f32 = 24.0;
+/// Nominal visual radius of a radial context menu in screen pixels.
+pub const RADIAL_RADIUS_PX: f32 = 88.0;
+
+/// Compass direction of a radial menu gesture, ordered clockwise from North.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RadialDirection {
+    North,
+    NorthEast,
+    East,
+    SouthEast,
+    South,
+    SouthWest,
+    West,
+    NorthWest,
+}
+
+impl RadialDirection {
+    pub const ALL: [RadialDirection; 8] = [
+        Self::North,
+        Self::NorthEast,
+        Self::East,
+        Self::SouthEast,
+        Self::South,
+        Self::SouthWest,
+        Self::West,
+        Self::NorthWest,
+    ];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::North => 0,
+            Self::NorthEast => 1,
+            Self::East => 2,
+            Self::SouthEast => 3,
+            Self::South => 4,
+            Self::SouthWest => 5,
+            Self::West => 6,
+            Self::NorthWest => 7,
+        }
+    }
+
+    pub const fn from_index(index: usize) -> Self {
+        match index % 8 {
+            0 => Self::North,
+            1 => Self::NorthEast,
+            2 => Self::East,
+            3 => Self::SouthEast,
+            4 => Self::South,
+            5 => Self::SouthWest,
+            6 => Self::West,
+            _ => Self::NorthWest,
+        }
+    }
+
+    pub const fn key_digit(self) -> char {
+        (b'1' + self.index() as u8) as char
+    }
+
+    pub fn from_key_digit(ch: char) -> Option<Self> {
+        match ch {
+            '1'..='8' => Some(Self::from_index(ch as usize - '1' as usize)),
+            _ => None,
+        }
+    }
+
+    /// Angle in screen coordinates (positive Y points down).
+    pub const fn angle_rad(self) -> f32 {
+        use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+        match self {
+            Self::North => -FRAC_PI_2,
+            Self::NorthEast => -FRAC_PI_4,
+            Self::East => 0.0,
+            Self::SouthEast => FRAC_PI_4,
+            Self::South => FRAC_PI_2,
+            Self::SouthWest => 3.0 * FRAC_PI_4,
+            Self::West => PI,
+            Self::NorthWest => -3.0 * FRAC_PI_4,
+        }
+    }
+
+    pub fn unit_vector(self) -> (f32, f32) {
+        let angle = self.angle_rad();
+        (angle.cos(), angle.sin())
+    }
+
+    pub fn offset(self, radius: f32) -> (f32, f32) {
+        let (ux, uy) = self.unit_vector();
+        (ux * radius, uy * radius)
+    }
+
+    /// Snap a pointer delta to the nearest of eight compass sectors once it leaves the dead zone.
+    pub fn from_delta(dx: f32, dy: f32, dead_zone: f32) -> Option<Self> {
+        use std::f32::consts::{FRAC_PI_2, TAU};
+        if !dx.is_finite()
+            || !dy.is_finite()
+            || !dead_zone.is_finite()
+            || dx.hypot(dy) < dead_zone.max(0.0)
+        {
+            return None;
+        }
+        let angle = dy.atan2(dx) + FRAC_PI_2;
+        let norm = angle.rem_euclid(TAU);
+        let sector = ((norm / (TAU / 8.0)).round() as usize) % 8;
+        Some(Self::from_index(sector))
+    }
+
+    /// Snap a pointer delta to the closest available direction, rejecting matches
+    /// further than 67.5 degrees from the pointer ray.
+    pub fn nearest_available(
+        dx: f32,
+        dy: f32,
+        dead_zone: f32,
+        available: &[RadialDirection],
+    ) -> Option<Self> {
+        if available.is_empty()
+            || !dx.is_finite()
+            || !dy.is_finite()
+            || dx.hypot(dy) < dead_zone.max(0.0)
+        {
+            return None;
+        }
+        let len = dx.hypot(dy);
+        if len <= 0.0 || !len.is_finite() {
+            return None;
+        }
+        let (ux, uy) = (dx / len, dy / len);
+        let mut best: Option<(RadialDirection, f32)> = None;
+        for &dir in available {
+            let (vx, vy) = dir.unit_vector();
+            let dot = ux * vx + uy * vy;
+            if best.is_none_or(|(_, best_dot)| dot > best_dot) {
+                best = Some((dir, dot));
+            }
+        }
+        best.filter(|(_, dot)| *dot >= 0.38268343)
+            .map(|(dir, _)| dir)
+    }
+
+    /// Step clockwise (positive) or counter-clockwise (negative) modulo 8.
+    pub fn step(self, delta: isize) -> Self {
+        let index = (self.index() as isize).wrapping_add(delta).rem_euclid(8) as usize;
+        Self::from_index(index)
+    }
+}
+
+/// Clamp a radial menu center to the canvas with room for the menu plus a margin.
+pub fn clamp_radial_center(
+    pos: (f32, f32),
+    canvas: (f32, f32),
+    half_w: f32,
+    half_h: f32,
+    margin: f32,
+) -> (f32, f32) {
+    let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+    let canvas_w = finite(canvas.0).max(0.0);
+    let canvas_h = finite(canvas.1).max(0.0);
+    let margin = finite(margin).max(0.0);
+    let half_w = finite(half_w).max(0.0);
+    let half_h = finite(half_h).max(0.0);
+    let clamp_axis = |position: f32, extent: f32, half: f32| {
+        if extent <= 2.0 * (half + margin) {
+            extent * 0.5
+        } else {
+            let value = if position.is_finite() {
+                position
+            } else {
+                extent * 0.5
+            };
+            value.clamp(half + margin, extent - half - margin)
+        }
+    };
+    (
+        clamp_axis(pos.0, canvas_w, half_w),
+        clamp_axis(pos.1, canvas_h, half_h),
+    )
+}
+
 /// Default inner padding of a boundary frame in flow pixels.
 pub const DEFAULT_FRAME_PADDING: u16 = 24;
 /// Maximum accepted inner padding of a boundary frame in flow pixels.
@@ -6288,5 +6468,347 @@ trunk"
         assert!(diff.has_changes());
         assert!(RecoveryOutcome::default().recovered_nodes.is_empty());
         assert!(RecoveryOutcome::default().recovered_edges.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod radial_geometry_tests {
+    use super::*;
+    use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    fn assert_close(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-4,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn directions_order_digits_angles_and_stepping() {
+        assert_eq!(RadialDirection::ALL.len(), 8);
+        for (index, direction) in RadialDirection::ALL.iter().enumerate() {
+            assert_eq!(direction.index(), index);
+            assert_eq!(RadialDirection::from_index(index), *direction);
+            assert_eq!(RadialDirection::from_index(index + 8), *direction);
+            assert_eq!(RadialDirection::from_index(index + 800), *direction);
+
+            let digit = (b'1' + index as u8) as char;
+            assert_eq!(direction.key_digit(), digit);
+            assert_eq!(RadialDirection::from_key_digit(digit), Some(*direction));
+
+            let (ux, uy) = direction.unit_vector();
+            assert_close(ux * ux + uy * uy, 1.0);
+            let (ox, oy) = direction.offset(RADIAL_RADIUS_PX);
+            assert_close(ox, ux * RADIAL_RADIUS_PX);
+            assert_close(oy, uy * RADIAL_RADIUS_PX);
+        }
+        assert_eq!(
+            RadialDirection::ALL.map(RadialDirection::index),
+            [0, 1, 2, 3, 4, 5, 6, 7]
+        );
+        for invalid in ['0', '9', 'a', ' ', '\u{0661}'] {
+            assert_eq!(RadialDirection::from_key_digit(invalid), None);
+        }
+        assert_close(RadialDirection::North.angle_rad(), -FRAC_PI_2);
+        assert_close(RadialDirection::NorthEast.angle_rad(), -FRAC_PI_4);
+        assert_close(RadialDirection::East.angle_rad(), 0.0);
+        assert_close(RadialDirection::SouthEast.angle_rad(), FRAC_PI_4);
+        assert_close(RadialDirection::South.angle_rad(), FRAC_PI_2);
+        assert_close(RadialDirection::SouthWest.angle_rad(), 3.0 * FRAC_PI_4);
+        assert_close(RadialDirection::West.angle_rad(), PI);
+        assert_close(RadialDirection::NorthWest.angle_rad(), -3.0 * FRAC_PI_4);
+        assert_close(RadialDirection::East.unit_vector().0, 1.0);
+        assert_close(RadialDirection::East.unit_vector().1, 0.0);
+        assert_close(RadialDirection::South.unit_vector().0, 0.0);
+        assert_close(RadialDirection::South.unit_vector().1, 1.0);
+        assert_close(RadialDirection::North.unit_vector().0, 0.0);
+        assert_close(RadialDirection::North.unit_vector().1, -1.0);
+
+        assert_eq!(RadialDirection::North.step(1), RadialDirection::NorthEast);
+        assert_eq!(RadialDirection::North.step(-1), RadialDirection::NorthWest);
+        assert_eq!(RadialDirection::North.step(8), RadialDirection::North);
+        assert_eq!(RadialDirection::North.step(-8), RadialDirection::North);
+        assert_eq!(RadialDirection::NorthWest.step(1), RadialDirection::North);
+        assert_eq!(RadialDirection::West.step(3), RadialDirection::NorthEast);
+        assert_eq!(
+            RadialDirection::SouthWest.step(-2),
+            RadialDirection::SouthEast
+        );
+        assert_eq!(RadialDirection::North.step(25), RadialDirection::NorthEast);
+        assert_eq!(RadialDirection::North.step(-25), RadialDirection::NorthWest);
+        assert_eq!(RadialDirection::North.step(26), RadialDirection::East);
+        assert_eq!(RadialDirection::North.step(-26), RadialDirection::West);
+        assert_eq!(RadialDirection::North.step(0), RadialDirection::North);
+    }
+
+    #[test]
+    fn from_delta_snaps_all_eight_sectors_and_respects_dead_zone() {
+        for direction in RadialDirection::ALL {
+            let (ux, uy) = direction.unit_vector();
+            assert_eq!(
+                RadialDirection::from_delta(ux * 30.0, uy * 30.0, RADIAL_DEAD_ZONE_PX),
+                Some(direction),
+                "unit ray for {direction:?} should snap back to itself"
+            );
+            assert_eq!(
+                RadialDirection::from_delta(ux * 30.0, uy * 30.0, 0.0),
+                Some(direction)
+            );
+            assert_eq!(
+                RadialDirection::from_delta(ux * 23.0, uy * 23.0, RADIAL_DEAD_ZONE_PX),
+                None
+            );
+            assert_eq!(
+                RadialDirection::from_delta(ux * 25.0, uy * 25.0, RADIAL_DEAD_ZONE_PX),
+                Some(direction)
+            );
+        }
+        assert_eq!(
+            RadialDirection::from_delta(30.0, 0.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::East)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(-30.0, 0.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::West)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(0.0, -30.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::North)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(0.0, 30.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::South)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(30.0, -30.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::NorthEast)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(30.0, 30.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::SouthEast)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(-30.0, 30.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::SouthWest)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(-30.0, -30.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::NorthWest)
+        );
+
+        assert_eq!(
+            RadialDirection::from_delta(23.9, 0.0, RADIAL_DEAD_ZONE_PX),
+            None
+        );
+        assert_eq!(
+            RadialDirection::from_delta(24.0, 0.0, RADIAL_DEAD_ZONE_PX),
+            Some(RadialDirection::East)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(10.0, 0.0, -50.0),
+            Some(RadialDirection::East)
+        );
+        assert_eq!(
+            RadialDirection::from_delta(0.0, 10.0, -50.0),
+            Some(RadialDirection::South)
+        );
+
+        for (dx, dy, zone) in [
+            (f32::NAN, 30.0, 24.0),
+            (30.0, f32::NAN, 24.0),
+            (f32::INFINITY, 30.0, 24.0),
+            (30.0, f32::NEG_INFINITY, 24.0),
+            (f32::NAN, f32::NAN, f32::NAN),
+            (30.0, 0.0, f32::NAN),
+            (30.0, 0.0, f32::INFINITY),
+            (30.0, 0.0, f32::NEG_INFINITY),
+        ] {
+            assert_eq!(RadialDirection::from_delta(dx, dy, zone), None);
+        }
+    }
+
+    #[test]
+    fn nearest_available_snaps_six_sector_subsets_and_rejects_far_rays() {
+        for direction in RadialDirection::ALL {
+            let (ux, uy) = direction.unit_vector();
+            assert_eq!(
+                RadialDirection::nearest_available(ux * 30.0, uy * 30.0, 24.0, &[]),
+                None
+            );
+            assert_eq!(
+                RadialDirection::nearest_available(ux * 23.0, uy * 23.0, 24.0, &[direction]),
+                None
+            );
+            assert_eq!(
+                RadialDirection::nearest_available(ux * 25.0, uy * 25.0, 24.0, &[direction]),
+                Some(direction)
+            );
+        }
+        assert_eq!(
+            RadialDirection::nearest_available(f32::NAN, 30.0, 0.0, &[RadialDirection::North]),
+            None
+        );
+        assert_eq!(
+            RadialDirection::nearest_available(30.0, f32::INFINITY, 0.0, &[RadialDirection::North]),
+            None
+        );
+
+        // Six available sectors with the West/NorthWest pair missing.
+        let available = [
+            RadialDirection::North,
+            RadialDirection::NorthEast,
+            RadialDirection::East,
+            RadialDirection::SouthEast,
+            RadialDirection::South,
+            RadialDirection::SouthWest,
+        ];
+        // A diagonal NorthWest flick snaps cleanly to the adjacent North sector.
+        assert_eq!(
+            RadialDirection::nearest_available(-30.0, -30.0, 24.0, &available),
+            Some(RadialDirection::North)
+        );
+        // An East-SouthEast flick snaps to East rather than SouthEast.
+        assert_eq!(
+            RadialDirection::nearest_available(40.0, 10.0, 24.0, &available),
+            Some(RadialDirection::East)
+        );
+        // A West flick has a 45-degree neighbor (SouthWest), so it snaps there.
+        assert_eq!(
+            RadialDirection::nearest_available(-30.0, 0.0, 24.0, &available),
+            Some(RadialDirection::SouthWest)
+        );
+
+        // A six-sector subset missing the NorthWest/West side still matches its
+        // adjacent available sectors, never the opposite side of the ring.
+        let eastern = [
+            RadialDirection::North,
+            RadialDirection::NorthEast,
+            RadialDirection::East,
+            RadialDirection::SouthEast,
+            RadialDirection::South,
+        ];
+        assert_eq!(
+            RadialDirection::nearest_available(-30.0, 0.0, 24.0, &eastern),
+            None,
+            "a West flick must not match the opposite eastern side"
+        );
+        // 67 degrees from East is still within the 67.5 degree cutoff.
+        let inside = 67.0_f32.to_radians();
+        assert_eq!(
+            RadialDirection::nearest_available(
+                inside.cos() * 30.0,
+                inside.sin() * 30.0,
+                24.0,
+                &[RadialDirection::East]
+            ),
+            Some(RadialDirection::East)
+        );
+        // 68 degrees exceeds the cutoff and is rejected.
+        let outside = 68.0_f32.to_radians();
+        assert_eq!(
+            RadialDirection::nearest_available(
+                outside.cos() * 30.0,
+                outside.sin() * 30.0,
+                24.0,
+                &[RadialDirection::East]
+            ),
+            None
+        );
+        // Zero delta with a zero dead zone must not produce a NaN match.
+        assert_eq!(
+            RadialDirection::nearest_available(0.0, 0.0, 0.0, &available),
+            None
+        );
+    }
+
+    #[test]
+    fn clamp_radial_center_clamps_all_edges_and_narrow_viewports() {
+        let canvas = (800.0, 600.0);
+        assert_eq!(
+            clamp_radial_center((0.0, 0.0), canvas, 120.0, 120.0, 8.0),
+            (128.0, 128.0)
+        );
+        assert_eq!(
+            clamp_radial_center((800.0, 600.0), canvas, 120.0, 120.0, 8.0),
+            (672.0, 472.0)
+        );
+        assert_eq!(
+            clamp_radial_center((-999.0, -999.0), canvas, 120.0, 120.0, 8.0),
+            (128.0, 128.0)
+        );
+        assert_eq!(
+            clamp_radial_center((9999.0, 9999.0), canvas, 120.0, 120.0, 8.0),
+            (672.0, 472.0)
+        );
+        assert_eq!(
+            clamp_radial_center((127.0, 300.0), canvas, 120.0, 120.0, 8.0),
+            (128.0, 300.0)
+        );
+        assert_eq!(
+            clamp_radial_center((673.0, 300.0), canvas, 120.0, 120.0, 8.0),
+            (672.0, 300.0)
+        );
+        assert_eq!(
+            clamp_radial_center((400.0, 127.0), canvas, 120.0, 120.0, 8.0),
+            (400.0, 128.0)
+        );
+        assert_eq!(
+            clamp_radial_center((400.0, 473.0), canvas, 120.0, 120.0, 8.0),
+            (400.0, 472.0)
+        );
+        assert_eq!(
+            clamp_radial_center((400.0, 300.0), canvas, 120.0, 120.0, 8.0),
+            (400.0, 300.0)
+        );
+
+        // Narrow 320px viewport: the menu half-width plus margin exceeds half the
+        // canvas, so the center locks to the horizontal midpoint.
+        assert_eq!(
+            clamp_radial_center((0.0, 0.0), (320.0, 600.0), 160.0, 120.0, 8.0),
+            (160.0, 128.0)
+        );
+        assert_eq!(
+            clamp_radial_center((320.0, 600.0), (320.0, 600.0), 160.0, 120.0, 8.0),
+            (160.0, 472.0)
+        );
+        assert_eq!(
+            clamp_radial_center((15.0, 250.0), (320.0, 600.0), 160.0, 120.0, 8.0),
+            (160.0, 250.0)
+        );
+        assert_eq!(
+            clamp_radial_center((80.0, 80.0), (320.0, 600.0), 120.0, 120.0, 8.0),
+            (128.0, 128.0)
+        );
+        // Exact fit boundary returns the canvas midpoint rather than inverting bounds.
+        assert_eq!(
+            clamp_radial_center((0.0, 0.0), (336.0, 600.0), 160.0, 120.0, 8.0),
+            (168.0, 128.0)
+        );
+        assert_eq!(
+            clamp_radial_center((999.0, 999.0), (337.0, 600.0), 160.0, 120.0, 8.0),
+            (169.0, 472.0)
+        );
+
+        // Non-finite inputs sanitize to finite in-bounds coordinates.
+        let non_finite_pos =
+            clamp_radial_center((f32::NAN, f32::INFINITY), canvas, 120.0, 120.0, 8.0);
+        assert!(non_finite_pos.0.is_finite() && non_finite_pos.1.is_finite());
+        assert_eq!(non_finite_pos, (400.0, 300.0));
+        let bad_params = clamp_radial_center(
+            (f32::INFINITY, f32::NEG_INFINITY),
+            (f32::NAN, 600.0),
+            f32::NAN,
+            120.0,
+            f32::NAN,
+        );
+        assert_eq!(bad_params, (0.0, 300.0));
+        assert_eq!(
+            clamp_radial_center((50.0, 50.0), (-10.0, -20.0), 100.0, 100.0, 4.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            clamp_radial_center((10.0, 10.0), (800.0, 600.0), 100.0, 100.0, -20.0),
+            (100.0, 100.0)
+        );
     }
 }
