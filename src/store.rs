@@ -5,6 +5,7 @@ use std::{
 
 use gpui::{Bounds, Pixels, SharedString};
 
+use crate::gestures::GestureMatch;
 use crate::types::*;
 
 fn can_edit_text_style(node: &FlowNode) -> bool {
@@ -4053,6 +4054,152 @@ impl FlowState {
         self.clear_interactions();
         self.rebuild_lookup();
         true
+    }
+
+    /// Apply a recognized drawing gesture as one guarded, undoable edit.
+    pub fn apply_gesture(&mut self, gesture: &GestureMatch) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        match gesture {
+            GestureMatch::ScratchDelete { node_ids, edge_ids } => {
+                let mut removed_nodes: HashSet<NodeId> = HashSet::new();
+                let mut removed_order: Vec<NodeId> = Vec::new();
+                for id in node_ids {
+                    if !removed_nodes.contains(id)
+                        && self
+                            .get_node(id)
+                            .is_some_and(|node| node.deletable && !node.locked)
+                    {
+                        removed_nodes.insert(id.clone());
+                        removed_order.push(id.clone());
+                    }
+                }
+                let mut requested_edges: HashSet<EdgeId> = HashSet::new();
+                for id in edge_ids {
+                    if self
+                        .edges
+                        .iter()
+                        .any(|edge| edge.id == *id && edge.deletable)
+                    {
+                        requested_edges.insert(id.clone());
+                    }
+                }
+                if removed_nodes.is_empty() && requested_edges.is_empty() {
+                    return false;
+                }
+                let affected_parents: Vec<NodeId> = removed_order
+                    .iter()
+                    .filter_map(|id| self.get_node(id).and_then(|node| node.parent_id.clone()))
+                    .collect();
+                let removed_edges: HashSet<EdgeId> = self
+                    .edges
+                    .iter()
+                    .filter(|edge| {
+                        requested_edges.contains(&edge.id)
+                            || removed_nodes.contains(&edge.source)
+                            || removed_nodes.contains(&edge.target)
+                    })
+                    .map(|edge| edge.id.clone())
+                    .collect();
+                self.push_undo();
+                self.edges.retain(|edge| !removed_edges.contains(&edge.id));
+                for id in &removed_order {
+                    self.remove_node_topology(id);
+                }
+                self.prune_presentation_frames(&removed_nodes, &removed_edges);
+                self.reflow_affected_parents(&affected_parents);
+                let active_trunks: HashSet<String> = crate::edges::detect_trunks(self)
+                    .into_iter()
+                    .map(|trunk| trunk.id)
+                    .collect();
+                self.expanded_trunks
+                    .retain(|trunk_id| active_trunks.contains(trunk_id));
+                self.clear_interactions();
+                self.rebuild_lookup();
+                true
+            }
+            GestureMatch::AlignLine {
+                node_ids, action, ..
+            } => {
+                let target_ids: HashSet<NodeId> = node_ids
+                    .iter()
+                    .filter(|id| self.get_node(id).is_some())
+                    .cloned()
+                    .collect();
+                if target_ids.is_empty() {
+                    return false;
+                }
+                let before_snapshot = self.snapshot();
+                let prior_nodes: Vec<(NodeId, bool)> = self
+                    .nodes
+                    .iter()
+                    .map(|node| (node.id.clone(), node.selected))
+                    .collect();
+                let prior_edges: Vec<(EdgeId, bool)> = self
+                    .edges
+                    .iter()
+                    .map(|edge| (edge.id.clone(), edge.selected))
+                    .collect();
+                for node in &mut self.nodes {
+                    node.selected = target_ids.contains(&node.id);
+                }
+                for edge in &mut self.edges {
+                    edge.selected = false;
+                }
+                let moved = self.apply_alignment(*action);
+                for (id, selected) in prior_nodes {
+                    if let Some(node) = self.get_node_mut(&id) {
+                        node.selected = selected;
+                    }
+                }
+                for (id, selected) in prior_edges {
+                    if let Some(edge) = self.get_edge_mut(&id) {
+                        edge.selected = selected;
+                    }
+                }
+                if moved == 0 {
+                    return false;
+                }
+                if let Some(last) = self.undo_stack.last_mut() {
+                    *last = before_snapshot;
+                }
+                true
+            }
+            GestureMatch::LassoSelect { node_ids } => {
+                let requested: HashSet<NodeId> = node_ids.iter().cloned().collect();
+                let target_set: HashSet<NodeId> = self
+                    .nodes
+                    .iter()
+                    .filter(|node| {
+                        node.selectable
+                            && !node.hidden
+                            && !node.user_hidden
+                            && requested.contains(&node.id)
+                    })
+                    .map(|node| node.id.clone())
+                    .collect();
+                if target_set.is_empty() {
+                    return false;
+                }
+                let unchanged = self
+                    .nodes
+                    .iter()
+                    .all(|node| node.selected == target_set.contains(&node.id))
+                    && self.edges.iter().all(|edge| !edge.selected);
+                if unchanged {
+                    return false;
+                }
+                self.push_undo();
+                for node in &mut self.nodes {
+                    node.selected = target_set.contains(&node.id);
+                }
+                for edge in &mut self.edges {
+                    edge.selected = false;
+                }
+                true
+            }
+        }
     }
 
     /// Remove a node and incident edges, detaching surviving children.
@@ -16056,6 +16203,7 @@ mod tool_defaults_state_tests {
                 recognize: Some(false),
                 taper: Some(false),
                 smoothing: Some(false),
+                gestures: Some(true),
             },
             ..Default::default()
         };

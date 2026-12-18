@@ -3,6 +3,7 @@ mod connection_preview;
 pub mod controls;
 pub mod edges;
 mod export;
+pub mod gestures;
 pub mod graph;
 mod history_cue;
 pub mod ink;
