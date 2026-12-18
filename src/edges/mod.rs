@@ -197,7 +197,7 @@ pub struct PlacedCardinality {
     pub size: (f32, f32),
 }
 
-fn point_along_polyline(points: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> {
+pub(crate) fn point_along_polyline(points: &[(f32, f32)], frac: f32) -> Option<(f32, f32)> {
     let total: f32 = points
         .windows(2)
         .map(|s| (s[1].0 - s[0].0).hypot(s[1].1 - s[0].1))
@@ -1415,13 +1415,15 @@ fn route_for_edge_ignoring(
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
 /// `anim_phase` is the marching-ants dash offset in pixels for `edge.animated` edges.
 pub fn paint_edges(state: &FlowState, origin: (f32, f32), anim_phase: f32, window: &mut Window) {
-    paint_paths(state, origin, anim_phase, None, 0xf8f8f8, window);
+    paint_paths(state, origin, anim_phase, false, None, 0xf8f8f8, window);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_paths(
     state: &FlowState,
     origin: (f32, f32),
     anim_phase: f32,
+    reduced: bool,
     trace: Option<&crate::spotlight::Path>,
     background: u32,
     window: &mut Window,
@@ -1464,6 +1466,15 @@ pub(crate) fn paint_paths(
     } else {
         state.isolated_layer_set()
     };
+    let presentation = &state.presentation;
+    let presentation_active = !search_active && presentation.active;
+    let presentation_animating = presentation_active
+        && !reduced
+        && !presentation.paused
+        && !presentation.journey_edges.is_empty();
+    let active_journey_hop = presentation_animating
+        .then(|| presentation.active_journey_hop(std::time::Instant::now()))
+        .flatten();
 
     for resolved in &scene.edges {
         if reconnecting_id.is_some_and(|id| resolved.member_ids.contains(id)) {
@@ -1527,11 +1538,30 @@ pub(crate) fn paint_paths(
             (false, false)
         };
         let is_dimmed = base_dimmed || is_search_dimmed || isolation_dimmed;
-        moving |= (resolved.animated || resolved.particle)
-            && bounds.max_x >= ox
-            && bounds.min_x <= ox + width
-            && bounds.max_y >= oy
-            && bounds.min_y <= oy + height;
+        let journey_step = presentation_active
+            .then(|| {
+                resolved
+                    .member_ids
+                    .iter()
+                    .filter_map(|id| presentation.journey_step(id.as_str()))
+                    .min()
+            })
+            .flatten();
+        let is_journey = journey_step.is_some();
+        let presentation_revealed = !presentation_active
+            || !presentation.dim_unrevealed
+            || is_journey
+            || resolved
+                .member_ids
+                .iter()
+                .any(|id| presentation.revealed_edges.contains(id));
+        let presentation_dimmed = presentation_active && !presentation_revealed;
+        moving |=
+            (resolved.animated || resolved.particle || (is_journey && presentation_animating))
+                && bounds.max_x >= ox
+                && bounds.min_x <= ox + width
+                && bounds.max_y >= oy
+                && bounds.min_y <= oy + height;
 
         let is_hovered = hovered
             .as_ref()
@@ -1551,6 +1581,10 @@ pub(crate) fn paint_paths(
             } else {
                 0.0
             };
+        if is_journey {
+            color_rgb = 0x0d9488;
+            stroke = base_stroke + 1.6;
+        }
         let color: Background = if search_active {
             if is_search_active {
                 color_rgb = 0x2563eb;
@@ -1570,21 +1604,35 @@ pub(crate) fn paint_paths(
             gpui::rgba((color_rgb << 8) | 0x2e).into()
         } else if isolation_soft {
             gpui::rgba((color_rgb << 8) | 0x99).into()
+        } else if presentation_dimmed {
+            gpui::rgba((base_color_rgb << 8) | 0x22).into()
         } else if is_dimmed {
             let alpha = trace.map_or(0x4d, |p| (255. - 178. * p.strength) as u32);
             gpui::rgba((color_rgb << 8) | alpha).into()
         } else {
             gpui::rgb(color_rgb).into()
         };
-        let is_dashed = resolved.dashed || resolved.animated || resolved.temporary;
-        let phase = if resolved.animated { anim_phase } else { 0.0 };
+        let is_dashed = resolved.dashed || resolved.animated || resolved.temporary || is_journey;
+        let phase = if is_journey {
+            if presentation_animating {
+                anim_phase
+            } else {
+                0.0
+            }
+        } else if resolved.animated {
+            anim_phase
+        } else {
+            0.0
+        };
 
         let is_kbd_focused = matches!(
             state.focused_element.as_ref(),
             Some(FocusedElement::Edge(id)) if resolved.member_ids.contains(id)
         );
         // Optional focus / selection halo behind focused, selected, or connected-path edges
-        let (halo_color, halo_width): (Option<Background>, f32) = if search_active {
+        let (halo_color, halo_width): (Option<Background>, f32) = if is_journey {
+            (Some(gpui::rgba(0x0d948842).into()), stroke + 8.0)
+        } else if search_active {
             if is_search_active {
                 (Some(gpui::rgba(0x2563eb4d).into()), stroke + 8.0)
             } else if is_search_match {
@@ -1618,7 +1666,15 @@ pub(crate) fn paint_paths(
         } else {
             route.paint(stroke, &color, window);
         }
-        if resolved.particle && !is_dimmed {
+        if let Some((active_hop, hop_t)) = active_journey_hop
+            && journey_step == Some(active_hop)
+        {
+            let samples = route.samples();
+            if let Some(position) = point_along_polyline(&samples, hop_t) {
+                paint_journey_pulse(position, window);
+            }
+        }
+        if resolved.particle && !is_dimmed && !presentation_dimmed {
             let samples = route.samples();
             paint_edge_particle(&samples, anim_phase, color_rgb, window);
         }
@@ -1653,7 +1709,29 @@ pub(crate) fn paint_paths(
             );
         }
     }
+    if presentation_animating {
+        moving = true;
+    }
     moving
+}
+
+fn paint_journey_pulse(position: (f32, f32), window: &mut Window) {
+    let paint_circle = |r: f32, color: gpui::Rgba, w: &mut Window| {
+        w.paint_quad(gpui::PaintQuad {
+            bounds: gpui::Bounds::new(
+                Point::new(px(position.0 - r), px(position.1 - r)),
+                gpui::Size::new(px(r * 2.0), px(r * 2.0)),
+            ),
+            corner_radii: gpui::Corners::all(px(r)),
+            background: color.into(),
+            border_widths: gpui::Edges::all(px(0.0)),
+            border_color: gpui::transparent_black(),
+            border_style: gpui::BorderStyle::default(),
+        });
+    };
+    paint_circle(10.0, gpui::rgba(0x0d948855), window);
+    paint_circle(6.0, gpui::rgba(0x14b8a6ff), window);
+    paint_circle(3.2, gpui::rgba(0xffffffff), window);
 }
 
 fn paint_edge_particle(

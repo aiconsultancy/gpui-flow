@@ -1609,6 +1609,182 @@ impl SearchHighlight {
     }
 }
 
+/// Maximum number of presentation frames saved on a flow document.
+pub const MAX_PRESENTATION_FRAMES: usize = 32;
+/// Maximum accepted character length of a presentation frame title.
+pub const MAX_PRESENTATION_TITLE_LEN: usize = 80;
+/// Maximum accepted character length of a presentation frame notes.
+pub const MAX_PRESENTATION_NOTES_LEN: usize = 280;
+/// Maximum number of explicit reveal nodes on one presentation frame.
+pub const MAX_PRESENTATION_REVEAL_NODES: usize = 128;
+/// Maximum number of request journey edges on one presentation frame.
+pub const MAX_PRESENTATION_JOURNEY_EDGES: usize = 64;
+/// Duration of one request journey hop in seconds.
+pub const PRESENTATION_HOP_DURATION_SECS: f32 = 1.15;
+/// Pause at the end of a journey loop before restarting in seconds.
+pub const PRESENTATION_LOOP_PAUSE_SECS: f32 = 0.35;
+
+/// One saved slide of a flow presentation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PresentationFrame {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub notes: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Viewport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<NodeId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reveal_nodes: Vec<NodeId>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub progressive: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub journey_edges: Vec<EdgeId>,
+}
+
+impl PresentationFrame {
+    pub fn is_valid(&self) -> bool {
+        if self.id.is_empty()
+            || self.id.len() > 80
+            || self.id.trim() != self.id
+            || self.id.chars().any(char::is_control)
+        {
+            return false;
+        }
+        if self.title.is_empty()
+            || self.title.trim() != self.title
+            || self.title.chars().count() > MAX_PRESENTATION_TITLE_LEN
+            || self.title.chars().any(char::is_control)
+        {
+            return false;
+        }
+        if self.notes.chars().count() > MAX_PRESENTATION_NOTES_LEN
+            || self.notes.chars().any(|c| c != '\n' && c.is_control())
+        {
+            return false;
+        }
+        if let Some(viewport) = self.viewport
+            && (!viewport.x.is_finite()
+                || !viewport.y.is_finite()
+                || !viewport.zoom.is_finite()
+                || viewport.zoom <= 0.0)
+        {
+            return false;
+        }
+        if self
+            .target_node
+            .as_ref()
+            .is_some_and(|id| id.trim().is_empty())
+        {
+            return false;
+        }
+        if self.reveal_nodes.len() > MAX_PRESENTATION_REVEAL_NODES {
+            return false;
+        }
+        let mut nodes = HashSet::with_capacity(self.reveal_nodes.len());
+        if self
+            .reveal_nodes
+            .iter()
+            .any(|id| id.trim().is_empty() || !nodes.insert(id.as_str()))
+        {
+            return false;
+        }
+        if self.journey_edges.len() > MAX_PRESENTATION_JOURNEY_EDGES {
+            return false;
+        }
+        let mut edges = HashSet::with_capacity(self.journey_edges.len());
+        !self
+            .journey_edges
+            .iter()
+            .any(|id| id.trim().is_empty() || !edges.insert(id.as_str()))
+    }
+}
+
+/// Ephemeral presentation playback state rendered by the graph and minimap.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PresentationPlayback {
+    pub active: bool,
+    pub frame_index: usize,
+    pub revealed_nodes: HashSet<NodeId>,
+    pub focus_nodes: HashSet<NodeId>,
+    pub revealed_edges: HashSet<EdgeId>,
+    pub journey_edges: Vec<EdgeId>,
+    pub dim_unrevealed: bool,
+    pub started_at: std::time::Instant,
+    pub paused: bool,
+}
+
+impl Default for PresentationPlayback {
+    fn default() -> Self {
+        Self {
+            active: false,
+            frame_index: 0,
+            revealed_nodes: HashSet::new(),
+            focus_nodes: HashSet::new(),
+            revealed_edges: HashSet::new(),
+            journey_edges: Vec::new(),
+            dim_unrevealed: false,
+            started_at: std::time::Instant::now(),
+            paused: false,
+        }
+    }
+}
+
+impl PresentationPlayback {
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn is_node_revealed(&self, id: &str) -> bool {
+        !self.active
+            || !self.dim_unrevealed
+            || self.revealed_nodes.iter().any(|node| node.as_str() == id)
+    }
+
+    pub fn is_node_focused(&self, id: &str) -> bool {
+        self.active && self.focus_nodes.iter().any(|node| node.as_str() == id)
+    }
+
+    pub fn is_edge_revealed(&self, id: &str) -> bool {
+        !self.active
+            || !self.dim_unrevealed
+            || self.revealed_edges.iter().any(|edge| edge.as_str() == id)
+    }
+
+    pub fn journey_step(&self, edge_id: &str) -> Option<usize> {
+        self.journey_edges
+            .iter()
+            .position(|id| id.as_str() == edge_id)
+    }
+
+    pub fn active_journey_hop_at(&self, elapsed_secs: f32) -> Option<(usize, f32)> {
+        if !self.active || self.journey_edges.is_empty() {
+            return None;
+        }
+        let hop_count = self.journey_edges.len();
+        let cycle =
+            hop_count as f32 * PRESENTATION_HOP_DURATION_SECS + PRESENTATION_LOOP_PAUSE_SECS;
+        let pos = elapsed_secs.rem_euclid(cycle);
+        if pos >= hop_count as f32 * PRESENTATION_HOP_DURATION_SECS {
+            return Some((hop_count - 1, 1.0));
+        }
+        let idx = ((pos / PRESENTATION_HOP_DURATION_SECS).floor() as usize).min(hop_count - 1);
+        let t =
+            (pos - idx as f32 * PRESENTATION_HOP_DURATION_SECS) / PRESENTATION_HOP_DURATION_SECS;
+        Some((idx, t.clamp(0.0, 1.0)))
+    }
+
+    pub fn active_journey_hop(&self, now: std::time::Instant) -> Option<(usize, f32)> {
+        self.active_journey_hop_at(now.saturating_duration_since(self.started_at).as_secs_f32())
+    }
+}
+
 /// Ephemeral presence information for a remote collaborator.
 ///
 /// Presence is intentionally not part of document history: it is live session
@@ -2841,5 +3017,200 @@ mod layout_constraint_tests {
         value.as_object_mut().unwrap().remove("frame_style");
         let without_frame: FlowNode = serde_json::from_value(value).unwrap();
         assert_eq!(without_frame.frame_style, default_style);
+    }
+
+    fn valid_frame() -> PresentationFrame {
+        PresentationFrame {
+            id: "slide-1".into(),
+            title: "Overview".into(),
+            notes: "First frame\nwith notes".into(),
+            viewport: Some(Viewport {
+                x: 12.0,
+                y: -8.0,
+                zoom: 1.25,
+            }),
+            target_node: Some("gateway".into()),
+            reveal_nodes: vec!["gateway".into(), "api".into()],
+            progressive: true,
+            journey_edges: vec!["e1".into(), "e2".into()],
+        }
+    }
+
+    #[test]
+    fn presentation_frame_serde_round_trips_omits_defaults_and_rejects_unknown_fields() {
+        let frame = valid_frame();
+        let json = serde_json::to_string(&frame).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PresentationFrame>(&json).unwrap(),
+            frame
+        );
+
+        let minimal = PresentationFrame {
+            id: "slide-2".into(),
+            title: "Minimal".into(),
+            notes: String::new(),
+            viewport: None,
+            target_node: None,
+            reveal_nodes: Vec::new(),
+            progressive: false,
+            journey_edges: Vec::new(),
+        };
+        let minimal_json = serde_json::to_string(&minimal).unwrap();
+        assert_eq!(minimal_json, r#"{"id":"slide-2","title":"Minimal"}"#);
+        assert_eq!(
+            serde_json::from_str::<PresentationFrame>(r#"{"id":"slide-2","title":"Minimal"}"#)
+                .unwrap(),
+            minimal
+        );
+
+        assert!(
+            serde_json::from_str::<PresentationFrame>(r#"{"id":"x","title":"X","unknown":true}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn presentation_frame_validation_rejects_out_of_range_values() {
+        let frame = valid_frame();
+        assert!(frame.is_valid());
+
+        let mut invalid = frame.clone();
+        invalid.id = String::new();
+        assert!(!invalid.is_valid());
+        invalid.id = " bad".into();
+        assert!(!invalid.is_valid());
+        invalid.id = "bad\nid".into();
+        assert!(!invalid.is_valid());
+        invalid.id = "x".repeat(81);
+        assert!(!invalid.is_valid());
+
+        let mut invalid = frame.clone();
+        invalid.title = "   ".into();
+        assert!(!invalid.is_valid());
+        invalid.title = " Title".into();
+        assert!(!invalid.is_valid());
+        invalid.title = "Ti\ntle".into();
+        assert!(!invalid.is_valid());
+        invalid.title = "x".repeat(MAX_PRESENTATION_TITLE_LEN + 1);
+        assert!(!invalid.is_valid());
+
+        let mut invalid = frame.clone();
+        invalid.notes = "x".repeat(MAX_PRESENTATION_NOTES_LEN + 1);
+        assert!(!invalid.is_valid());
+        invalid.notes = "ok\nline".into();
+        assert!(invalid.is_valid());
+        invalid.notes = "bad\ttab".into();
+        assert!(!invalid.is_valid());
+
+        let mut invalid = frame.clone();
+        invalid.viewport = Some(Viewport {
+            x: f32::NAN,
+            y: 0.0,
+            zoom: 1.0,
+        });
+        assert!(!invalid.is_valid());
+        invalid.viewport = Some(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: 0.0,
+        });
+        assert!(!invalid.is_valid());
+        invalid.viewport = Some(Viewport {
+            x: 0.0,
+            y: 0.0,
+            zoom: f32::INFINITY,
+        });
+        assert!(!invalid.is_valid());
+
+        let mut invalid = frame.clone();
+        invalid.target_node = Some("   ".into());
+        assert!(!invalid.is_valid());
+
+        let mut invalid = frame.clone();
+        invalid.reveal_nodes = vec!["a".into(), "a".into()];
+        assert!(!invalid.is_valid());
+        invalid.reveal_nodes = vec!["".into()];
+        assert!(!invalid.is_valid());
+        invalid.reveal_nodes = (0..=MAX_PRESENTATION_REVEAL_NODES)
+            .map(|i| format!("n{i}").into())
+            .collect();
+        assert!(!invalid.is_valid());
+
+        let mut invalid = frame.clone();
+        invalid.journey_edges = vec!["e1".into(), "e1".into()];
+        assert!(!invalid.is_valid());
+        invalid.journey_edges = vec!["".into()];
+        assert!(!invalid.is_valid());
+        invalid.journey_edges = (0..=MAX_PRESENTATION_JOURNEY_EDGES)
+            .map(|i| format!("e{i}").into())
+            .collect();
+        assert!(!invalid.is_valid());
+    }
+
+    #[test]
+    fn presentation_playback_journey_hop_progression_and_loop_pause_are_deterministic() {
+        let mut playback = PresentationPlayback::default();
+        assert!(!playback.is_active());
+        assert!(playback.active_journey_hop_at(0.0).is_none());
+        assert!(playback.is_node_revealed("a"));
+        assert!(playback.is_edge_revealed("e1"));
+        assert!(!playback.is_node_focused("a"));
+
+        playback.active = true;
+        playback.dim_unrevealed = true;
+        playback.revealed_nodes.insert("a".into());
+        playback.revealed_edges.insert("e1".into());
+        playback.focus_nodes.insert("a".into());
+        playback.journey_edges = vec!["e1".into(), "e2".into()];
+        assert!(playback.is_active());
+        assert!(playback.is_node_revealed("a"));
+        assert!(!playback.is_node_revealed("b"));
+        assert!(playback.is_edge_revealed("e1"));
+        assert!(!playback.is_edge_revealed("e2"));
+        assert!(playback.is_node_focused("a"));
+        assert!(!playback.is_node_focused("b"));
+        assert_eq!(playback.journey_step("e1"), Some(0));
+        assert_eq!(playback.journey_step("e2"), Some(1));
+        assert_eq!(playback.journey_step("other"), None);
+
+        let hop = PRESENTATION_HOP_DURATION_SECS;
+        let pause = PRESENTATION_LOOP_PAUSE_SECS;
+        let cycle = 2.0 * hop + pause;
+        let assert_hop = |playback: &PresentationPlayback, secs: f32, idx: usize, t: f32| {
+            let (actual_idx, actual_t) = playback.active_journey_hop_at(secs).unwrap();
+            assert_eq!(actual_idx, idx, "hop index at {secs}");
+            assert!(
+                (actual_t - t).abs() < 1e-4,
+                "hop progress at {secs}: {actual_t} != {t}"
+            );
+        };
+        assert_hop(&playback, 0.0, 0, 0.0);
+        assert_hop(&playback, hop * 0.5, 0, 0.5);
+        assert_hop(&playback, hop, 1, 0.0);
+        assert_hop(&playback, hop * 1.5, 1, 0.5);
+        assert_hop(&playback, 2.0 * hop, 1, 1.0);
+        assert_hop(&playback, 2.0 * hop + pause * 0.5, 1, 1.0);
+        assert_hop(&playback, cycle, 0, 0.0);
+        assert_hop(&playback, cycle + hop * 0.25, 0, 0.25);
+
+        let started = std::time::Instant::now();
+        playback.started_at = started;
+        let (idx, t) = playback
+            .active_journey_hop(started + std::time::Duration::from_millis(575))
+            .unwrap();
+        assert_eq!(idx, 0);
+        assert!((t - 0.5).abs() < 1e-3);
+
+        playback.journey_edges.clear();
+        assert!(playback.active_journey_hop_at(0.0).is_none());
+
+        playback.clear();
+        assert!(!playback.is_active());
+        assert!(playback.revealed_nodes.is_empty());
+        assert!(playback.focus_nodes.is_empty());
+        assert!(playback.revealed_edges.is_empty());
+        assert!(playback.journey_edges.is_empty());
+        assert!(!playback.dim_unrevealed);
+        assert!(!playback.paused);
     }
 }

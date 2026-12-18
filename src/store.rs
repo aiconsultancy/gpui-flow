@@ -3438,6 +3438,7 @@ struct HistoryEntry {
     bookmarks: Vec<ViewportBookmark>,
     expanded_trunks: Vec<String>,
     layout_constraints: Vec<LayoutConstraint>,
+    presentation_frames: Vec<PresentationFrame>,
 }
 
 /// Opaque undo/redo stacks for a single page, used to preserve per-page
@@ -3463,6 +3464,10 @@ pub struct FlowState {
     pub expanded_trunks: Vec<String>,
     /// Persistent relative placement constraints enforced during layout runs.
     pub layout_constraints: Vec<LayoutConstraint>,
+    /// Saved presentation slides belonging to this document.
+    pub presentation_frames: Vec<PresentationFrame>,
+    /// Ephemeral presentation playback state (not part of document history).
+    pub presentation: PresentationPlayback,
     /// Ephemeral collaborator presence (not part of document history).
     pub collaborators: Vec<CollaboratorPresence>,
     /// Ephemeral search highlight (not part of document history).
@@ -3638,6 +3643,8 @@ impl FlowState {
             bookmarks: Vec::new(),
             expanded_trunks: Vec::new(),
             layout_constraints: Vec::new(),
+            presentation_frames: Vec::new(),
+            presentation: PresentationPlayback::default(),
             collaborators: Vec::new(),
             search_highlight: SearchHighlight::default(),
             isolated_layer: None,
@@ -3732,6 +3739,8 @@ impl FlowState {
         self.bookmarks.clear();
         self.expanded_trunks.clear();
         self.layout_constraints.clear();
+        self.presentation_frames.clear();
+        self.presentation.clear();
         self.collaborators.clear();
         self.search_highlight.clear();
         self.isolated_layer = None;
@@ -3790,6 +3799,7 @@ impl FlowState {
             bookmarks: self.bookmarks.clone(),
             expanded_trunks: self.expanded_trunks.clone(),
             layout_constraints: self.layout_constraints.clone(),
+            presentation_frames: self.presentation_frames.clone(),
         }
     }
 
@@ -3803,12 +3813,14 @@ impl FlowState {
         self.bookmarks = entry.bookmarks;
         self.expanded_trunks = entry.expanded_trunks;
         self.layout_constraints = entry.layout_constraints;
+        self.presentation_frames = entry.presentation_frames;
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
         self.clear_interactions();
         self.rebuild_lookup();
         self.prune_isolated_layer();
+        self.refresh_active_presentation();
     }
 
     /// Cancel gestures and clear cached presentation state after document replacement.
@@ -3867,6 +3879,17 @@ impl FlowState {
         let mut seen_parents: HashSet<NodeId> = HashSet::new();
         affected_parents.retain(|parent_id| seen_parents.insert(parent_id.clone()));
         self.push_undo();
+        let removed_nodes: HashSet<NodeId> = removed.iter().cloned().collect();
+        let removed_edges: HashSet<EdgeId> = self
+            .edges
+            .iter()
+            .filter(|edge| {
+                removed_nodes.contains(&edge.source)
+                    || removed_nodes.contains(&edge.target)
+                    || (edge.selected && edge.deletable)
+            })
+            .map(|edge| edge.id.clone())
+            .collect();
         self.edges.retain(|edge| {
             !removed.contains(&edge.source)
                 && !removed.contains(&edge.target)
@@ -3875,6 +3898,7 @@ impl FlowState {
         for id in &removed {
             self.remove_node_topology(id);
         }
+        self.prune_presentation_frames(&removed_nodes, &removed_edges);
         self.reflow_affected_parents(&affected_parents);
         self.clear_interactions();
         self.rebuild_lookup();
@@ -3906,10 +3930,18 @@ impl FlowState {
         }
         self.push_undo();
         self.edges.retain(|e| e.id != *id);
+        let removed_edges = HashSet::from([id.clone()]);
+        self.prune_presentation_frames(&HashSet::new(), &removed_edges);
         true
     }
 
     fn remove_node_topology(&mut self, id: &NodeId) {
+        let removed_edges: HashSet<EdgeId> = self
+            .edges
+            .iter()
+            .filter(|edge| edge.source == *id || edge.target == *id)
+            .map(|edge| edge.id.clone())
+            .collect();
         self.nodes.retain(|node| node.id != *id);
         self.edges
             .retain(|edge| edge.source != *id && edge.target != *id);
@@ -3928,6 +3960,8 @@ impl FlowState {
         if !self.collapse_node_visibility.is_empty() {
             self.recompute_collapsed_visibility();
         }
+        let removed_nodes = HashSet::from([id.clone()]);
+        self.prune_presentation_frames(&removed_nodes, &removed_edges);
         self.clear_interactions();
     }
 
@@ -4515,6 +4549,8 @@ impl FlowState {
                 }
                 EdgeChange::Remove { id } => {
                     self.edges.retain(|e| e.id != *id);
+                    let removed_edges = HashSet::from([id.clone()]);
+                    self.prune_presentation_frames(&HashSet::new(), &removed_edges);
                 }
             }
         }
@@ -8348,7 +8384,913 @@ impl FlowState {
             .map(|n| n.id.clone())
             .collect()
     }
+
+    fn presentation_frame_references_exist(&self, frame: &PresentationFrame) -> bool {
+        if let Some(target) = &frame.target_node
+            && self.get_node(target).is_none()
+        {
+            return false;
+        }
+        if frame
+            .reveal_nodes
+            .iter()
+            .any(|id| self.get_node(id).is_none())
+        {
+            return false;
+        }
+        if frame
+            .journey_edges
+            .iter()
+            .any(|id| !self.edges.iter().any(|edge| edge.id == *id))
+        {
+            return false;
+        }
+        true
+    }
+
+    fn validate_presentation_frames(&self, frames: &[PresentationFrame]) -> bool {
+        if frames.len() > MAX_PRESENTATION_FRAMES {
+            return false;
+        }
+        let mut ids: HashSet<&str> = HashSet::with_capacity(frames.len());
+        frames.iter().all(|frame| {
+            frame.is_valid()
+                && ids.insert(frame.id.as_str())
+                && self.presentation_frame_references_exist(frame)
+        })
+    }
+
+    fn refresh_active_presentation(&mut self) {
+        if !self.presentation.active {
+            return;
+        }
+        if self.presentation_frames.is_empty() {
+            self.presentation.clear();
+            return;
+        }
+        let paused = self.presentation.paused;
+        let started_at = self.presentation.started_at;
+        let index = self
+            .presentation
+            .frame_index
+            .min(self.presentation_frames.len() - 1);
+        let Some(mut next) = self.compute_presentation_playback(index) else {
+            self.presentation.clear();
+            return;
+        };
+        next.paused = paused;
+        next.started_at = started_at;
+        self.presentation = next;
+    }
+
+    fn prune_presentation_frames(
+        &mut self,
+        removed_nodes: &HashSet<NodeId>,
+        removed_edges: &HashSet<EdgeId>,
+    ) {
+        if !removed_nodes.is_empty() || !removed_edges.is_empty() {
+            for frame in &mut self.presentation_frames {
+                frame.reveal_nodes.retain(|id| !removed_nodes.contains(id));
+                if frame
+                    .target_node
+                    .as_ref()
+                    .is_some_and(|id| removed_nodes.contains(id))
+                {
+                    frame.target_node = None;
+                }
+                frame.journey_edges.retain(|id| !removed_edges.contains(id));
+            }
+        }
+        if self.presentation.active {
+            if self.presentation_frames.is_empty() {
+                self.presentation.clear();
+            } else {
+                self.refresh_active_presentation();
+            }
+        }
+    }
+
+    /// Replace all presentation frames in one undoable edit.
+    pub fn set_presentation_frames(&mut self, frames: Vec<PresentationFrame>) -> bool {
+        if !self.validate_presentation_frames(&frames) || self.presentation_frames == frames {
+            return false;
+        }
+        self.push_undo();
+        self.presentation_frames = frames;
+        self.refresh_active_presentation();
+        true
+    }
+
+    /// Return a stable unused identifier for a new presentation frame.
+    pub fn unique_presentation_frame_id(&self) -> String {
+        let mut index = 1usize;
+        loop {
+            let candidate = format!("slide-{index}");
+            if !self
+                .presentation_frames
+                .iter()
+                .any(|frame| frame.id == candidate)
+            {
+                return candidate;
+            }
+            index += 1;
+        }
+    }
+
+    /// Order an arbitrary selection of edges along their directed flow.
+    pub fn order_journey_edges(&self, edge_ids: &[EdgeId]) -> Vec<EdgeId> {
+        let wanted: HashSet<&str> = edge_ids.iter().map(|id| id.as_str()).collect();
+        let mut remaining: Vec<usize> = self
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, edge)| wanted.contains(edge.id.as_str()))
+            .map(|(index, _)| index)
+            .collect();
+        let mut ordered = Vec::with_capacity(remaining.len());
+        while !remaining.is_empty() {
+            let pos = remaining
+                .iter()
+                .position(|&index| {
+                    let source = &self.edges[index].source;
+                    !remaining
+                        .iter()
+                        .any(|&other| self.edges[other].target == *source)
+                })
+                .unwrap_or(0);
+            let edge_index = remaining.remove(pos);
+            ordered.push(self.edges[edge_index].id.clone());
+        }
+        ordered
+    }
+
+    /// Capture the current selection and viewport as a new presentation frame.
+    pub fn capture_presentation_frame(
+        &mut self,
+        title: impl Into<String>,
+        notes: impl Into<String>,
+        progressive: bool,
+    ) -> Option<String> {
+        if self.presentation_frames.len() >= MAX_PRESENTATION_FRAMES {
+            return None;
+        }
+        let title = title.into();
+        let title = title.trim().to_string();
+        let notes = notes.into();
+        let mut reveal_nodes: Vec<NodeId> = Vec::new();
+        let mut seen_nodes: HashSet<NodeId> = HashSet::new();
+        for node in &self.nodes {
+            if node.selected
+                && !node.hidden
+                && !node.user_hidden
+                && node.stroke_points.is_empty()
+                && seen_nodes.insert(node.id.clone())
+            {
+                reveal_nodes.push(node.id.clone());
+            }
+        }
+        let selected_edges: Vec<EdgeId> = self
+            .edges
+            .iter()
+            .filter(|edge| edge.selected && !edge.hidden && !edge.temporary)
+            .map(|edge| edge.id.clone())
+            .collect();
+        let journey_edges = self.order_journey_edges(&selected_edges);
+        for edge_id in &journey_edges {
+            let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id) else {
+                continue;
+            };
+            for endpoint in [&edge.source, &edge.target] {
+                if self.get_node(endpoint).is_some() && seen_nodes.insert(endpoint.clone()) {
+                    reveal_nodes.push(endpoint.clone());
+                }
+            }
+        }
+        let progressive = progressive && (!reveal_nodes.is_empty() || !journey_edges.is_empty());
+        let id = self.unique_presentation_frame_id();
+        let frame = PresentationFrame {
+            id: id.clone(),
+            title,
+            notes,
+            viewport: Some(self.viewport),
+            target_node: None,
+            reveal_nodes,
+            progressive,
+            journey_edges,
+        };
+        if !frame.is_valid() || !self.presentation_frame_references_exist(&frame) {
+            return None;
+        }
+        self.push_undo();
+        self.presentation_frames.push(frame);
+        self.refresh_active_presentation();
+        Some(id)
+    }
+
+    /// Replace an existing presentation frame in one undoable edit.
+    pub fn update_presentation_frame(&mut self, id: &str, updated: PresentationFrame) -> bool {
+        let Some(index) = self
+            .presentation_frames
+            .iter()
+            .position(|frame| frame.id == id)
+        else {
+            return false;
+        };
+        if !updated.is_valid() || !self.presentation_frame_references_exist(&updated) {
+            return false;
+        }
+        if self
+            .presentation_frames
+            .iter()
+            .enumerate()
+            .any(|(other_index, frame)| other_index != index && frame.id == updated.id)
+        {
+            return false;
+        }
+        if self.presentation_frames[index] == updated {
+            return false;
+        }
+        self.push_undo();
+        self.presentation_frames[index] = updated;
+        if self.presentation.active && self.presentation.frame_index == index {
+            self.presentation.started_at = std::time::Instant::now();
+            self.presentation.paused = false;
+        }
+        self.refresh_active_presentation();
+        true
+    }
+
+    /// Remove a presentation frame by id, keeping active playback consistent.
+    pub fn remove_presentation_frame(&mut self, id: &str) -> bool {
+        let Some(index) = self
+            .presentation_frames
+            .iter()
+            .position(|frame| frame.id == id)
+        else {
+            return false;
+        };
+        self.push_undo();
+        self.presentation_frames.remove(index);
+        if self.presentation.active {
+            if self.presentation_frames.is_empty() {
+                self.presentation.clear();
+            } else {
+                let old = self.presentation.frame_index;
+                let next = if old > index {
+                    old - 1
+                } else {
+                    old.min(self.presentation_frames.len() - 1)
+                };
+                if next != old || old == index {
+                    self.presentation.started_at = std::time::Instant::now();
+                    self.presentation.paused = false;
+                }
+                self.presentation.frame_index = next;
+                self.refresh_active_presentation();
+            }
+        }
+        true
+    }
+
+    /// Reorder presentation frames in one undoable edit.
+    pub fn move_presentation_frame(&mut self, from: usize, to: usize) -> bool {
+        let len = self.presentation_frames.len();
+        if from >= len || to >= len || from == to {
+            return false;
+        }
+        let active_id = if self.presentation.active {
+            self.presentation_frames
+                .get(self.presentation.frame_index)
+                .map(|frame| frame.id.clone())
+        } else {
+            None
+        };
+        self.push_undo();
+        let frame = self.presentation_frames.remove(from);
+        self.presentation_frames.insert(to, frame);
+        if self.presentation.active {
+            if let Some(id) = active_id
+                && let Some(index) = self
+                    .presentation_frames
+                    .iter()
+                    .position(|frame| frame.id == id)
+                && index != self.presentation.frame_index
+            {
+                self.presentation.frame_index = index;
+                self.presentation.started_at = std::time::Instant::now();
+                self.presentation.paused = false;
+            }
+            self.refresh_active_presentation();
+        }
+        true
+    }
+
+    /// Build a deterministic topology-aware default presentation walkthrough.
+    pub fn build_default_presentation_frames(&self) -> Vec<PresentationFrame> {
+        let visible: Vec<&FlowNode> = self
+            .nodes
+            .iter()
+            .filter(|node| !node.hidden && !node.user_hidden && node.stroke_points.is_empty())
+            .collect();
+        if visible.is_empty() {
+            return Vec::new();
+        }
+        let non_boundary: Vec<&FlowNode> = visible
+            .iter()
+            .copied()
+            .filter(|node| !self.is_boundary_container(node.id.as_str()))
+            .collect();
+        let mut selected_nodes: Vec<&FlowNode> = if non_boundary.is_empty() {
+            visible
+        } else {
+            non_boundary
+        };
+        selected_nodes.sort_by(|a, b| {
+            a.position
+                .x
+                .total_cmp(&b.position.x)
+                .then_with(|| a.position.y.total_cmp(&b.position.y))
+                .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+        });
+        let node_set: HashSet<&str> = selected_nodes.iter().map(|node| node.id.as_str()).collect();
+        let visible_edges: Vec<&FlowEdge> = self
+            .edges
+            .iter()
+            .filter(|edge| {
+                !edge.hidden
+                    && !edge.temporary
+                    && node_set.contains(edge.source.as_str())
+                    && node_set.contains(edge.target.as_str())
+            })
+            .collect();
+
+        let mut indegree: HashMap<&str, usize> = selected_nodes
+            .iter()
+            .map(|node| (node.id.as_str(), 0usize))
+            .collect();
+        let mut outgoing: HashMap<&str, Vec<&FlowEdge>> = HashMap::new();
+        for edge in &visible_edges {
+            if let Some(count) = indegree.get_mut(edge.target.as_str()) {
+                *count += 1;
+            }
+            outgoing
+                .entry(edge.source.as_str())
+                .or_default()
+                .push(*edge);
+        }
+
+        let mut ranks: HashMap<&str, usize> = HashMap::with_capacity(selected_nodes.len());
+        let mut remaining: Vec<usize> = (0..selected_nodes.len()).collect();
+        while !remaining.is_empty() {
+            let chosen = remaining
+                .iter()
+                .copied()
+                .filter(|&index| {
+                    indegree
+                        .get(selected_nodes[index].id.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        == 0
+                })
+                .min()
+                .or_else(|| remaining.iter().copied().min())
+                .unwrap_or(0);
+            let chosen_id = selected_nodes[chosen].id.as_str();
+            let rank = visible_edges
+                .iter()
+                .filter(|edge| edge.target.as_str() == chosen_id)
+                .filter_map(|edge| ranks.get(edge.source.as_str()).map(|rank| rank + 1))
+                .max()
+                .unwrap_or(0);
+            ranks.insert(chosen_id, rank);
+            remaining.retain(|&index| index != chosen);
+            if let Some(count) = indegree.get_mut(chosen_id) {
+                *count = 0;
+            }
+            if let Some(edges) = outgoing.get(chosen_id) {
+                for edge in edges {
+                    if edge.target.as_str() != chosen_id
+                        && let Some(count) = indegree.get_mut(edge.target.as_str())
+                    {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+
+        let max_rank = ranks.values().copied().max().unwrap_or(0);
+        let rank_groups: Vec<Vec<usize>> = (0..=max_rank)
+            .filter_map(|rank| {
+                let group: Vec<usize> = (0..selected_nodes.len())
+                    .filter(|&index| ranks.get(selected_nodes[index].id.as_str()) == Some(&rank))
+                    .collect();
+                (!group.is_empty()).then_some(group)
+            })
+            .collect();
+        if rank_groups.is_empty() {
+            return Vec::new();
+        }
+        let step_count = rank_groups.len().min(6);
+        let mut bucket_nodes: Vec<Vec<usize>> = vec![Vec::new(); step_count];
+        let mut bucket_rank_min: Vec<usize> = vec![usize::MAX; step_count];
+        for (rank_index, group) in rank_groups.iter().enumerate() {
+            let bucket = rank_index * step_count / rank_groups.len();
+            bucket_nodes[bucket].extend(group.iter().copied());
+            bucket_rank_min[bucket] = bucket_rank_min[bucket].min(rank_index);
+        }
+
+        let mut frames: Vec<PresentationFrame> = Vec::new();
+        frames.push(PresentationFrame {
+            id: "overview".into(),
+            title: "Overview".into(),
+            notes: "Full architecture overview".into(),
+            viewport: None,
+            target_node: None,
+            reveal_nodes: Vec::new(),
+            progressive: false,
+            journey_edges: Vec::new(),
+        });
+        let mut revealed_before: HashSet<&str> = HashSet::new();
+        for (step, nodes_in_step) in bucket_nodes.iter().enumerate() {
+            if nodes_in_step.is_empty() {
+                continue;
+            }
+            let mut sorted_nodes = nodes_in_step.clone();
+            sorted_nodes.sort_unstable();
+            let reveal_nodes: Vec<NodeId> = sorted_nodes
+                .iter()
+                .map(|&index| selected_nodes[index].id.clone())
+                .collect();
+            let current_set: HashSet<&str> = sorted_nodes
+                .iter()
+                .map(|&index| selected_nodes[index].id.as_str())
+                .collect();
+            let min_rank = bucket_rank_min[step];
+            let journey_candidates: Vec<EdgeId> = visible_edges
+                .iter()
+                .filter(|edge| {
+                    if !current_set.contains(edge.target.as_str()) {
+                        return false;
+                    }
+                    if revealed_before.contains(edge.source.as_str()) {
+                        return true;
+                    }
+                    current_set.contains(edge.source.as_str())
+                        && ranks
+                            .get(edge.source.as_str())
+                            .copied()
+                            .unwrap_or(usize::MAX)
+                            < ranks
+                                .get(edge.target.as_str())
+                                .copied()
+                                .unwrap_or(usize::MAX)
+                        && ranks
+                            .get(edge.target.as_str())
+                            .copied()
+                            .unwrap_or(usize::MAX)
+                            >= min_rank
+                })
+                .map(|edge| edge.id.clone())
+                .collect();
+            let journey_edges = self.order_journey_edges(&journey_candidates);
+            frames.push(PresentationFrame {
+                id: format!("step-{}", step + 1),
+                title: format!("Step {}", step + 1),
+                notes: String::new(),
+                viewport: None,
+                target_node: None,
+                reveal_nodes,
+                progressive: true,
+                journey_edges,
+            });
+            for &index in &sorted_nodes {
+                revealed_before.insert(selected_nodes[index].id.as_str());
+            }
+        }
+
+        let incoming: HashSet<&str> = visible_edges
+            .iter()
+            .map(|edge| edge.target.as_str())
+            .collect();
+        let sinks: HashSet<&str> = selected_nodes
+            .iter()
+            .filter(|node| !outgoing.contains_key(node.id.as_str()))
+            .map(|node| node.id.as_str())
+            .collect();
+        let mut starts: Vec<&str> = selected_nodes
+            .iter()
+            .filter(|node| {
+                !incoming.contains(node.id.as_str()) && outgoing.contains_key(node.id.as_str())
+            })
+            .map(|node| node.id.as_str())
+            .collect();
+        if starts.is_empty() {
+            starts = selected_nodes.iter().map(|node| node.id.as_str()).collect();
+        }
+        let has_sinks = !sinks.is_empty();
+        let journey_path =
+            find_longest_presentation_journey(&outgoing, &starts, &sinks, has_sinks, 12);
+        if journey_path.len() >= 2 {
+            let already_covered = frames.last().is_some_and(|last| {
+                last.journey_edges == journey_path
+                    || journey_path
+                        .iter()
+                        .all(|id| last.journey_edges.contains(id))
+            });
+            if !already_covered {
+                let mut reveal_nodes: Vec<NodeId> = Vec::new();
+                let mut seen: HashSet<NodeId> = HashSet::new();
+                if let Some(first) = self.edges.iter().find(|edge| edge.id == journey_path[0])
+                    && seen.insert(first.source.clone())
+                {
+                    reveal_nodes.push(first.source.clone());
+                }
+                for edge_id in &journey_path {
+                    if let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id)
+                        && seen.insert(edge.target.clone())
+                    {
+                        reveal_nodes.push(edge.target.clone());
+                    }
+                }
+                frames.push(PresentationFrame {
+                    id: "journey".into(),
+                    title: "End-to-end request journey".into(),
+                    notes: String::new(),
+                    viewport: None,
+                    target_node: None,
+                    reveal_nodes,
+                    progressive: true,
+                    journey_edges: journey_path,
+                });
+            }
+        }
+        frames
+    }
+
+    /// Generate and store the default presentation walkthrough as one undo step.
+    pub fn generate_default_presentation(&mut self) -> usize {
+        let frames = self.build_default_presentation_frames();
+        if frames.is_empty() {
+            return 0;
+        }
+        let count = frames.len();
+        self.set_presentation_frames(frames);
+        count
+    }
+
+    /// Compute the ephemeral playback state for a presentation frame.
+    pub fn compute_presentation_playback(
+        &self,
+        frame_index: usize,
+    ) -> Option<PresentationPlayback> {
+        let frame = self.presentation_frames.get(frame_index)?;
+        let mut focus_nodes: HashSet<NodeId> = HashSet::new();
+        for id in &frame.reveal_nodes {
+            if self.get_node(id).is_some() {
+                focus_nodes.insert(id.clone());
+            }
+        }
+        if let Some(target) = &frame.target_node
+            && self.get_node(target).is_some()
+        {
+            focus_nodes.insert(target.clone());
+        }
+        let journey_edges: Vec<EdgeId> = frame
+            .journey_edges
+            .iter()
+            .filter(|id| self.edges.iter().any(|edge| edge.id == **id))
+            .cloned()
+            .collect();
+        for edge_id in &journey_edges {
+            let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id) else {
+                continue;
+            };
+            if self.get_node(&edge.source).is_some() {
+                focus_nodes.insert(edge.source.clone());
+            }
+            if self.get_node(&edge.target).is_some() {
+                focus_nodes.insert(edge.target.clone());
+            }
+        }
+        let dim_unrevealed = frame.progressive;
+        let revealed_nodes: HashSet<NodeId> = if frame.progressive {
+            let mut revealed = HashSet::new();
+            for earlier in self.presentation_frames.iter().take(frame_index + 1) {
+                if !earlier.progressive {
+                    continue;
+                }
+                for id in &earlier.reveal_nodes {
+                    if self.get_node(id).is_some() {
+                        revealed.insert(id.clone());
+                    }
+                }
+                if let Some(target) = &earlier.target_node
+                    && self.get_node(target).is_some()
+                {
+                    revealed.insert(target.clone());
+                }
+                for edge_id in &earlier.journey_edges {
+                    let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id) else {
+                        continue;
+                    };
+                    if self.get_node(&edge.source).is_some() {
+                        revealed.insert(edge.source.clone());
+                    }
+                    if self.get_node(&edge.target).is_some() {
+                        revealed.insert(edge.target.clone());
+                    }
+                }
+            }
+            revealed.extend(focus_nodes.iter().cloned());
+            let base: Vec<NodeId> = revealed.iter().cloned().collect();
+            let mut extra: HashSet<NodeId> = HashSet::new();
+            for id in &base {
+                if let Some(node) = self.get_node(id) {
+                    let mut cursor = node.parent_id.clone();
+                    let mut steps = 0;
+                    while let Some(parent_id) = cursor {
+                        if steps >= 32 {
+                            break;
+                        }
+                        steps += 1;
+                        let Some(ancestor) = self.get_node(&parent_id) else {
+                            break;
+                        };
+                        if ancestor.node_type.as_deref() == Some("Boundary")
+                            || self.is_boundary_container(ancestor.id.as_str())
+                        {
+                            extra.insert(ancestor.id.clone());
+                        }
+                        cursor = ancestor.parent_id.clone();
+                    }
+                }
+                if let Some(proxy) = self.resolved_endpoint_id(id.as_str()) {
+                    extra.insert(proxy);
+                }
+            }
+            revealed.extend(extra);
+            revealed
+        } else {
+            focus_nodes.clone()
+        };
+        let mut revealed_edges: HashSet<EdgeId> = journey_edges.iter().cloned().collect();
+        if dim_unrevealed {
+            for edge in &self.edges {
+                let (Some(source), Some(target)) = (
+                    self.resolved_endpoint_id(edge.source.as_str()),
+                    self.resolved_endpoint_id(edge.target.as_str()),
+                ) else {
+                    continue;
+                };
+                if revealed_nodes.contains(&source) && revealed_nodes.contains(&target) {
+                    revealed_edges.insert(edge.id.clone());
+                }
+            }
+        }
+        Some(PresentationPlayback {
+            active: true,
+            frame_index,
+            revealed_nodes,
+            focus_nodes,
+            revealed_edges,
+            journey_edges,
+            dim_unrevealed,
+            started_at: std::time::Instant::now(),
+            paused: false,
+        })
+    }
+
+    /// Start presenting at a frame index.
+    pub fn start_presentation(
+        &mut self,
+        frame_index: usize,
+        container_w: f32,
+        container_h: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        self.goto_presentation_frame(frame_index, container_w, container_h, reduce_motion)
+    }
+
+    /// Jump to a presentation frame, updating playback and framing the camera.
+    pub fn goto_presentation_frame(
+        &mut self,
+        frame_index: usize,
+        container_w: f32,
+        container_h: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        let Some(playback) = self.compute_presentation_playback(frame_index) else {
+            return false;
+        };
+        let frame = self.presentation_frames[frame_index].clone();
+        self.presentation = playback;
+        self.clear_selection();
+        self.search_highlight.clear();
+        self.isolated_layer = None;
+        self.focused_element = None;
+        self.context_menu = None;
+        let duration_ms = if reduce_motion {
+            0
+        } else {
+            CAMERA_TRANSITION_MS
+        };
+        if let Some(viewport) = frame.viewport {
+            self.animate_viewport_to(viewport, duration_ms);
+            return true;
+        }
+        if let Some(target) = frame.target_node.as_ref()
+            && self.focus_region(
+                target.as_str(),
+                56.0,
+                container_w,
+                container_h,
+                reduce_motion,
+            )
+        {
+            return true;
+        }
+        let focus_ids: Vec<NodeId> = self.presentation.focus_nodes.iter().cloned().collect();
+        if !focus_ids.is_empty()
+            && self.fit_nodes_animated(&focus_ids, 72.0, container_w, container_h, duration_ms)
+        {
+            return true;
+        }
+        self.fit_view_animated(56.0, container_w, container_h, duration_ms);
+        true
+    }
+
+    fn fit_nodes_animated(
+        &mut self,
+        node_ids: &[NodeId],
+        padding: f32,
+        container_width: f32,
+        container_height: f32,
+        duration_ms: u64,
+    ) -> bool {
+        if !container_width.is_finite()
+            || !container_height.is_finite()
+            || container_width <= 0.0
+            || container_height <= 0.0
+        {
+            return false;
+        }
+        let mut resolved_ids: Vec<NodeId> = Vec::new();
+        for id in node_ids {
+            let Some(visible_id) = self.resolved_endpoint_id(id.as_str()) else {
+                continue;
+            };
+            if !resolved_ids.contains(&visible_id) {
+                resolved_ids.push(visible_id);
+            }
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        let mut any = false;
+        for id in &resolved_ids {
+            let Some(node) = self.get_node(id) else {
+                continue;
+            };
+            if node.hidden || node.user_hidden {
+                continue;
+            }
+            let (width, height) = node.dimensions();
+            if !width.is_finite()
+                || !height.is_finite()
+                || !node.position.x.is_finite()
+                || !node.position.y.is_finite()
+            {
+                continue;
+            }
+            min_x = min_x.min(node.position.x);
+            min_y = min_y.min(node.position.y);
+            max_x = max_x.max(node.position.x + width);
+            max_y = max_y.max(node.position.y + height);
+            any = true;
+        }
+        if !any {
+            return false;
+        }
+        let content_width = (max_x - min_x + padding * 2.0).max(1.0);
+        let content_height = (max_y - min_y + padding * 2.0).max(1.0);
+        let zoom = (container_width / content_width)
+            .min(container_height / content_height)
+            .clamp(self.min_zoom, self.max_zoom.min(1.35));
+        let target = Viewport {
+            x: (container_width - content_width * zoom) / 2.0 - (min_x - padding) * zoom,
+            y: (container_height - content_height * zoom) / 2.0 - (min_y - padding) * zoom,
+            zoom,
+        };
+        self.animate_viewport_to(target, duration_ms);
+        true
+    }
+
+    /// Step forward or backward through presentation frames.
+    pub fn step_presentation(
+        &mut self,
+        delta: isize,
+        container_w: f32,
+        container_h: f32,
+        reduce_motion: bool,
+    ) -> bool {
+        if !self.presentation.active || self.presentation_frames.is_empty() {
+            return false;
+        }
+        let len = self.presentation_frames.len() as isize;
+        let current = self.presentation.frame_index as isize;
+        let next = current.saturating_add(delta).clamp(0, len - 1);
+        if next == current {
+            return false;
+        }
+        self.goto_presentation_frame(next as usize, container_w, container_h, reduce_motion)
+    }
+
+    /// Toggle the presentation journey animation pause state.
+    pub fn toggle_presentation_pause(&mut self) -> bool {
+        if !self.presentation.active {
+            return false;
+        }
+        self.presentation.paused = !self.presentation.paused;
+        if !self.presentation.paused {
+            self.presentation.started_at = std::time::Instant::now();
+        }
+        true
+    }
+
+    /// Stop presentation playback and clear its ephemeral state.
+    pub fn stop_presentation(&mut self) -> bool {
+        let was_active = self.presentation.active;
+        self.presentation.clear();
+        was_active
+    }
 }
+
+struct JourneySearch<'a> {
+    adjacency: &'a HashMap<&'a str, Vec<&'a FlowEdge>>,
+    sinks: &'a HashSet<&'a str>,
+    require_sink: bool,
+    max_hops: usize,
+    best: Vec<EdgeId>,
+    budget: usize,
+}
+
+impl<'a> JourneySearch<'a> {
+    fn walk(&mut self, node: &'a str, visited: &mut HashSet<&'a str>, path: &mut Vec<EdgeId>) {
+        if self.budget == 0 {
+            return;
+        }
+        self.budget -= 1;
+        let at_end = path.len() >= self.max_hops;
+        let is_sink = self.sinks.contains(node);
+        if path.len() > self.best.len() && (!self.require_sink || is_sink || at_end) {
+            self.best = path.clone();
+        }
+        if at_end {
+            return;
+        }
+        let Some(edges) = self.adjacency.get(node) else {
+            return;
+        };
+        for &edge in edges {
+            let target = edge.target.as_str();
+            if target == node || !visited.insert(target) {
+                continue;
+            }
+            path.push(edge.id.clone());
+            self.walk(target, visited, path);
+            path.pop();
+            visited.remove(target);
+        }
+    }
+}
+
+fn find_longest_presentation_journey<'a>(
+    adjacency: &'a HashMap<&'a str, Vec<&'a FlowEdge>>,
+    starts: &[&'a str],
+    sinks: &'a HashSet<&'a str>,
+    require_sink: bool,
+    max_hops: usize,
+) -> Vec<EdgeId> {
+    let mut search = JourneySearch {
+        adjacency,
+        sinks,
+        require_sink,
+        max_hops,
+        best: Vec::new(),
+        budget: 8192,
+    };
+    for &start in starts {
+        if search.budget == 0 {
+            break;
+        }
+        let mut visited: HashSet<&'a str> = HashSet::from([start]);
+        let mut path = Vec::new();
+        search.walk(start, &mut visited, &mut path);
+    }
+    search.best
+}
+
 #[cfg(test)]
 mod trunk_state_tests {
     use super::*;
@@ -9417,5 +10359,800 @@ mod linked_page_tests {
         state.open_document(page_one_nodes, page_one_edges, initial_viewport);
         state.restore_page_history(page_one_history);
         assert!(state.can_undo());
+    }
+}
+#[cfg(test)]
+mod presentation_state_tests {
+    use super::*;
+
+    fn frame(
+        id: &str,
+        title: &str,
+        reveal: &[&str],
+        progressive: bool,
+        journey: &[&str],
+    ) -> PresentationFrame {
+        PresentationFrame {
+            id: id.into(),
+            title: title.into(),
+            notes: String::new(),
+            viewport: None,
+            target_node: None,
+            reveal_nodes: reveal.iter().map(|id| (*id).into()).collect(),
+            progressive,
+            journey_edges: journey.iter().map(|id| (*id).into()).collect(),
+        }
+    }
+
+    fn linear_state() -> FlowState {
+        FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(120.0, 60.0),
+                FlowNode::new("b", 300.0, 0.0).size(120.0, 60.0),
+                FlowNode::new("c", 600.0, 0.0).size(120.0, 60.0),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b").edge_type(EdgeType::Straight),
+                FlowEdge::new("e2", "b", "c").edge_type(EdgeType::Straight),
+            ],
+        )
+    }
+
+    #[test]
+    fn frames_undo_redo_while_playback_is_ephemeral_and_open_document_resets() {
+        let mut state = linear_state();
+        let frames = vec![
+            frame("f1", "First", &["a"], false, &[]),
+            frame("f2", "Second", &["b"], true, &["e1"]),
+        ];
+        assert!(state.set_presentation_frames(frames.clone()));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_presentation_frames(frames.clone()));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.presentation_frames, frames);
+
+        assert!(state.start_presentation(1, 800.0, 600.0, true));
+        assert!(state.presentation.active);
+        assert_eq!(state.presentation.frame_index, 1);
+        assert!(state.undo());
+        assert!(state.presentation_frames.is_empty());
+        assert!(!state.presentation.active);
+        assert!(state.redo());
+        assert_eq!(state.presentation_frames, frames);
+        assert!(!state.presentation.active);
+
+        assert!(state.start_presentation(0, 800.0, 600.0, true));
+        state.open_document(
+            vec![FlowNode::new("x", 0.0, 0.0)],
+            vec![],
+            Viewport {
+                x: 5.0,
+                y: 6.0,
+                zoom: 1.0,
+            },
+        );
+        assert!(state.presentation_frames.is_empty());
+        assert!(!state.presentation.active);
+        assert!(!state.undo());
+    }
+
+    #[test]
+    fn set_presentation_frames_validates_limits_ids_references_and_noops() {
+        let mut state = linear_state();
+        assert!(!state.set_presentation_frames(vec![frame("a", "A", &["missing"], false, &[])]));
+        assert!(!state.set_presentation_frames(vec![frame("a", "A", &["a"], false, &["missing"])]));
+        assert!(
+            !state.set_presentation_frames(
+                vec![frame("a", "A", &[], false, &[])]
+                    .into_iter()
+                    .chain(std::iter::once(PresentationFrame {
+                        target_node: Some("missing".into()),
+                        ..frame("b", "B", &[], false, &[])
+                    }))
+                    .collect()
+            )
+        );
+        assert!(!state.set_presentation_frames(vec![
+            frame("a", "A", &[], false, &[]),
+            frame("a", "Duplicate", &[], false, &[]),
+        ]));
+        assert!(!state.set_presentation_frames(vec![frame("a", "", &[], false, &[])]));
+        let too_many: Vec<PresentationFrame> = (0..=MAX_PRESENTATION_FRAMES)
+            .map(|index| frame(&format!("f{index}"), "Frame", &[], false, &[]))
+            .collect();
+        assert!(!state.set_presentation_frames(too_many));
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(state.set_presentation_frames(vec![
+            frame("slide-1", "One", &[], false, &[]),
+            frame("slide-3", "Three", &[], false, &[]),
+        ]));
+        assert_eq!(state.unique_presentation_frame_id(), "slide-2");
+        assert_eq!(state.undo_depth(), 1);
+        let current = state.presentation_frames.clone();
+        assert!(!state.set_presentation_frames(current));
+        assert_eq!(state.undo_depth(), 1);
+    }
+
+    #[test]
+    fn update_move_remove_frames_are_single_undo_and_track_active_playback() {
+        let mut state = linear_state();
+        let frames = vec![
+            frame("f1", "One", &["a"], false, &[]),
+            frame("f2", "Two", &["b"], true, &["e1"]),
+            frame("f3", "Three", &["c"], false, &["e2"]),
+        ];
+        assert!(state.set_presentation_frames(frames));
+        assert_eq!(state.undo_depth(), 1);
+
+        let current = state.presentation_frames[1].clone();
+        assert!(!state.update_presentation_frame("f2", current.clone()));
+        let mut duplicate = current.clone();
+        duplicate.id = "f1".into();
+        assert!(!state.update_presentation_frame("f2", duplicate));
+        let mut missing_target = current.clone();
+        missing_target.target_node = Some("missing".into());
+        assert!(!state.update_presentation_frame("f2", missing_target));
+        assert!(!state.update_presentation_frame("missing", current.clone()));
+
+        let mut updated = current.clone();
+        updated.title = "Updated".into();
+        updated.notes = "More detail".into();
+        assert!(state.update_presentation_frame("f2", updated.clone()));
+        assert_eq!(state.undo_depth(), 2);
+        assert_eq!(state.presentation_frames[1], updated);
+        assert!(state.undo());
+        assert_eq!(state.presentation_frames[1], current);
+        assert!(state.redo());
+
+        assert!(!state.move_presentation_frame(0, 0));
+        assert!(!state.move_presentation_frame(0, 3));
+        assert!(state.move_presentation_frame(0, 2));
+        assert_eq!(state.undo_depth(), 3);
+        let ids: Vec<&str> = state
+            .presentation_frames
+            .iter()
+            .map(|frame| frame.id.as_str())
+            .collect();
+        assert_eq!(ids, ["f2", "f3", "f1"]);
+
+        assert!(state.start_presentation(1, 800.0, 600.0, true));
+        assert_eq!(state.presentation_frames[1].id, "f3");
+        assert!(state.move_presentation_frame(1, 0));
+        assert_eq!(state.presentation.frame_index, 0);
+        assert_eq!(state.presentation_frames[0].id, "f3");
+
+        assert!(state.remove_presentation_frame("f3"));
+        assert!(state.presentation.active);
+        assert_eq!(state.presentation.frame_index, 0);
+        assert_eq!(state.presentation_frames[0].id, "f2");
+        assert!(!state.remove_presentation_frame("missing"));
+        let undo_depth = state.undo_depth();
+        state.remove_presentation_frame("f2");
+        assert_eq!(state.undo_depth(), undo_depth + 1);
+        assert!(state.presentation.active);
+        assert_eq!(state.presentation_frames.len(), 1);
+        state.remove_presentation_frame("f1");
+        assert!(!state.presentation.active);
+        assert!(state.presentation_frames.is_empty());
+    }
+
+    #[test]
+    fn deleting_nodes_and_edges_prunes_frame_references_and_refreshes_playback() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 200.0, 0.0),
+                FlowNode::new("c", 400.0, 0.0),
+                FlowNode::new("d", 600.0, 0.0),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b"),
+                FlowEdge::new("e2", "b", "c"),
+                FlowEdge::new("e3", "c", "d"),
+                FlowEdge::new("e4", "a", "d"),
+            ],
+        );
+        let mut first = frame("f1", "Flow", &["a", "b", "c"], true, &["e1", "e2"]);
+        first.target_node = Some("b".into());
+        assert!(state.set_presentation_frames(vec![first]));
+        assert!(state.start_presentation(0, 800.0, 600.0, true));
+        assert!(state.presentation.focus_nodes.contains(&NodeId::from("b")));
+
+        assert!(state.delete_node(&"b".into()));
+        let saved = &state.presentation_frames[0];
+        assert_eq!(saved.target_node, None);
+        assert_eq!(
+            saved.reveal_nodes,
+            vec![NodeId::from("a"), NodeId::from("c")]
+        );
+        assert!(saved.journey_edges.is_empty());
+        assert!(saved.is_valid());
+        assert!(state.presentation.active);
+        assert!(!state.presentation.focus_nodes.contains(&NodeId::from("b")));
+        assert!(state.presentation.journey_edges.is_empty());
+        assert!(
+            state
+                .presentation
+                .revealed_nodes
+                .contains(&NodeId::from("a"))
+        );
+        assert!(
+            state
+                .presentation
+                .revealed_nodes
+                .contains(&NodeId::from("c"))
+        );
+
+        let mut second_state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 200.0, 0.0),
+                FlowNode::new("c", 400.0, 0.0),
+                FlowNode::new("d", 600.0, 0.0),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b"),
+                FlowEdge::new("e2", "b", "c"),
+                FlowEdge::new("e3", "c", "d"),
+                FlowEdge::new("e4", "a", "d"),
+            ],
+        );
+        let mut selected_frame = frame(
+            "f1",
+            "Flow",
+            &["a", "b", "c", "d"],
+            true,
+            &["e2", "e3", "e4"],
+        );
+        selected_frame.target_node = Some("c".into());
+        assert!(second_state.set_presentation_frames(vec![selected_frame]));
+        second_state.get_node_mut(&"c".into()).unwrap().selected = true;
+        let edge = second_state
+            .edges
+            .iter_mut()
+            .find(|edge| edge.id == "e4")
+            .unwrap();
+        edge.selected = true;
+        assert!(second_state.delete_selected());
+        let saved = &second_state.presentation_frames[0];
+        assert_eq!(saved.target_node, None);
+        assert_eq!(
+            saved.reveal_nodes,
+            vec![NodeId::from("a"), NodeId::from("b"), NodeId::from("d")]
+        );
+        assert!(saved.journey_edges.is_empty());
+        assert!(saved.is_valid());
+
+        let mut edge_state = linear_state();
+        assert!(edge_state.set_presentation_frames(vec![frame(
+            "f1",
+            "Flow",
+            &["a", "b", "c"],
+            false,
+            &["e2"]
+        )]));
+        assert!(edge_state.delete_edge(&"e2".into()));
+        assert!(edge_state.presentation_frames[0].journey_edges.is_empty());
+    }
+
+    #[test]
+    fn capture_frame_orders_selected_chain_captures_viewport_and_skips_ink_and_hidden() {
+        let mut nodes = vec![
+            FlowNode::new("a", 0.0, 0.0),
+            FlowNode::new("b", 200.0, 0.0),
+            FlowNode::new("c", 400.0, 0.0),
+            FlowNode::new("ink", 600.0, 0.0),
+            FlowNode::new("hidden", 800.0, 0.0),
+        ];
+        nodes[3].stroke_points = vec![FlowPoint::new(0.2, 0.2)];
+        nodes[3].selected = true;
+        nodes[4].selected = true;
+        nodes[4].hidden = true;
+        nodes[1].selected = true;
+        let mut state = FlowState::new(
+            nodes,
+            vec![
+                FlowEdge::new("e-bc", "b", "c").edge_type(EdgeType::Straight),
+                FlowEdge::new("e-ab", "a", "b").edge_type(EdgeType::Straight),
+                FlowEdge::new("e-unselected", "a", "c").edge_type(EdgeType::Straight),
+            ],
+        );
+        state.edges[0].selected = true;
+        state.edges[1].selected = true;
+        state.viewport = Viewport {
+            x: 12.5,
+            y: -7.25,
+            zoom: 1.4,
+        };
+
+        let id = state
+            .capture_presentation_frame("  Captured chain  ", "notes text", true)
+            .expect("frame captured");
+        assert_eq!(id, "slide-1");
+        assert_eq!(state.undo_depth(), 1);
+        let frame = state.presentation_frames.last().unwrap();
+        assert_eq!(frame.id, "slide-1");
+        assert_eq!(frame.title, "Captured chain");
+        assert_eq!(frame.notes, "notes text");
+        assert_eq!(frame.viewport, Some(state.viewport));
+        assert_eq!(frame.target_node, None);
+        assert_eq!(
+            frame.journey_edges,
+            vec![EdgeId::from("e-ab"), EdgeId::from("e-bc")]
+        );
+        assert_eq!(
+            frame.reveal_nodes,
+            vec![NodeId::from("b"), NodeId::from("a"), NodeId::from("c")]
+        );
+        assert!(frame.progressive);
+        assert!(frame.is_valid());
+
+        assert!(state.undo());
+        assert!(state.presentation_frames.is_empty());
+
+        state.clear_selection();
+        assert_eq!(state.capture_presentation_frame("   ", "", true), None);
+        assert_eq!(
+            state.capture_presentation_frame(
+                "Bad notes",
+                "x".repeat(MAX_PRESENTATION_NOTES_LEN + 1),
+                true
+            ),
+            None
+        );
+        let id = state
+            .capture_presentation_frame("Empty selection", "", true)
+            .expect("empty frame captured");
+        assert_eq!(id, "slide-1");
+        let frame = state.presentation_frames.last().unwrap();
+        assert!(!frame.progressive);
+        assert!(frame.reveal_nodes.is_empty());
+        assert!(frame.journey_edges.is_empty());
+    }
+
+    #[test]
+    fn order_journey_edges_follows_chains_and_appends_cycles_deterministically() {
+        let state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 100.0, 0.0),
+                FlowNode::new("c", 200.0, 0.0),
+                FlowNode::new("x", 0.0, 200.0),
+                FlowNode::new("y", 100.0, 200.0),
+            ],
+            vec![
+                FlowEdge::new("e-bc", "b", "c"),
+                FlowEdge::new("e-ab", "a", "b"),
+                FlowEdge::new("e-xy", "x", "y"),
+                FlowEdge::new("e-yx", "y", "x"),
+            ],
+        );
+        let ordered = state.order_journey_edges(&[
+            "e-bc".into(),
+            "e-yx".into(),
+            "e-ab".into(),
+            "e-xy".into(),
+            "e-ab".into(),
+        ]);
+        assert_eq!(
+            ordered,
+            vec![
+                EdgeId::from("e-ab"),
+                EdgeId::from("e-bc"),
+                EdgeId::from("e-xy"),
+                EdgeId::from("e-yx")
+            ]
+        );
+    }
+
+    #[test]
+    fn build_default_frames_covers_linear_branching_deep_and_cyclic_graphs() {
+        let linear = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 200.0, 0.0),
+                FlowNode::new("c", 400.0, 0.0),
+                FlowNode::new("d", 600.0, 0.0),
+            ],
+            vec![
+                FlowEdge::new("e-ab", "a", "b"),
+                FlowEdge::new("e-bc", "b", "c"),
+                FlowEdge::new("e-cd", "c", "d"),
+            ],
+        );
+        let frames = linear.build_default_presentation_frames();
+        assert_eq!(frames.len(), 6);
+        assert_eq!(frames[0].id, "overview");
+        assert_eq!(frames[0].title, "Overview");
+        assert_eq!(frames[0].notes, "Full architecture overview");
+        assert!(!frames[0].progressive);
+        assert!(frames[0].viewport.is_none());
+        assert!(frames[0].reveal_nodes.is_empty());
+        assert!(frames[0].journey_edges.is_empty());
+        assert_eq!(frames[1].reveal_nodes, vec![NodeId::from("a")]);
+        assert!(frames[1].journey_edges.is_empty());
+        assert_eq!(frames[2].journey_edges, vec![EdgeId::from("e-ab")]);
+        assert_eq!(frames[3].journey_edges, vec![EdgeId::from("e-bc")]);
+        assert_eq!(frames[4].journey_edges, vec![EdgeId::from("e-cd")]);
+        let journey = frames.last().unwrap();
+        assert_eq!(journey.id, "journey");
+        assert_eq!(journey.title, "End-to-end request journey");
+        assert!(journey.progressive);
+        assert_eq!(
+            journey.journey_edges,
+            vec![
+                EdgeId::from("e-ab"),
+                EdgeId::from("e-bc"),
+                EdgeId::from("e-cd")
+            ]
+        );
+        assert_eq!(
+            journey.reveal_nodes,
+            vec![
+                NodeId::from("a"),
+                NodeId::from("b"),
+                NodeId::from("c"),
+                NodeId::from("d")
+            ]
+        );
+        assert_eq!(frames, linear.build_default_presentation_frames());
+
+        let mut generated = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 200.0, 0.0),
+                FlowNode::new("c", 400.0, 0.0),
+                FlowNode::new("d", 600.0, 0.0),
+            ],
+            vec![
+                FlowEdge::new("e-ab", "a", "b"),
+                FlowEdge::new("e-bc", "b", "c"),
+                FlowEdge::new("e-cd", "c", "d"),
+            ],
+        );
+        let count = generated.generate_default_presentation();
+        assert_eq!(count, frames.len());
+        assert_eq!(generated.undo_depth(), 1);
+        assert_eq!(generated.presentation_frames, frames);
+        assert_eq!(generated.generate_default_presentation(), frames.len());
+        assert_eq!(generated.undo_depth(), 1);
+
+        for frame in &frames {
+            assert!(frame.is_valid());
+            assert!(
+                frame
+                    .reveal_nodes
+                    .iter()
+                    .all(|id| linear.get_node(id).is_some())
+            );
+            assert!(
+                frame
+                    .journey_edges
+                    .iter()
+                    .all(|id| linear.edges.iter().any(|edge| edge.id == *id))
+            );
+        }
+
+        let branching = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 100.0),
+                FlowNode::new("b", 200.0, 0.0),
+                FlowNode::new("c", 200.0, 200.0),
+                FlowNode::new("d", 400.0, 100.0),
+            ],
+            vec![
+                FlowEdge::new("e-ab", "a", "b"),
+                FlowEdge::new("e-bd", "b", "d"),
+                FlowEdge::new("e-ac", "a", "c"),
+                FlowEdge::new("e-cd", "c", "d"),
+            ],
+        );
+        let frames = branching.build_default_presentation_frames();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(
+            frames[2].reveal_nodes,
+            vec![NodeId::from("b"), NodeId::from("c")]
+        );
+        assert_eq!(
+            frames[2].journey_edges,
+            vec![EdgeId::from("e-ab"), EdgeId::from("e-ac")]
+        );
+        assert_eq!(
+            frames[3].journey_edges,
+            vec![EdgeId::from("e-bd"), EdgeId::from("e-cd")]
+        );
+        let journey = frames.last().unwrap();
+        assert_eq!(journey.journey_edges.len(), 2);
+        assert_eq!(journey.reveal_nodes.len(), 3);
+        for frame in &frames {
+            assert!(frame.is_valid());
+        }
+
+        let mut deep_nodes = Vec::new();
+        let mut deep_edges = Vec::new();
+        for index in 0..10 {
+            deep_nodes.push(FlowNode::new(
+                format!("n{index}"),
+                index as f32 * 150.0,
+                0.0,
+            ));
+            if index > 0 {
+                deep_edges.push(FlowEdge::new(
+                    format!("e{index}"),
+                    format!("n{}", index - 1),
+                    format!("n{index}"),
+                ));
+            }
+        }
+        let deep = FlowState::new(deep_nodes, deep_edges);
+        let frames = deep.build_default_presentation_frames();
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|frame| frame.id.starts_with("step-"))
+                .count(),
+            6
+        );
+        assert_eq!(frames.len(), 8);
+        let revealed: HashSet<NodeId> = frames
+            .iter()
+            .filter(|frame| frame.progressive)
+            .flat_map(|frame| frame.reveal_nodes.iter().cloned())
+            .collect();
+        assert_eq!(revealed.len(), 10);
+        let journey = frames.last().unwrap();
+        assert_eq!(journey.journey_edges.len(), 9);
+        for frame in &frames {
+            assert!(frame.is_valid());
+        }
+
+        let cyclic = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 200.0, 0.0),
+                FlowNode::new("c", 400.0, 0.0),
+            ],
+            vec![
+                FlowEdge::new("e-ab", "a", "b"),
+                FlowEdge::new("e-bc", "b", "c"),
+                FlowEdge::new("e-ca", "c", "a"),
+            ],
+        );
+        let frames = cyclic.build_default_presentation_frames();
+        assert!(frames.len() >= 4);
+        assert_eq!(frames[0].id, "overview");
+        for frame in &frames {
+            assert!(frame.is_valid());
+            assert!(
+                frame
+                    .reveal_nodes
+                    .iter()
+                    .all(|id| cyclic.get_node(id).is_some())
+            );
+            assert!(
+                frame
+                    .journey_edges
+                    .iter()
+                    .all(|id| cyclic.edges.iter().any(|edge| edge.id == *id))
+            );
+        }
+        assert!(frames.len() <= 8);
+
+        let mut ink = FlowNode::new("ink", 500.0, 0.0);
+        ink.stroke_points = vec![FlowPoint::new(0.2, 0.3)];
+        let boundary_only = FlowState::new(
+            vec![
+                FlowNode::new("frame", 0.0, 0.0)
+                    .size(300.0, 200.0)
+                    .node_type("Boundary"),
+                ink,
+            ],
+            vec![],
+        );
+        let frames = boundary_only.build_default_presentation_frames();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[1].reveal_nodes, vec![NodeId::from("frame")]);
+
+        let empty = FlowState::new(vec![], vec![]);
+        assert!(empty.build_default_presentation_frames().is_empty());
+        assert_eq!(
+            FlowState::new(vec![], vec![]).generate_default_presentation(),
+            0
+        );
+    }
+
+    #[test]
+    fn goto_presentation_cumulative_reveals_proxies_camera_pause_step_and_stop() {
+        let outer = FlowNode::new("outer", 0.0, 0.0)
+            .size(400.0, 300.0)
+            .node_type("Boundary");
+        let mut inner = FlowNode::new("inner", 60.0, 60.0).size(120.0, 60.0);
+        inner.parent_id = Some("outer".into());
+        let outside = FlowNode::new("outside", 800.0, 0.0).size(160.0, 56.0);
+        let mut state = FlowState::new(
+            vec![outer, inner, outside],
+            vec![FlowEdge::new("e-out", "inner", "outside")],
+        );
+        assert!(state.set_boundary_collapsed("outer", true));
+        assert!(state.get_node(&"inner".into()).unwrap().hidden);
+
+        let first = frame("f0", "Reveal inner", &["inner"], true, &[]);
+        let second = frame("f1", "Reveal outside", &["outside"], true, &["e-out"]);
+        let third = frame("f2", "Journey only", &[], false, &["e-out"]);
+        let mut fourth = frame("f3", "Saved view", &[], false, &[]);
+        fourth.viewport = Some(Viewport {
+            x: 50.0,
+            y: 60.0,
+            zoom: 1.25,
+        });
+        let mut fifth = frame("f4", "Target outside", &[], false, &[]);
+        fifth.target_node = Some("outside".into());
+        let frames = vec![first, second, third, fourth, fifth];
+        assert!(state.set_presentation_frames(frames));
+        assert!(state.undo_depth() >= 1);
+        let undelete_depth = state.undo_depth();
+
+        state.nodes[2].selected = true;
+        state.set_search_highlight(SearchHighlight {
+            active: true,
+            nodes: HashSet::from([NodeId::from("outer")]),
+            edges: HashSet::new(),
+            active_node: Some("outer".into()),
+            active_edge: None,
+        });
+        state.isolated_layer = Some("outer".into());
+
+        assert!(!state.goto_presentation_frame(9, 800.0, 600.0, true));
+        assert!(state.start_presentation(0, 800.0, 600.0, true));
+        assert_eq!(state.undo_depth(), undelete_depth);
+        assert!(state.presentation.active);
+        assert_eq!(state.presentation.frame_index, 0);
+        assert!(!state.nodes.iter().any(|node| node.selected));
+        assert!(!state.search_highlight.is_active());
+        assert!(state.isolated_layer.is_none());
+        assert!(state.viewport_transition.is_none());
+        assert!(state.presentation.dim_unrevealed);
+        assert!(
+            state
+                .presentation
+                .revealed_nodes
+                .contains(&NodeId::from("inner"))
+        );
+        assert!(
+            state
+                .presentation
+                .revealed_nodes
+                .contains(&NodeId::from("outer"))
+        );
+        assert!(
+            state
+                .presentation
+                .focus_nodes
+                .contains(&NodeId::from("inner"))
+        );
+        assert!(state.presentation.revealed_edges.is_empty());
+        assert!((state.viewport.zoom - 1.35).abs() < 1e-3);
+
+        assert!(state.goto_presentation_frame(1, 800.0, 600.0, false));
+        assert!(state.viewport_transition.is_some());
+        let transition = state.viewport_transition.unwrap();
+        assert_eq!(transition.duration_ms, CAMERA_TRANSITION_MS);
+        assert!(state.presentation.dim_unrevealed);
+        assert!(
+            state
+                .presentation
+                .revealed_nodes
+                .contains(&NodeId::from("outer"))
+        );
+        assert!(
+            state
+                .presentation
+                .revealed_nodes
+                .contains(&NodeId::from("outside"))
+        );
+        assert!(
+            state
+                .presentation
+                .revealed_nodes
+                .contains(&NodeId::from("inner"))
+        );
+        assert!(
+            state
+                .presentation
+                .revealed_edges
+                .contains(&EdgeId::from("e-out"))
+        );
+        assert!(
+            state
+                .presentation
+                .focus_nodes
+                .contains(&NodeId::from("outside"))
+        );
+        assert_eq!(
+            state.presentation.journey_edges,
+            vec![EdgeId::from("e-out")]
+        );
+        state.step_viewport_transition(
+            transition.started_at + std::time::Duration::from_millis(CAMERA_TRANSITION_MS),
+        );
+        assert!(state.viewport_transition.is_none());
+
+        assert!(state.goto_presentation_frame(2, 800.0, 600.0, true));
+        assert!(!state.presentation.dim_unrevealed);
+        assert!(state.presentation.is_node_revealed("not-a-real-node"));
+        assert!(state.presentation.is_edge_revealed("anything"));
+        assert_eq!(
+            state.presentation.journey_edges,
+            vec![EdgeId::from("e-out")]
+        );
+        assert!(
+            state
+                .presentation
+                .revealed_edges
+                .contains(&EdgeId::from("e-out"))
+        );
+        assert!(
+            state
+                .presentation
+                .focus_nodes
+                .contains(&NodeId::from("inner"))
+        );
+        assert!(
+            state
+                .presentation
+                .focus_nodes
+                .contains(&NodeId::from("outside"))
+        );
+        assert!(state.viewport_transition.is_none());
+
+        assert!(state.goto_presentation_frame(3, 800.0, 600.0, true));
+        assert_eq!(
+            state.viewport,
+            Viewport {
+                x: 50.0,
+                y: 60.0,
+                zoom: 1.25
+            }
+        );
+        assert!(state.viewport_transition.is_none());
+
+        assert!(state.goto_presentation_frame(4, 800.0, 600.0, true));
+        assert!(state.viewport_transition.is_none());
+        let outside_node = state.get_node(&"outside".into()).unwrap().clone();
+        let (ow, oh) = outside_node.dimensions();
+        let expected_zoom = (800.0 / (ow + 112.0))
+            .min(600.0 / (oh + 112.0))
+            .clamp(state.min_zoom, state.max_zoom.min(1.5));
+        assert!((state.viewport.zoom - expected_zoom).abs() < 1e-4);
+        let center_x = outside_node.position.x + ow * 0.5;
+        let center_y = outside_node.position.y + oh * 0.5;
+        assert!(((center_x * state.viewport.zoom + state.viewport.x) - 400.0).abs() < 1e-2);
+        assert!(((center_y * state.viewport.zoom + state.viewport.y) - 300.0).abs() < 1e-2);
+
+        assert!(state.toggle_presentation_pause());
+        assert!(state.presentation.paused);
+        let paused_start = state.presentation.started_at;
+        assert!(state.toggle_presentation_pause());
+        assert!(!state.presentation.paused);
+        assert!(state.presentation.started_at >= paused_start);
+
+        assert!(state.goto_presentation_frame(0, 800.0, 600.0, true));
+        assert!(state.step_presentation(1, 800.0, 600.0, true));
+        assert_eq!(state.presentation.frame_index, 1);
+        assert!(state.step_presentation(-1, 800.0, 600.0, true));
+        assert_eq!(state.presentation.frame_index, 0);
+        assert!(!state.step_presentation(-1, 800.0, 600.0, true));
+        assert!(state.goto_presentation_frame(4, 800.0, 600.0, true));
+        assert!(!state.step_presentation(1, 800.0, 600.0, true));
+        assert!(state.goto_presentation_frame(0, 800.0, 600.0, true));
+        assert!(state.step_presentation(99, 800.0, 600.0, true));
+        assert_eq!(state.presentation.frame_index, 4);
+
+        assert!(state.stop_presentation());
+        assert!(!state.presentation.active);
+        assert!(!state.stop_presentation());
+        assert!(!state.step_presentation(1, 800.0, 600.0, true));
+        assert!(!state.toggle_presentation_pause());
     }
 }
