@@ -412,6 +412,29 @@ impl FlowPoint {
     }
 }
 
+/// Minimum accepted ink stroke pressure.
+pub const MIN_STROKE_PRESSURE: f32 = 0.05;
+/// Maximum accepted ink stroke pressure.
+pub const MAX_STROKE_PRESSURE: f32 = 1.0;
+
+/// Clamp a stroke pressure into the renderable range, defaulting non-finite values to 0.5.
+pub fn clamp_stroke_pressure(p: f32) -> f32 {
+    if p.is_finite() {
+        p.clamp(MIN_STROKE_PRESSURE, MAX_STROKE_PRESSURE)
+    } else {
+        0.5
+    }
+}
+
+/// Whether an ink node's pressure list is empty or matches its points with finite values in 0..=1.
+pub fn is_valid_stroke_pressures(points: &[FlowPoint], pressures: &[f32]) -> bool {
+    pressures.is_empty()
+        || (pressures.len() == points.len()
+            && pressures
+                .iter()
+                .all(|&p| p.is_finite() && (0.0..=1.0).contains(&p)))
+}
+
 /// The type of a handle — determines connection direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HandleType {
@@ -1795,6 +1818,9 @@ pub struct FlowNode {
     /// Path samples in the node's unit square, independent of its position and size.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stroke_points: Vec<FlowPoint>,
+    /// Per-point ink pressure samples parallel to `stroke_points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stroke_pressures: Vec<f32>,
     /// Optional fill color (0xRRGGBB) for shape/whiteboard nodes.
     pub fill_color: Option<u32>,
     /// Optional stroke/border color (0xRRGGBB) for shape/whiteboard nodes.
@@ -1956,6 +1982,7 @@ impl FlowNode {
             parent_id: None,
             shape: None,
             stroke_points: Vec::new(),
+            stroke_pressures: Vec::new(),
             fill_color: None,
             stroke_color: None,
             shape_style: ShapeStyle::default(),
@@ -3414,11 +3441,19 @@ pub struct PencilToolDefaults {
     pub width: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recognize: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taper: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub smoothing: Option<bool>,
 }
 
 impl PencilToolDefaults {
     pub fn is_empty(self) -> bool {
-        self.color.is_none() && self.width.is_none() && self.recognize.is_none()
+        self.color.is_none()
+            && self.width.is_none()
+            && self.recognize.is_none()
+            && self.taper.is_none()
+            && self.smoothing.is_none()
     }
 
     pub fn is_empty_ref(&self) -> bool {
@@ -3437,6 +3472,8 @@ impl PencilToolDefaults {
             color: over.color.or(base.color),
             width: over.width.or(base.width),
             recognize: over.recognize.or(base.recognize),
+            taper: over.taper.or(base.taper),
+            smoothing: over.smoothing.or(base.smoothing),
         }
     }
 }
@@ -3684,6 +3721,8 @@ impl ToolDefaults {
                     color: resolved.pencil.color,
                     width: resolved.pencil.width,
                     recognize: Some(resolved.pencil.recognize),
+                    taper: Some(resolved.pencil.taper),
+                    smoothing: Some(resolved.pencil.smoothing),
                 };
             }
             "eraser" => {
@@ -3749,6 +3788,8 @@ impl ToolDefaults {
                 color: merged.pencil.color,
                 width: merged.pencil.width,
                 recognize: merged.pencil.recognize.unwrap_or(true),
+                taper: merged.pencil.taper.unwrap_or(true),
+                smoothing: merged.pencil.smoothing.unwrap_or(true),
             },
             eraser: ResolvedEraserDefaults {
                 whole: merged.eraser.whole.unwrap_or(false),
@@ -3795,6 +3836,8 @@ pub struct ResolvedPencilDefaults {
     pub color: Option<u32>,
     pub width: Option<u8>,
     pub recognize: bool,
+    pub taper: bool,
+    pub smoothing: bool,
 }
 
 /// Concrete effective defaults for the eraser tool.
@@ -3853,6 +3896,8 @@ impl Default for ResolvedToolDefaults {
                 color: None,
                 width: None,
                 recognize: true,
+                taper: true,
+                smoothing: true,
             },
             eraser: ResolvedEraserDefaults { whole: false },
             note: ResolvedNoteDefaults {
@@ -7644,6 +7689,8 @@ mod tool_defaults_tests {
                 color: Some(0xabcdef),
                 width: Some(MAX_TOOL_STROKE_WIDTH),
                 recognize: Some(false),
+                taper: Some(false),
+                smoothing: Some(true),
             },
             eraser: EraserToolDefaults { whole: Some(true) },
             note: NoteToolDefaults {
@@ -7871,7 +7918,9 @@ mod tool_defaults_tests {
             ResolvedPencilDefaults {
                 color: None,
                 width: None,
-                recognize: true
+                recognize: true,
+                taper: true,
+                smoothing: true,
             }
         );
         assert!(!baseline.eraser.whole);
@@ -7988,6 +8037,8 @@ mod tool_defaults_tests {
                 color: Some(0x333333),
                 width: Some(3),
                 recognize: Some(false),
+                taper: Some(false),
+                smoothing: Some(false),
             },
             eraser: EraserToolDefaults { whole: Some(true) },
             note: NoteToolDefaults {
@@ -8022,6 +8073,8 @@ mod tool_defaults_tests {
         assert_eq!(copy.pencil.color, Some(0x333333));
         assert_eq!(copy.pencil.width, Some(3));
         assert_eq!(copy.pencil.recognize, Some(false));
+        assert_eq!(copy.pencil.taper, Some(false));
+        assert_eq!(copy.pencil.smoothing, Some(false));
 
         copy.copy_tool_from("eraser", &resolved);
         assert_eq!(copy.eraser.whole, Some(true));
@@ -8058,5 +8111,111 @@ mod tool_defaults_tests {
         assert_eq!(mutable.connector("arrow").unwrap().dashed, Some(true));
         assert!(mutable.connector_mut("bogus").is_none());
         assert!(mutable.connector("bogus").is_none());
+    }
+
+    #[test]
+    fn stroke_pressures_serialize_round_trip_and_validate() {
+        let empty = FlowNode::new("ink", 0.0, 0.0);
+        let encoded = serde_json::to_string(&empty).unwrap();
+        assert!(!encoded.contains("stroke_pressures"));
+        let decoded: FlowNode = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.stroke_pressures.is_empty());
+
+        let mut ink = FlowNode::new("ink", 0.0, 0.0);
+        ink.stroke_points = vec![FlowPoint::new(0.1, 0.2), FlowPoint::new(0.3, 0.4)];
+        ink.stroke_pressures = vec![0.25, 0.8];
+        let encoded = serde_json::to_string(&ink).unwrap();
+        assert!(encoded.contains("\"stroke_pressures\":[0.25,0.8]"));
+        let decoded: FlowNode = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.stroke_pressures, vec![0.25, 0.8]);
+        assert_eq!(decoded, ink);
+
+        let points = &ink.stroke_points;
+        assert!(is_valid_stroke_pressures(points, &[]));
+        assert!(is_valid_stroke_pressures(points, &[0.0, 1.0]));
+        assert!(is_valid_stroke_pressures(points, &[0.5, 0.5]));
+        assert!(!is_valid_stroke_pressures(points, &[0.5]));
+        assert!(!is_valid_stroke_pressures(points, &[0.5, 0.5, 0.5]));
+        assert!(!is_valid_stroke_pressures(points, &[f32::NAN, 0.5]));
+        assert!(!is_valid_stroke_pressures(points, &[0.5, f32::INFINITY]));
+        assert!(!is_valid_stroke_pressures(points, &[1.01, 0.5]));
+        assert!(!is_valid_stroke_pressures(points, &[-0.01, 0.5]));
+
+        assert_eq!(MIN_STROKE_PRESSURE, 0.05);
+        assert_eq!(MAX_STROKE_PRESSURE, 1.0);
+        assert_eq!(clamp_stroke_pressure(-1.0), MIN_STROKE_PRESSURE);
+        assert_eq!(clamp_stroke_pressure(0.4), 0.4);
+        assert_eq!(clamp_stroke_pressure(2.0), MAX_STROKE_PRESSURE);
+        assert_eq!(clamp_stroke_pressure(f32::NAN), 0.5);
+        assert_eq!(clamp_stroke_pressure(f32::INFINITY), 0.5);
+    }
+
+    #[test]
+    fn pencil_taper_and_smoothing_defaults_serialize_merge_and_resolve() {
+        let sparse = PencilToolDefaults {
+            taper: Some(false),
+            ..Default::default()
+        };
+        assert!(!sparse.is_empty());
+        assert!(sparse.is_valid());
+        let encoded = serde_json::to_string(&sparse).unwrap();
+        assert_eq!(encoded, "{\"taper\":false}");
+        let decoded: PencilToolDefaults = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, sparse);
+
+        let smooth = PencilToolDefaults {
+            smoothing: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&smooth).unwrap(),
+            "{\"smoothing\":false}"
+        );
+
+        let workspace = ToolDefaults {
+            pencil: PencilToolDefaults {
+                color: Some(0x112233),
+                taper: Some(false),
+                smoothing: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let document = ToolDefaults {
+            pencil: PencilToolDefaults {
+                taper: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let merged = ToolDefaults::merge(&workspace, &document);
+        assert_eq!(merged.pencil.color, Some(0x112233));
+        assert_eq!(merged.pencil.taper, Some(true));
+        assert_eq!(merged.pencil.smoothing, Some(false));
+        let resolved = ToolDefaults::resolve(&workspace, &document);
+        assert_eq!(resolved.pencil.color, Some(0x112233));
+        assert!(resolved.pencil.taper);
+        assert!(!resolved.pencil.smoothing);
+        assert!(resolved.pencil.recognize);
+
+        // Document overriding a workspace override back to false wins.
+        let doc_false = ToolDefaults {
+            pencil: PencilToolDefaults {
+                taper: Some(false),
+                smoothing: Some(false),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let resolved = ToolDefaults::resolve(&workspace, &doc_false);
+        assert!(!resolved.pencil.taper);
+        assert!(!resolved.pencil.smoothing);
+
+        // Copying the pencil tool copies taper and smoothing explicitly.
+        let mut copy = ToolDefaults::default();
+        copy.copy_tool_from("pencil", &resolved);
+        assert_eq!(copy.pencil.taper, Some(false));
+        assert_eq!(copy.pencil.smoothing, Some(false));
+        assert_eq!(copy.pencil.recognize, Some(true));
     }
 }

@@ -16054,6 +16054,8 @@ mod tool_defaults_state_tests {
                 color: Some(0x445566),
                 width: Some(3),
                 recognize: Some(false),
+                taper: Some(false),
+                smoothing: Some(false),
             },
             ..Default::default()
         };
