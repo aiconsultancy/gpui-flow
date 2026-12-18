@@ -3426,7 +3426,7 @@ struct FrameReflowChild {
 }
 
 /// A snapshot of the graph state for undo/redo.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 struct HistoryEntry {
     nodes: Vec<FlowNode>,
     edges: Vec<FlowEdge>,
@@ -3438,6 +3438,14 @@ struct HistoryEntry {
     bookmarks: Vec<ViewportBookmark>,
     expanded_trunks: Vec<String>,
     layout_constraints: Vec<LayoutConstraint>,
+}
+
+/// Opaque undo/redo stacks for a single page, used to preserve per-page
+/// history across page switches.
+#[derive(Debug, Clone, Default)]
+pub struct PageHistory {
+    undo: Vec<HistoryEntry>,
+    redo: Vec<HistoryEntry>,
 }
 
 /// The central state store for a flow graph. Wrapped in `Entity<FlowState>`.
@@ -3729,6 +3737,26 @@ impl FlowState {
         self.isolated_layer = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+    }
+
+    /// Detach this page's undo/redo stacks, resetting any active gesture.
+    pub fn take_page_history(&mut self) -> PageHistory {
+        self.gesture_active = false;
+        self.gesture_recorded = false;
+        self.gesture_snapshot = None;
+        PageHistory {
+            undo: std::mem::take(&mut self.undo_stack),
+            redo: std::mem::take(&mut self.redo_stack),
+        }
+    }
+
+    /// Replace this page's undo/redo stacks without recording new history.
+    pub fn restore_page_history(&mut self, history: PageHistory) {
+        self.gesture_active = false;
+        self.gesture_recorded = false;
+        self.gesture_snapshot = None;
+        self.undo_stack = history.undo;
+        self.redo_stack = history.redo;
     }
 
     /// Push the current state onto the undo stack. Call before destructive operations.
@@ -6478,6 +6506,54 @@ impl FlowState {
         true
     }
 
+    /// Set the optional target page for drill-down navigation on a node.
+    /// Trims the page ID; blank values clear the link.
+    pub fn set_node_link_page(&mut self, id: &NodeId, page_id: Option<SharedString>) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let next = match page_id {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if is_valid_page_id(trimmed) {
+                    Some(SharedString::from(trimmed))
+                } else {
+                    return false;
+                }
+            }
+            None => None,
+        };
+        let Some(index) = self.node_index(id) else {
+            return false;
+        };
+        let node = &self.nodes[index];
+        if node.locked
+            || node.hidden
+            || node.user_hidden
+            || !node.stroke_points.is_empty()
+            || node.link_page == next
+        {
+            return false;
+        }
+        self.push_undo();
+        self.nodes[index].link_page = next;
+        true
+    }
+
+    /// Remove every link pointing at `page_id` without recording undo history.
+    pub fn clear_links_to_page(&mut self, page_id: &str) -> usize {
+        let mut cleared = 0;
+        for node in &mut self.nodes {
+            if node.link_page.as_deref() == Some(page_id) {
+                node.link_page = None;
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
     /// Toggle whether a node stays fixed during layout runs.
     pub fn toggle_node_pinned(&mut self, node_id: &str) -> bool {
         let id: NodeId = node_id.into();
@@ -9175,5 +9251,171 @@ mod cardinality_port_state_tests {
         assert!(state.redo());
         assert_eq!(state.edges[0].source_handle.as_deref(), Some("alt"));
         assert_eq!(state.edges[0].target_handle.as_deref(), Some("in2"));
+    }
+}
+
+#[cfg(test)]
+mod linked_page_tests {
+    use super::*;
+
+    fn linked_state() -> FlowState {
+        let mut ink = FlowNode::new("ink", 0., 0.);
+        ink.stroke_points = vec![FlowPoint::new(0.2, 0.2), FlowPoint::new(0.8, 0.8)];
+        let mut hidden = FlowNode::new("hidden", 400., 0.);
+        hidden.hidden = true;
+        FlowState::new(
+            vec![
+                FlowNode::new("a", 0., 0.),
+                FlowNode::new("b", 100., 0.),
+                FlowNode::new("c", 200., 0.),
+                FlowNode::new("locked", 300., 0.).locked(true),
+                hidden,
+                FlowNode::new("user-hidden", 500., 0.).user_hidden(true),
+                ink,
+            ],
+            vec![],
+        )
+    }
+
+    #[test]
+    fn set_node_link_page_validates_guards_and_supports_undo_redo() {
+        let mut state = linked_state();
+        let a: NodeId = "a".into();
+        let b: NodeId = "b".into();
+
+        // Invalid IDs are rejected without history.
+        assert!(!state.set_node_link_page(&a, Some("bad/id".into())));
+        assert!(!state.set_node_link_page(&a, Some(" bad page ".into())));
+        assert_eq!(state.get_node(&a).unwrap().link_page, None);
+        assert_eq!(state.undo_depth(), 0);
+
+        // Links are trimmed, and identical values are a no-op.
+        assert!(state.set_node_link_page(&a, Some("  page-payments  ".into())));
+        assert_eq!(
+            state.get_node(&a).unwrap().link_page.as_deref(),
+            Some("page-payments")
+        );
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_node_link_page(&a, Some("page-payments".into())));
+        assert_eq!(state.undo_depth(), 1);
+
+        // Clearing, blank normalization, and single-step undo/redo.
+        assert!(state.set_node_link_page(&a, None));
+        assert_eq!(state.get_node(&a).unwrap().link_page, None);
+        assert_eq!(state.undo_depth(), 2);
+        assert!(!state.set_node_link_page(&b, Some("   ".into())));
+        assert_eq!(state.undo_depth(), 2);
+        assert!(state.set_node_link_page(&b, Some("p".into())));
+        assert!(state.set_node_link_page(&b, Some("  ".into())));
+        assert_eq!(state.get_node(&b).unwrap().link_page, None);
+        assert_eq!(state.undo_depth(), 4);
+
+        assert!(state.undo());
+        assert_eq!(state.get_node(&b).unwrap().link_page.as_deref(), Some("p"));
+        assert!(state.undo());
+        assert_eq!(state.get_node(&b).unwrap().link_page, None);
+        assert!(state.redo());
+        assert_eq!(state.get_node(&b).unwrap().link_page.as_deref(), Some("p"));
+
+        // Node guards: missing, locked, hidden, user-hidden, and ink nodes.
+        assert!(!state.set_node_link_page(&"missing".into(), Some("p".into())));
+        assert!(!state.set_node_link_page(&"locked".into(), Some("p".into())));
+        assert!(!state.set_node_link_page(&"hidden".into(), Some("p".into())));
+        assert!(!state.set_node_link_page(&"user-hidden".into(), Some("p".into())));
+        assert!(!state.set_node_link_page(&"ink".into(), Some("p".into())));
+
+        // Interactive guard.
+        state.interactive = false;
+        assert!(!state.set_node_link_page(&"c".into(), Some("p".into())));
+        state.interactive = true;
+        assert!(state.set_node_link_page(&"c".into(), Some("p".into())));
+    }
+
+    #[test]
+    fn clear_links_to_page_only_clears_matching_links() {
+        let mut state = linked_state();
+        assert!(state.set_node_link_page(&"a".into(), Some("payments".into())));
+        assert!(state.set_node_link_page(&"b".into(), Some("payments".into())));
+        assert!(state.set_node_link_page(&"c".into(), Some("billing".into())));
+        let undo_before = state.undo_depth();
+
+        assert_eq!(state.clear_links_to_page("payments"), 2);
+        assert_eq!(state.get_node(&"a".into()).unwrap().link_page, None);
+        assert_eq!(state.get_node(&"b".into()).unwrap().link_page, None);
+        assert_eq!(
+            state.get_node(&"c".into()).unwrap().link_page.as_deref(),
+            Some("billing")
+        );
+        assert_eq!(state.undo_depth(), undo_before);
+        assert_eq!(state.clear_links_to_page("missing"), 0);
+    }
+
+    #[test]
+    fn page_history_preserves_independent_undo_redo_across_page_switches() {
+        let mut state = linked_state();
+        let initial_viewport = state.viewport;
+        assert!(state.set_node_link_page(&"a".into(), Some("overview".into())));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.can_redo());
+
+        let page_one_nodes = state.nodes.clone();
+        let page_one_edges = state.edges.clone();
+
+        // Save page-one history before opening a different page.
+        let page_one_history = state.take_page_history();
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+
+        // Page two opens with fresh history and records its own edit.
+        state.open_document(
+            vec![FlowNode::new("b1", 0., 0.), FlowNode::new("b2", 50., 50.)],
+            vec![FlowEdge::new("e1", "b1", "b2")],
+            initial_viewport,
+        );
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+        assert!(state.set_node_link_page(&"b1".into(), Some("billing".into())));
+        assert!(state.undo());
+        assert!(state.can_redo());
+        let page_two_nodes = state.nodes.clone();
+        let page_two_edges = state.edges.clone();
+        let page_two_history = state.take_page_history();
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+
+        // Page one's undo/redo history is restored intact.
+        state.open_document(
+            page_one_nodes.clone(),
+            page_one_edges.clone(),
+            initial_viewport,
+        );
+        state.restore_page_history(page_one_history);
+        assert!(state.can_undo());
+        assert!(!state.can_redo());
+        assert!(state.undo());
+        assert_eq!(state.get_node(&"a".into()).unwrap().link_page, None);
+        assert!(state.can_redo());
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().link_page.as_deref(),
+            Some("overview")
+        );
+        let page_one_history = state.take_page_history();
+
+        // Page two's redo entry remains independently restorable.
+        state.open_document(page_two_nodes, page_two_edges, initial_viewport);
+        state.restore_page_history(page_two_history);
+        assert!(!state.can_undo());
+        assert!(state.can_redo());
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&"b1".into()).unwrap().link_page.as_deref(),
+            Some("billing")
+        );
+
+        // Original page remains usable again.
+        state.open_document(page_one_nodes, page_one_edges, initial_viewport);
+        state.restore_page_history(page_one_history);
+        assert!(state.can_undo());
     }
 }
