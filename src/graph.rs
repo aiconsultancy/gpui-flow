@@ -196,6 +196,8 @@ pub struct FlowGraph {
     on_edge_label_double_click: Option<Rc<EdgeLabelDoubleClickFn>>,
     /// Optional right-click context menu renderer for nodes and canvas background.
     context_menu_renderer: Option<ContextMenuFn>,
+    /// When true, right-clicks are left to the parent container (for radial menus).
+    suppress_context_menu: bool,
     /// Optional flow-coordinate overlay portal rendered on top of the canvas (React Flow ViewportPortal).
     viewport_portal_renderer: Option<ViewportPortalFn>,
     /// Called when a new connection is completed.
@@ -250,6 +252,7 @@ impl FlowGraph {
             edge_toolbar_renderer: None,
             on_edge_label_double_click: None,
             context_menu_renderer: None,
+            suppress_context_menu: false,
             viewport_portal_renderer: None,
             connections: ConnectionCallbacks::default(),
             on_connect_end_on_pane: None,
@@ -384,6 +387,13 @@ impl FlowGraph {
     /// Reveal ports on hover, selection or connection without shrinking their hit targets.
     pub fn quiet_ports(mut self) -> Self {
         self.quiet_ports = true;
+        self
+    }
+
+    /// Suppress built-in node and canvas right-click context menus so an outer
+    /// container can own the right-button gesture. Defaults to false.
+    pub fn suppress_context_menu(mut self, suppress: bool) -> Self {
+        self.suppress_context_menu = suppress;
         self
     }
 
@@ -901,7 +911,11 @@ impl FlowGraph {
                 let node_id = node_id.clone();
                 let state = state.clone();
                 let origin = self.canvas_origin.clone();
+                let suppress_context_menu = self.suppress_context_menu;
                 move |event, _window, cx| {
+                    if suppress_context_menu {
+                        return;
+                    }
                     let screen_pos = local_point(&origin, event.position);
                     state.update(cx, |state, _| {
                         if !state.elements_selectable {
@@ -2751,7 +2765,11 @@ impl Render for FlowGraph {
             // Right-click on canvas background → open canvas context menu
             .on_mouse_down(MouseButton::Right, {
                 let origin = self.canvas_origin.clone();
+                let suppress_context_menu = self.suppress_context_menu;
                 move |event, _window, cx| {
+                    if suppress_context_menu {
+                        return;
+                    }
                     let screen_pos = local_point(&origin, event.position);
                     state_for_right_click.update(cx, |state, _| {
                         state.context_menu = Some(ContextMenuState {

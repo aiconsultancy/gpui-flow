@@ -5362,6 +5362,89 @@ impl FlowState {
         self.edit_edge(id, |edge| edge.label = label)
     }
 
+    /// Set the routing type of an edge by id in one undo step. Manual waypoints
+    /// are preserved. Returns false when interactive is disabled, the edge is
+    /// missing, or it already has the requested type.
+    pub fn set_edge_type_for(&mut self, edge_id: &EdgeId, edge_type: EdgeType) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id) else {
+            return false;
+        };
+        if edge.edge_type == edge_type {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == *edge_id) {
+            edge.edge_type = edge_type;
+        }
+        true
+    }
+
+    /// Flip the dashed rendering flag on an edge by id in one undo step.
+    pub fn toggle_edge_dashed(&mut self, edge_id: &EdgeId) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        if !self.edges.iter().any(|edge| edge.id == *edge_id) {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == *edge_id) {
+            edge.dashed = !edge.dashed;
+        }
+        true
+    }
+
+    /// Reverse an edge's direction in one undo step, mirroring label positions,
+    /// reversing waypoints, and clearing incompatible named handle references.
+    pub fn reverse_edge(&mut self, edge_id: &EdgeId) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(edge) = self.edges.iter().find(|edge| edge.id == *edge_id) else {
+            return false;
+        };
+        let valid_handle = |node_id: &NodeId, handle: &Option<SharedString>, role: HandleType| {
+            handle.as_ref().is_none_or(|id| {
+                self.get_node(node_id).is_some_and(|node| {
+                    node.handles.iter().any(|candidate| {
+                        candidate.handle_type == role && candidate.id.as_ref() == Some(id)
+                    })
+                })
+            })
+        };
+        let new_source_handle =
+            if valid_handle(&edge.target, &edge.target_handle, HandleType::Source) {
+                edge.target_handle.clone()
+            } else {
+                None
+            };
+        let new_target_handle =
+            if valid_handle(&edge.source, &edge.source_handle, HandleType::Target) {
+                edge.source_handle.clone()
+            } else {
+                None
+            };
+
+        self.push_undo();
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == *edge_id) {
+            std::mem::swap(&mut edge.source, &mut edge.target);
+            edge.source_handle = new_source_handle;
+            edge.target_handle = new_target_handle;
+            std::mem::swap(&mut edge.source_cardinality, &mut edge.target_cardinality);
+            edge.waypoints.reverse();
+            if let Some(placement) = edge.label_placement.as_mut() {
+                placement.t = 1.0 - placement.t;
+            }
+            for label in &mut edge.extra_labels {
+                label.t = 1.0 - label.t;
+            }
+        }
+        true
+    }
+
     /// Set or clear an endpoint cardinality label on a visible, selectable edge.
     pub fn set_edge_cardinality(
         &mut self,
@@ -6088,6 +6171,144 @@ impl FlowState {
         }
 
         pasted_count
+    }
+
+    /// Duplicate the selected unlocked nodes (plus hidden descendants of selected
+    /// collapsed boundaries) and their internal edges in one undo step, leaving the
+    /// clipboard untouched. Returns the ids of the newly created nodes.
+    pub fn duplicate_selected(&mut self) -> Vec<NodeId> {
+        if !self.interactive {
+            return Vec::new();
+        }
+        let mut ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter(|node| node.selected && !node.hidden && !node.locked)
+            .map(|node| node.id.clone())
+            .collect();
+        if ids.is_empty() {
+            return Vec::new();
+        }
+
+        let mut queue: Vec<NodeId> = ids
+            .iter()
+            .filter(|id| self.get_node(id).is_some_and(|node| node.collapsed))
+            .cloned()
+            .collect();
+        while let Some(parent) = queue.pop() {
+            for child in &self.nodes {
+                if child.parent_id.as_ref() == Some(&parent)
+                    && !child.locked
+                    && !ids.contains(&child.id)
+                {
+                    ids.push(child.id.clone());
+                    queue.push(child.id.clone());
+                }
+            }
+        }
+
+        let selected_nodes: Vec<FlowNode> = ids
+            .iter()
+            .filter_map(|id| self.get_node(id).cloned())
+            .collect();
+        if selected_nodes.is_empty() {
+            return Vec::new();
+        }
+        let internal_edges: Vec<FlowEdge> = self
+            .edges
+            .iter()
+            .filter(|edge| ids.contains(&edge.source) && ids.contains(&edge.target))
+            .cloned()
+            .collect();
+
+        self.push_undo();
+        self.clear_selection();
+
+        let offset = 36.0_f32;
+        let mut id_map: HashMap<NodeId, NodeId> = HashMap::new();
+        let mut new_nodes: Vec<FlowNode> = Vec::with_capacity(selected_nodes.len());
+
+        for src in &selected_nodes {
+            let mut suffix = 1usize;
+            let mut candidate: NodeId = format!("{}-copy-{suffix}", src.id).into();
+            while self.node_lookup.contains_key(&candidate)
+                || id_map.values().any(|existing| *existing == candidate)
+            {
+                suffix = suffix.saturating_add(1);
+                candidate = format!("{}-copy-{suffix}", src.id).into();
+            }
+            id_map.insert(src.id.clone(), candidate.clone());
+
+            let mut cloned = src.clone();
+            cloned.id = candidate;
+            cloned.position.x += offset;
+            cloned.position.y += offset;
+            cloned.selected = true;
+            cloned.dragging = false;
+            if let Some(cid) = cloned.component_id.as_deref()
+                && !self.components.iter().any(|def| def.id == cid)
+            {
+                cloned.component_id = None;
+                cloned.component_overrides.clear();
+            }
+            new_nodes.push(cloned);
+        }
+
+        for node in &mut new_nodes {
+            if node.parent_id.is_some() {
+                node.parent_id = node
+                    .parent_id
+                    .as_ref()
+                    .and_then(|pid| id_map.get(pid).cloned());
+            }
+        }
+
+        let new_ids: Vec<NodeId> = ids
+            .iter()
+            .filter_map(|id| id_map.get(id).cloned())
+            .collect();
+        self.nodes.extend(new_nodes);
+        self.rebuild_lookup();
+
+        for (idx, src_edge) in internal_edges.iter().enumerate() {
+            let (Some(new_src), Some(new_dst)) =
+                (id_map.get(&src_edge.source), id_map.get(&src_edge.target))
+            else {
+                continue;
+            };
+            let mut cloned_edge = src_edge.clone();
+            cloned_edge.id = self.unique_id(&format!("{}-copy-{idx}", src_edge.id));
+            cloned_edge.source = new_src.clone();
+            cloned_edge.target = new_dst.clone();
+            for waypoint in &mut cloned_edge.waypoints {
+                waypoint.x += offset;
+                waypoint.y += offset;
+            }
+            cloned_edge.selected = true;
+            self.edges.push(cloned_edge);
+        }
+
+        let copied_constraints = self.layout_constraints.clone();
+        for original in copied_constraints {
+            if self.layout_constraints.len() >= MAX_LAYOUT_CONSTRAINTS {
+                break;
+            }
+            let (Some(subject), Some(anchor)) =
+                (id_map.get(&original.subject), id_map.get(&original.anchor))
+            else {
+                continue;
+            };
+            let mut cloned = original;
+            cloned.id = self.unique_constraint_id();
+            cloned.subject = subject.clone();
+            cloned.anchor = anchor.clone();
+            self.layout_constraints.push(cloned);
+        }
+
+        self.rebuild_lookup();
+        self.sync_boundary_collapse();
+        self.sync_component_overrides();
+        new_ids
     }
 
     /// Compute smart alignment snap offsets and helper lines for a dragged node
@@ -14466,5 +14687,471 @@ Details",
         assert_eq!(state.nodes[0].label, "Changed");
         assert_eq!(state.nodes.len(), 2);
         assert_eq!(state.edges.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod radial_action_state_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_selected_clones_nodes_edges_constraints_and_preserves_clipboard() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 10.0, 20.0).label("A"),
+                FlowNode::new("b", 210.0, 20.0).label("B"),
+                FlowNode::new("c", 410.0, 20.0).label("C"),
+            ],
+            vec![
+                FlowEdge::new("e1", "a", "b").waypoints(vec![FlowPoint::new(100.0, 50.0)]),
+                FlowEdge::new("e2", "a", "c"),
+            ],
+        );
+        state.layout_constraints.push(LayoutConstraint::new(
+            "lc-1",
+            "a",
+            "b",
+            ConstraintKind::RightOf,
+        ));
+
+        // Put an unrelated node in the clipboard and verify duplication leaves it alone.
+        state.nodes[2].selected = true;
+        assert_eq!(state.copy_selected(), 1);
+        let clipboard_nodes = state.clipboard_nodes.clone();
+        let clipboard_edges = state.clipboard_edges.clone();
+        let paste_count = state.paste_count;
+        assert_eq!(clipboard_nodes.len(), 1);
+        assert_eq!(clipboard_nodes[0].id.as_str(), "c");
+
+        for node in &mut state.nodes {
+            node.selected = node.id == "a" || node.id == "b";
+        }
+        let undo_before = state.undo_depth();
+
+        let duplicated = state.duplicate_selected();
+        assert_eq!(
+            duplicated,
+            vec![NodeId::from("a-copy-1"), NodeId::from("b-copy-1")]
+        );
+        assert_eq!(state.undo_depth(), undo_before + 1);
+        assert_eq!(state.nodes.len(), 5);
+        assert_eq!(state.edges.len(), 3);
+        assert_eq!(state.layout_constraints.len(), 2);
+
+        // Clipboard state is untouched.
+        assert_eq!(state.clipboard_nodes, clipboard_nodes);
+        assert_eq!(state.clipboard_edges, clipboard_edges);
+        assert_eq!(state.paste_count, paste_count);
+
+        // Originals are deselected; clones are selected and offset by (+36, +36).
+        let a = state.get_node(&NodeId::from("a")).unwrap();
+        let b = state.get_node(&NodeId::from("b")).unwrap();
+        let c = state.get_node(&NodeId::from("c")).unwrap();
+        assert!(!a.selected);
+        assert!(!b.selected);
+        assert!(!c.selected);
+        let a_copy = state.get_node(&NodeId::from("a-copy-1")).unwrap();
+        let b_copy = state.get_node(&NodeId::from("b-copy-1")).unwrap();
+        assert!(a_copy.selected);
+        assert!(b_copy.selected);
+        assert_eq!(a_copy.label.as_ref(), "A");
+        assert_eq!(b_copy.label.as_ref(), "B");
+        assert_eq!(a_copy.position, FlowPoint::new(46.0, 56.0));
+        assert_eq!(b_copy.position, FlowPoint::new(246.0, 56.0));
+
+        // Only the internal edge is cloned, remapped, and waypoint-offset.
+        let cloned_edge = state
+            .edges
+            .iter()
+            .find(|edge| edge.id.as_str() != "e1" && edge.id.as_str() != "e2")
+            .expect("internal edge should be cloned");
+        assert_ne!(cloned_edge.id.as_str(), "e1");
+        assert_eq!(cloned_edge.source.as_str(), "a-copy-1");
+        assert_eq!(cloned_edge.target.as_str(), "b-copy-1");
+        assert_eq!(cloned_edge.waypoints, vec![FlowPoint::new(136.0, 86.0)]);
+        // External edge a -> c is not duplicated.
+        assert!(
+            !state
+                .edges
+                .iter()
+                .any(|edge| edge.source.as_str() == "a-copy-1" && edge.target.as_str() == "c")
+        );
+
+        // Internal layout constraint is remapped with a fresh unique id.
+        let cloned_constraint = state
+            .layout_constraints
+            .iter()
+            .find(|constraint| constraint.id.as_str() != "lc-1")
+            .expect("internal constraint should be cloned");
+        assert_ne!(cloned_constraint.id.as_str(), "lc-1");
+        assert_eq!(cloned_constraint.subject.as_str(), "a-copy-1");
+        assert_eq!(cloned_constraint.anchor.as_str(), "b-copy-1");
+        assert_eq!(cloned_constraint.kind, ConstraintKind::RightOf);
+
+        // Single undo removes clones and restores original selection.
+        assert!(state.undo());
+        assert_eq!(state.undo_depth(), undo_before);
+        assert_eq!(state.nodes.len(), 3);
+        assert_eq!(state.edges.len(), 2);
+        assert_eq!(state.layout_constraints.len(), 1);
+        assert!(state.get_node(&NodeId::from("a-copy-1")).is_none());
+        assert!(state.get_node(&NodeId::from("a")).unwrap().selected);
+        assert!(state.get_node(&NodeId::from("b")).unwrap().selected);
+        assert!(!state.get_node(&NodeId::from("c")).unwrap().selected);
+
+        // Single redo restores all clones.
+        assert!(state.redo());
+        assert_eq!(state.nodes.len(), 5);
+        assert_eq!(state.edges.len(), 3);
+        assert_eq!(state.layout_constraints.len(), 2);
+        assert!(state.get_node(&NodeId::from("a-copy-1")).unwrap().selected);
+        assert!(state.get_node(&NodeId::from("b-copy-1")).unwrap().selected);
+
+        // A second duplicate skips already-taken copy ids and allocates fresh ones.
+        for node in &mut state.nodes {
+            node.selected = node.id == "a" || node.id == "b";
+        }
+        let again = state.duplicate_selected();
+        assert_eq!(
+            again,
+            vec![NodeId::from("a-copy-2"), NodeId::from("b-copy-2")]
+        );
+        assert_eq!(state.nodes.len(), 7);
+        assert_eq!(state.edges.len(), 4);
+    }
+
+    #[test]
+    fn duplicate_selected_skips_locked_hidden_and_non_interactive_nodes() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 100.0, 0.0),
+                FlowNode::new("c", 200.0, 0.0),
+                FlowNode::new("d", 300.0, 0.0),
+            ],
+            vec![FlowEdge::new("ab", "a", "b")],
+        );
+        state.nodes[0].selected = true;
+        state.nodes[1].selected = true;
+        state.nodes[1].locked = true;
+        state.nodes[2].selected = true;
+        state.nodes[2].hidden = true;
+        state.nodes[3].selected = false;
+
+        let duplicated = state.duplicate_selected();
+        assert_eq!(duplicated, vec![NodeId::from("a-copy-1")]);
+        assert_eq!(state.nodes.len(), 5);
+        // Edge a -> b has a locked endpoint that was skipped, so it is not duplicated.
+        assert_eq!(state.edges.len(), 1);
+        assert!(state.get_node(&NodeId::from("b-copy-1")).is_none());
+        assert!(state.get_node(&NodeId::from("c-copy-1")).is_none());
+
+        let undo_before = state.undo_depth();
+        state.interactive = false;
+        assert!(state.duplicate_selected().is_empty());
+        assert_eq!(state.undo_depth(), undo_before);
+        assert_eq!(state.nodes.len(), 5);
+
+        state.interactive = true;
+        for node in &mut state.nodes {
+            node.selected = false;
+        }
+        assert!(state.duplicate_selected().is_empty());
+        assert_eq!(state.undo_depth(), undo_before);
+    }
+
+    #[test]
+    fn duplicate_selected_expands_hidden_descendants_of_collapsed_boundaries() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("box", 0.0, 0.0)
+                    .label("Box")
+                    .node_type("Boundary"),
+                FlowNode::new("child1", 10.0, 20.0).label("Child 1"),
+                FlowNode::new("child2", 30.0, 40.0).label("Child 2"),
+                FlowNode::new("locked_child", 50.0, 60.0).label("Locked"),
+            ],
+            vec![FlowEdge::new("inner", "child1", "child2")],
+        );
+        state.nodes[0].collapsed = true;
+        state.nodes[1].parent_id = Some(NodeId::from("box"));
+        state.nodes[2].parent_id = Some(NodeId::from("child1"));
+        state.nodes[3].parent_id = Some(NodeId::from("box"));
+        state.nodes[3].locked = true;
+        state.nodes[0].selected = true;
+        state.sync_boundary_collapse();
+        assert!(state.nodes[1].hidden);
+        assert!(state.nodes[2].hidden);
+        assert!(state.nodes[3].hidden);
+
+        let duplicated = state.duplicate_selected();
+        assert_eq!(
+            duplicated,
+            vec![
+                NodeId::from("box-copy-1"),
+                NodeId::from("child1-copy-1"),
+                NodeId::from("child2-copy-1"),
+            ]
+        );
+        assert_eq!(state.nodes.len(), 7);
+        assert!(
+            state
+                .get_node(&NodeId::from("locked_child-copy-1"))
+                .is_none()
+        );
+        assert_eq!(state.edges.len(), 2);
+
+        let box_copy = state.get_node(&NodeId::from("box-copy-1")).unwrap();
+        assert!(box_copy.collapsed);
+        assert!(box_copy.selected);
+        assert_eq!(box_copy.position, FlowPoint::new(36.0, 36.0));
+        let child1_copy = state.get_node(&NodeId::from("child1-copy-1")).unwrap();
+        assert_eq!(
+            child1_copy.parent_id.as_ref().map(|id| id.as_str()),
+            Some("box-copy-1")
+        );
+        assert!(child1_copy.hidden);
+        assert!(!child1_copy.selected);
+        assert_eq!(child1_copy.position, FlowPoint::new(46.0, 56.0));
+        let child2_copy = state.get_node(&NodeId::from("child2-copy-1")).unwrap();
+        assert_eq!(
+            child2_copy.parent_id.as_ref().map(|id| id.as_str()),
+            Some("child1-copy-1")
+        );
+        assert!(child2_copy.hidden);
+        assert!(!child2_copy.selected);
+        assert_eq!(child2_copy.position, FlowPoint::new(66.0, 76.0));
+
+        let cloned_edge = state
+            .edges
+            .iter()
+            .find(|edge| edge.id.as_str() != "inner")
+            .expect("internal edge should be duplicated");
+        assert_eq!(cloned_edge.source.as_str(), "child1-copy-1");
+        assert_eq!(cloned_edge.target.as_str(), "child2-copy-1");
+
+        // Duplicating deselects the original collapsed boundary.
+        assert!(!state.get_node(&NodeId::from("box")).unwrap().selected);
+
+        assert!(state.undo());
+        assert_eq!(state.nodes.len(), 4);
+        assert_eq!(state.edges.len(), 1);
+        assert!(state.get_node(&NodeId::from("box")).unwrap().selected);
+        assert!(state.redo());
+        assert_eq!(state.nodes.len(), 7);
+        assert!(
+            state
+                .get_node(&NodeId::from("box-copy-1"))
+                .unwrap()
+                .selected
+        );
+    }
+
+    #[test]
+    fn set_edge_type_and_toggle_dashed_are_single_step_and_guarded() {
+        let mut state = FlowState::new(
+            vec![FlowNode::new("a", 0.0, 0.0), FlowNode::new("b", 200.0, 0.0)],
+            vec![FlowEdge::new("e", "a", "b").waypoints(vec![FlowPoint::new(100.0, 40.0)])],
+        );
+        let edge_id = EdgeId::from("e");
+        let original_type = state.edges[0].edge_type;
+        let waypoints = state.edges[0].waypoints.clone();
+
+        assert!(state.set_edge_type_for(&edge_id, EdgeType::Straight));
+        assert_eq!(state.edges[0].edge_type, EdgeType::Straight);
+        assert_eq!(state.edges[0].waypoints, waypoints);
+        assert_eq!(state.undo_depth(), 1);
+
+        // Same type is a no-op without pushing undo.
+        assert!(!state.set_edge_type_for(&edge_id, EdgeType::Straight));
+        assert_eq!(state.undo_depth(), 1);
+        // Missing edge is rejected.
+        assert!(
+            !state.set_edge_type_for(&EdgeId::from("missing"), EdgeType::Step { offset: 12.0 })
+        );
+        assert_eq!(state.undo_depth(), 1);
+
+        // Changing again records exactly one more undo step and preserves waypoints.
+        assert!(state.set_edge_type_for(&edge_id, EdgeType::Step { offset: 12.0 }));
+        assert_eq!(state.edges[0].edge_type, EdgeType::Step { offset: 12.0 });
+        assert_eq!(state.edges[0].waypoints, waypoints);
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(state.undo());
+        assert_eq!(state.edges[0].edge_type, EdgeType::Straight);
+        assert_eq!(state.edges[0].waypoints, waypoints);
+        assert!(state.undo());
+        assert_eq!(state.edges[0].edge_type, original_type);
+        assert!(state.redo());
+        assert_eq!(state.edges[0].edge_type, EdgeType::Straight);
+        assert!(state.redo());
+        assert_eq!(state.edges[0].edge_type, EdgeType::Step { offset: 12.0 });
+
+        // Toggle dashed (currently false) in one undo step.
+        let depth = state.undo_depth();
+        assert!(!state.toggle_edge_dashed(&EdgeId::from("missing")));
+        assert_eq!(state.undo_depth(), depth);
+        assert!(state.toggle_edge_dashed(&edge_id));
+        assert!(state.edges[0].dashed);
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.undo());
+        assert!(!state.edges[0].dashed);
+        assert!(state.redo());
+        assert!(state.edges[0].dashed);
+        assert!(state.toggle_edge_dashed(&edge_id));
+        assert!(!state.edges[0].dashed);
+        assert_eq!(state.undo_depth(), depth + 2);
+
+        // Non-interactive states reject both actions without touching history.
+        let depth = state.undo_depth();
+        state.interactive = false;
+        assert!(!state.set_edge_type_for(&edge_id, EdgeType::SimpleBezier));
+        assert!(!state.toggle_edge_dashed(&edge_id));
+        assert_eq!(state.edges[0].edge_type, EdgeType::Step { offset: 12.0 });
+        assert!(!state.edges[0].dashed);
+        assert_eq!(state.undo_depth(), depth);
+    }
+
+    #[test]
+    fn reverse_edge_swaps_endpoints_cardinalities_waypoints_and_labels() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).handles(vec![
+                    HandleDef::source(HandlePosition::Right).id("out"),
+                    HandleDef::target(HandlePosition::Left).id("out"),
+                ]),
+                FlowNode::new("b", 200.0, 0.0).handles(vec![
+                    HandleDef::target(HandlePosition::Left).id("in"),
+                    HandleDef::source(HandlePosition::Right).id("in"),
+                ]),
+            ],
+            vec![
+                FlowEdge::new("e", "a", "b")
+                    .source_handle("out")
+                    .target_handle("in")
+                    .source_cardinality("1")
+                    .target_cardinality("0..*")
+                    .waypoints(vec![
+                        FlowPoint::new(50.0, 10.0),
+                        FlowPoint::new(100.0, 20.0),
+                    ])
+                    .label_placement(EdgeLabelPlacement {
+                        t: 0.2,
+                        offset_x: 4.0,
+                        offset_y: -3.0,
+                    })
+                    .extra_labels(vec![
+                        EdgeLabel::new("x", "X", 0.3),
+                        EdgeLabel::new("y", "Y", 0.7),
+                    ]),
+            ],
+        );
+        let edge_id = EdgeId::from("e");
+
+        assert!(state.reverse_edge(&edge_id));
+        assert_eq!(state.undo_depth(), 1);
+        let edge = &state.edges[0];
+        assert_eq!(edge.source.as_str(), "b");
+        assert_eq!(edge.target.as_str(), "a");
+        assert_eq!(edge.source_handle.as_deref(), Some("in"));
+        assert_eq!(edge.target_handle.as_deref(), Some("out"));
+        assert_eq!(edge.source_cardinality.as_deref(), Some("0..*"));
+        assert_eq!(edge.target_cardinality.as_deref(), Some("1"));
+        assert_eq!(
+            edge.waypoints,
+            vec![FlowPoint::new(100.0, 20.0), FlowPoint::new(50.0, 10.0)]
+        );
+        let placement = edge.label_placement.unwrap();
+        assert!((placement.t - 0.8).abs() < 1e-5);
+        assert_eq!(placement.offset_x, 4.0);
+        assert_eq!(placement.offset_y, -3.0);
+        assert!((edge.extra_labels[0].t - 0.7).abs() < 1e-5);
+        assert!((edge.extra_labels[1].t - 0.3).abs() < 1e-5);
+
+        // Single undo restores every field.
+        assert!(state.undo());
+        let edge = &state.edges[0];
+        assert_eq!(edge.source.as_str(), "a");
+        assert_eq!(edge.target.as_str(), "b");
+        assert_eq!(edge.source_handle.as_deref(), Some("out"));
+        assert_eq!(edge.target_handle.as_deref(), Some("in"));
+        assert_eq!(edge.source_cardinality.as_deref(), Some("1"));
+        assert_eq!(edge.target_cardinality.as_deref(), Some("0..*"));
+        assert_eq!(
+            edge.waypoints,
+            vec![FlowPoint::new(50.0, 10.0), FlowPoint::new(100.0, 20.0)]
+        );
+        let placement = edge.label_placement.unwrap();
+        assert!((placement.t - 0.2).abs() < 1e-5);
+        assert!((edge.extra_labels[0].t - 0.3).abs() < 1e-5);
+        assert!((edge.extra_labels[1].t - 0.7).abs() < 1e-5);
+
+        assert!(state.redo());
+        let edge = &state.edges[0];
+        assert_eq!(edge.source.as_str(), "b");
+        assert_eq!(edge.target.as_str(), "a");
+        assert_eq!(edge.source_handle.as_deref(), Some("in"));
+        assert_eq!(edge.target_handle.as_deref(), Some("out"));
+
+        // Missing edge and non-interactive state are rejected.
+        let depth = state.undo_depth();
+        assert!(!state.reverse_edge(&EdgeId::from("missing")));
+        assert_eq!(state.undo_depth(), depth);
+        state.interactive = false;
+        assert!(!state.reverse_edge(&edge_id));
+        assert_eq!(state.undo_depth(), depth);
+    }
+
+    #[test]
+    fn reverse_edge_clears_incompatible_handle_references() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0)
+                    .handles(vec![HandleDef::source(HandlePosition::Right).id("out")]),
+                FlowNode::new("b", 200.0, 0.0)
+                    .handles(vec![HandleDef::target(HandlePosition::Left).id("in")]),
+            ],
+            vec![
+                FlowEdge::new("e", "a", "b")
+                    .source_handle("out")
+                    .target_handle("in"),
+            ],
+        );
+        assert!(state.reverse_edge(&EdgeId::from("e")));
+        let edge = &state.edges[0];
+        assert_eq!(edge.source.as_str(), "b");
+        assert_eq!(edge.target.as_str(), "a");
+        // b's "in" handle is a Target handle and cannot serve as a source handle;
+        // a's "out" handle is a Source handle and cannot serve as a target handle.
+        assert_eq!(edge.source_handle, None);
+        assert_eq!(edge.target_handle, None);
+
+        // One valid side and one invalid side: only the valid handle swaps.
+        let mut partial = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).handles(vec![
+                    HandleDef::source(HandlePosition::Right).id("out"),
+                    HandleDef::target(HandlePosition::Left).id("out"),
+                ]),
+                FlowNode::new("b", 200.0, 0.0)
+                    .handles(vec![HandleDef::target(HandlePosition::Left).id("in")]),
+            ],
+            vec![
+                FlowEdge::new("e", "a", "b")
+                    .source_handle("out")
+                    .target_handle("in"),
+            ],
+        );
+        assert!(partial.reverse_edge(&EdgeId::from("e")));
+        let edge = &partial.edges[0];
+        assert_eq!(edge.source.as_str(), "b");
+        assert_eq!(edge.target.as_str(), "a");
+        // b lacks a Source handle named "in", so the new source handle is cleared.
+        assert_eq!(edge.source_handle, None);
+        // a has a Target handle named "out", so the new target handle survives.
+        assert_eq!(edge.target_handle.as_deref(), Some("out"));
+        assert!(partial.undo());
+        assert_eq!(partial.edges[0].source_handle.as_deref(), Some("out"));
+        assert_eq!(partial.edges[0].target_handle.as_deref(), Some("in"));
     }
 }
