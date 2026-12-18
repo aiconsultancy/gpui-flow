@@ -642,6 +642,117 @@ impl LayoutConstraint {
     }
 }
 
+/// Font family preference for node labels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextFont {
+    #[default]
+    Auto,
+    Sans,
+    Hand,
+    Mono,
+}
+
+impl TextFont {
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Sans => "Sans",
+            Self::Hand => "Hand",
+            Self::Mono => "Mono",
+        }
+    }
+}
+
+/// Relative label size preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+    XLarge,
+}
+
+impl TextSize {
+    pub fn is_medium(&self) -> bool {
+        matches!(self, Self::Medium)
+    }
+
+    pub fn scale(self) -> f32 {
+        match self {
+            Self::Small => 0.85,
+            Self::Medium => 1.0,
+            Self::Large => 1.25,
+            Self::XLarge => 1.55,
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Small => "S",
+            Self::Medium => "M",
+            Self::Large => "L",
+            Self::XLarge => "XL",
+        }
+    }
+}
+
+/// Horizontal text alignment within a node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TextAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+impl TextAlign {
+    pub fn is_center(&self) -> bool {
+        matches!(self, Self::Center)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "Left",
+            Self::Center => "Center",
+            Self::Right => "Right",
+        }
+    }
+}
+
+/// Typography overrides applied to a node's label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TextStyle {
+    #[serde(default, skip_serializing_if = "TextFont::is_auto")]
+    pub font: TextFont,
+    #[serde(default, skip_serializing_if = "TextSize::is_medium")]
+    pub size: TextSize,
+    #[serde(default, skip_serializing_if = "TextAlign::is_center")]
+    pub align: TextAlign,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub italic: bool,
+}
+
+impl TextStyle {
+    pub fn is_default(&self) -> bool {
+        self.font.is_auto()
+            && self.size.is_medium()
+            && self.align.is_center()
+            && !self.bold
+            && !self.italic
+    }
+}
+
 /// A node in the flow graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlowNode {
@@ -700,6 +811,9 @@ pub struct FlowNode {
     /// Optional target page ID for multi-page drill-down navigation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_page: Option<SharedString>,
+    /// Typography overrides for the node label.
+    #[serde(default, skip_serializing_if = "TextStyle::is_default")]
+    pub text_style: TextStyle,
     /// Explicit width override (e.g. from Node Resizer).
     pub width: Option<f32>,
     /// Explicit height override (e.g. from Node Resizer).
@@ -828,6 +942,7 @@ impl FlowNode {
             pinned: false,
             expanded_size: None,
             link_page: None,
+            text_style: TextStyle::default(),
             width: None,
             height: None,
             min_width: None,
@@ -896,6 +1011,11 @@ impl FlowNode {
 
     pub fn link_page(mut self, page_id: impl Into<SharedString>) -> Self {
         self.link_page = Some(page_id.into());
+        self
+    }
+
+    pub fn text_style(mut self, style: TextStyle) -> Self {
+        self.text_style = style;
         self
     }
 
@@ -2730,6 +2850,49 @@ mod layout_constraint_tests {
         assert!(json.contains(r#""link_page":"page-payments""#));
         let decoded: FlowNode = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, linked);
+    }
+
+    #[test]
+    fn text_style_serde_omits_defaults_round_trips_and_rejects_unknown_fields() {
+        let default_node = FlowNode::new("n", 10., 20.);
+        assert_eq!(default_node.text_style, TextStyle::default());
+        assert!(default_node.text_style.is_default());
+        let default_json = serde_json::to_string(&default_node).unwrap();
+        assert!(!default_json.contains("text_style"));
+        let decoded: FlowNode = serde_json::from_str(&default_json).unwrap();
+        assert_eq!(decoded.text_style, TextStyle::default());
+
+        let style = TextStyle {
+            font: TextFont::Mono,
+            size: TextSize::XLarge,
+            align: TextAlign::Left,
+            bold: true,
+            italic: true,
+        };
+        let styled = FlowNode::new("n", 10., 20.)
+            .label("Orders")
+            .text_style(style);
+        let json = serde_json::to_string(&styled).unwrap();
+        assert!(json.contains(
+            r#""text_style":{"font":"mono","size":"xlarge","align":"left","bold":true,"italic":true}"#
+        ));
+        let decoded: FlowNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.text_style, style);
+        assert_eq!(decoded, styled);
+
+        assert!(serde_json::from_str::<TextStyle>(r#"{"font":"sans"}"#).is_ok());
+        assert!(serde_json::from_str::<TextStyle>(r#"{"font":"serif"}"#).is_err());
+        assert!(serde_json::from_str::<TextStyle>(r#"{"weight":700}"#).is_err());
+        assert!(serde_json::from_str::<TextStyle>(r#"{"align":"justify"}"#).is_err());
+
+        assert_eq!(TextFont::default().label(), "Auto");
+        assert_eq!(TextFont::Hand.label(), "Hand");
+        assert_eq!(TextSize::Small.scale(), 0.85);
+        assert_eq!(TextSize::default().scale(), 1.0);
+        assert_eq!(TextSize::Large.short_label(), "L");
+        assert_eq!(TextSize::XLarge.short_label(), "XL");
+        assert_eq!(TextAlign::default().label(), "Center");
+        assert_eq!(TextAlign::Right.label(), "Right");
     }
 
     #[test]
