@@ -5362,6 +5362,27 @@ impl FlowState {
         self.edit_edge(id, |edge| edge.label = label)
     }
 
+    /// Update both endpoint markers on an edge by id in one undo step.
+    /// Returns false when interactive is disabled, the edge is missing, or the
+    /// edge already has the requested markers.
+    pub fn set_edge_markers(&mut self, id: &EdgeId, start: MarkerType, end: MarkerType) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(edge) = self.edges.iter().find(|edge| edge.id == *id) else {
+            return false;
+        };
+        if edge.marker_start == start && edge.marker_end == end {
+            return false;
+        }
+        self.push_undo();
+        if let Some(edge) = self.edges.iter_mut().find(|edge| edge.id == *id) {
+            edge.marker_start = start;
+            edge.marker_end = end;
+        }
+        true
+    }
+
     /// Set the routing type of an edge by id in one undo step. Manual waypoints
     /// are preserved. Returns false when interactive is disabled, the edge is
     /// missing, or it already has the requested type.
@@ -8440,6 +8461,36 @@ impl FlowState {
         node.selected && !node.locked && node.draggable && !node.hidden && node.z_index >= 0
     }
 
+    fn move_node_preserving_collapsed(&mut self, index: usize, next: FlowPoint) {
+        let old = self.nodes[index].position;
+        self.nodes[index].position = next;
+        if !self.nodes[index].collapsed {
+            return;
+        }
+        let dx = next.x - old.x;
+        let dy = next.y - old.y;
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        let id = self.nodes[index].id.clone();
+        let descendants = self.collect_frame_descendants(&id);
+        for descendant_id in descendants {
+            if let Some(descendant) = self.get_node_mut(&descendant_id) {
+                descendant.position.x += dx;
+                descendant.position.y += dy;
+            }
+        }
+    }
+
+    fn alignable_indices(&self) -> Vec<usize> {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| Self::is_alignable(n))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
     fn align_selected_axis(&mut self, horizontal: bool) -> usize {
         if !self.interactive || !self.nodes_draggable {
             return 0;
@@ -8467,15 +8518,18 @@ impl FlowState {
         }
         self.push_undo();
         let mut count = 0;
-        for node in &mut self.nodes {
-            if Self::is_alignable(node) {
-                if horizontal {
-                    node.position.x = min_val;
-                } else {
-                    node.position.y = min_val;
-                }
-                count += 1;
+        for index in 0..self.nodes.len() {
+            if !Self::is_alignable(&self.nodes[index]) {
+                continue;
             }
+            let position = self.nodes[index].position;
+            let next = if horizontal {
+                FlowPoint::new(min_val, position.y)
+            } else {
+                FlowPoint::new(position.x, min_val)
+            };
+            self.move_node_preserving_collapsed(index, next);
+            count += 1;
         }
         count
     }
@@ -8490,6 +8544,164 @@ impl FlowState {
         self.align_selected_axis(false)
     }
 
+    /// Center selected draggable foreground nodes on the horizontal midpoint of
+    /// their combined bounding box in one undoable edit.
+    pub fn align_selected_center_x(&mut self) -> usize {
+        if !self.interactive || !self.nodes_draggable {
+            return 0;
+        }
+        let indices = self.alignable_indices();
+        if indices.len() < AlignAction::CenterX.min_nodes() {
+            return 0;
+        }
+        let min_x = indices
+            .iter()
+            .map(|&index| self.nodes[index].position.x)
+            .fold(f32::INFINITY, f32::min);
+        let max_right = indices
+            .iter()
+            .map(|&index| {
+                let node = &self.nodes[index];
+                node.position.x + node.dimensions().0
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        let center = (min_x + max_right) * 0.5;
+        let mutations: Vec<(usize, FlowPoint)> = indices
+            .iter()
+            .filter_map(|&index| {
+                let node = &self.nodes[index];
+                let next =
+                    self.clamp_node_position(center - node.dimensions().0 * 0.5, node.position.y);
+                ((next.x - node.position.x).abs() > 0.01 || (next.y - node.position.y).abs() > 0.01)
+                    .then_some((index, next))
+            })
+            .collect();
+        if mutations.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        for (index, next) in mutations {
+            self.move_node_preserving_collapsed(index, next);
+        }
+        indices.len()
+    }
+
+    /// Align selected draggable foreground nodes to the right edge of their
+    /// combined bounding box in one undoable edit.
+    pub fn align_selected_right(&mut self) -> usize {
+        if !self.interactive || !self.nodes_draggable {
+            return 0;
+        }
+        let indices = self.alignable_indices();
+        if indices.len() < AlignAction::Right.min_nodes() {
+            return 0;
+        }
+        let max_right = indices
+            .iter()
+            .map(|&index| {
+                let node = &self.nodes[index];
+                node.position.x + node.dimensions().0
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mutations: Vec<(usize, FlowPoint)> = indices
+            .iter()
+            .filter_map(|&index| {
+                let node = &self.nodes[index];
+                let next =
+                    self.clamp_node_position(max_right - node.dimensions().0, node.position.y);
+                ((next.x - node.position.x).abs() > 0.01 || (next.y - node.position.y).abs() > 0.01)
+                    .then_some((index, next))
+            })
+            .collect();
+        if mutations.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        for (index, next) in mutations {
+            self.move_node_preserving_collapsed(index, next);
+        }
+        indices.len()
+    }
+
+    /// Center selected draggable foreground nodes on the vertical midpoint of
+    /// their combined bounding box in one undoable edit.
+    pub fn align_selected_middle_y(&mut self) -> usize {
+        if !self.interactive || !self.nodes_draggable {
+            return 0;
+        }
+        let indices = self.alignable_indices();
+        if indices.len() < AlignAction::MiddleY.min_nodes() {
+            return 0;
+        }
+        let min_y = indices
+            .iter()
+            .map(|&index| self.nodes[index].position.y)
+            .fold(f32::INFINITY, f32::min);
+        let max_bottom = indices
+            .iter()
+            .map(|&index| {
+                let node = &self.nodes[index];
+                node.position.y + node.dimensions().1
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        let middle = (min_y + max_bottom) * 0.5;
+        let mutations: Vec<(usize, FlowPoint)> = indices
+            .iter()
+            .filter_map(|&index| {
+                let node = &self.nodes[index];
+                let next =
+                    self.clamp_node_position(node.position.x, middle - node.dimensions().1 * 0.5);
+                ((next.x - node.position.x).abs() > 0.01 || (next.y - node.position.y).abs() > 0.01)
+                    .then_some((index, next))
+            })
+            .collect();
+        if mutations.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        for (index, next) in mutations {
+            self.move_node_preserving_collapsed(index, next);
+        }
+        indices.len()
+    }
+
+    /// Align selected draggable foreground nodes to the bottom edge of their
+    /// combined bounding box in one undoable edit.
+    pub fn align_selected_bottom(&mut self) -> usize {
+        if !self.interactive || !self.nodes_draggable {
+            return 0;
+        }
+        let indices = self.alignable_indices();
+        if indices.len() < AlignAction::Bottom.min_nodes() {
+            return 0;
+        }
+        let max_bottom = indices
+            .iter()
+            .map(|&index| {
+                let node = &self.nodes[index];
+                node.position.y + node.dimensions().1
+            })
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mutations: Vec<(usize, FlowPoint)> = indices
+            .iter()
+            .filter_map(|&index| {
+                let node = &self.nodes[index];
+                let next =
+                    self.clamp_node_position(node.position.x, max_bottom - node.dimensions().1);
+                ((next.x - node.position.x).abs() > 0.01 || (next.y - node.position.y).abs() > 0.01)
+                    .then_some((index, next))
+            })
+            .collect();
+        if mutations.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        for (index, next) in mutations {
+            self.move_node_preserving_collapsed(index, next);
+        }
+        indices.len()
+    }
+
     /// Align the selection and equalize gaps in one undoable edit. Expand
     /// stacked selections to leave room for handles rather than overlap them.
     pub fn align_selected_row(&mut self) -> usize {
@@ -8501,28 +8713,33 @@ impl FlowState {
             .iter()
             .enumerate()
             .filter(|(_, n)| Self::is_alignable(n))
-            .map(|(i, n)| (i, n.position, n.dimensions().0))
+            .map(|(i, n)| (i, n.position, n.dimensions().0, n.id.clone()))
             .collect();
         if row.len() < 2 {
             return 0;
         }
-        row.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+        row.sort_by(|a, b| {
+            a.1.x
+                .total_cmp(&b.1.x)
+                .then_with(|| a.1.y.total_cmp(&b.1.y))
+                .then_with(|| a.3.as_str().cmp(b.3.as_str()))
+        });
         let top = row
             .iter()
-            .map(|(_, p, _)| p.y)
+            .map(|(_, p, _, _)| p.y)
             .fold(f32::INFINITY, f32::min);
         let mut x = row[0].1.x;
         let last = row.len() - 1;
-        let widths = row[..last].iter().map(|(_, _, w)| w).sum::<f32>();
+        let widths = row[..last].iter().map(|(_, _, w, _)| w).sum::<f32>();
         let gap = ((row[last].1.x - x - widths) / last as f32).max(32.);
         let mut moved = 0;
-        for (i, position, width) in row {
+        for (i, position, width, _) in row {
             let next = self.clamp_node_position(x, top);
             if next != position {
                 if moved == 0 {
                     self.push_undo();
                 }
-                self.nodes[i].position = next;
+                self.move_node_preserving_collapsed(i, next);
                 moved += 1;
             }
             x += width + gap;
@@ -8536,13 +8753,7 @@ impl FlowState {
         if !self.interactive || !self.nodes_draggable {
             return 0;
         }
-        let mut indices: Vec<usize> = self
-            .nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| Self::is_alignable(n))
-            .map(|(i, _)| i)
-            .collect();
+        let mut indices: Vec<usize> = self.alignable_indices();
         if indices.len() < 3 {
             return 0;
         }
@@ -8551,6 +8762,13 @@ impl FlowState {
                 .position
                 .x
                 .total_cmp(&self.nodes[b].position.x)
+                .then_with(|| {
+                    self.nodes[a]
+                        .position
+                        .y
+                        .total_cmp(&self.nodes[b].position.y)
+                })
+                .then_with(|| self.nodes[a].id.as_str().cmp(self.nodes[b].id.as_str()))
         });
         let first_x = self.nodes[indices[0]].position.x;
         let last_x = self.nodes[*indices.last().unwrap()].position.x;
@@ -8563,9 +8781,75 @@ impl FlowState {
 
         self.push_undo();
         for (pos, &idx) in indices.iter().enumerate() {
-            self.nodes[idx].position.x = first_x + step * (pos as f32);
+            let y = self.nodes[idx].position.y;
+            self.move_node_preserving_collapsed(
+                idx,
+                FlowPoint::new(first_x + step * (pos as f32), y),
+            );
         }
         indices.len()
+    }
+
+    /// Evenly space selected draggable foreground nodes vertically between the
+    /// topmost and bottommost selected nodes (requires 3+ selected nodes).
+    pub fn distribute_selected_vertically(&mut self) -> usize {
+        if !self.interactive || !self.nodes_draggable {
+            return 0;
+        }
+        let mut indices = self.alignable_indices();
+        if indices.len() < AlignAction::DistributeV.min_nodes() {
+            return 0;
+        }
+        indices.sort_by(|&a, &b| {
+            self.nodes[a]
+                .position
+                .y
+                .total_cmp(&self.nodes[b].position.y)
+                .then_with(|| {
+                    self.nodes[a]
+                        .position
+                        .x
+                        .total_cmp(&self.nodes[b].position.x)
+                })
+                .then_with(|| self.nodes[a].id.as_str().cmp(self.nodes[b].id.as_str()))
+        });
+        let first_y = self.nodes[indices[0]].position.y;
+        let last_y = self.nodes[*indices.last().unwrap()].position.y;
+        let step = (last_y - first_y) / ((indices.len() - 1) as f32);
+        let mutations: Vec<(usize, FlowPoint)> = indices
+            .iter()
+            .enumerate()
+            .filter_map(|(position, &index)| {
+                let node = &self.nodes[index];
+                let target_y = first_y + step * position as f32;
+                let next = self.clamp_node_position(node.position.x, target_y);
+                ((next.x - node.position.x).abs() > 0.01 || (next.y - node.position.y).abs() > 0.01)
+                    .then_some((index, next))
+            })
+            .collect();
+        if mutations.is_empty() {
+            return 0;
+        }
+        self.push_undo();
+        for (index, next) in mutations {
+            self.move_node_preserving_collapsed(index, next);
+        }
+        indices.len()
+    }
+
+    /// Apply one of the nine alignment or distribution actions to the selection.
+    pub fn apply_alignment(&mut self, action: AlignAction) -> usize {
+        match action {
+            AlignAction::Left => self.align_selected_left(),
+            AlignAction::CenterX => self.align_selected_center_x(),
+            AlignAction::Right => self.align_selected_right(),
+            AlignAction::Top => self.align_selected_top(),
+            AlignAction::MiddleY => self.align_selected_middle_y(),
+            AlignAction::Bottom => self.align_selected_bottom(),
+            AlignAction::Row => self.align_selected_row(),
+            AlignAction::DistributeH => self.distribute_selected_horizontally(),
+            AlignAction::DistributeV => self.distribute_selected_vertically(),
+        }
     }
 
     /// Pan and zoom the viewport to frame only the currently selected visible
@@ -15153,5 +15437,437 @@ mod radial_action_state_tests {
         assert!(partial.undo());
         assert_eq!(partial.edges[0].source_handle.as_deref(), Some("out"));
         assert_eq!(partial.edges[0].target_handle.as_deref(), Some("in"));
+    }
+}
+
+#[cfg(test)]
+mod alignment_engine_tests {
+    use super::*;
+
+    fn alignment_sample() -> FlowState {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 50.0, 40.0).size(100.0, 50.0),
+                FlowNode::new("b", 120.0, 100.0).size(80.0, 40.0),
+                FlowNode::new("c", 300.0, 220.0).size(60.0, 30.0),
+            ],
+            vec![],
+        );
+        state.select_all();
+        state
+    }
+
+    fn assert_positions(state: &FlowState, expected: [(&str, f32, f32); 3]) {
+        for (id, x, y) in expected {
+            let node_id: NodeId = id.into();
+            assert_eq!(
+                state.get_node(&node_id).expect("node").position,
+                FlowPoint::new(x, y),
+                "node {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn center_right_middle_and_bottom_align_exact_with_single_step_undo() {
+        let mut state = alignment_sample();
+        assert_eq!(state.align_selected_center_x(), 3);
+        assert_eq!(state.undo_depth(), 1);
+        assert_positions(
+            &state,
+            [("a", 155.0, 40.0), ("b", 165.0, 100.0), ("c", 175.0, 220.0)],
+        );
+        assert_eq!(state.align_selected_center_x(), 0);
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 40.0), ("b", 120.0, 100.0), ("c", 300.0, 220.0)],
+        );
+        assert!(state.redo());
+        assert_positions(
+            &state,
+            [("a", 155.0, 40.0), ("b", 165.0, 100.0), ("c", 175.0, 220.0)],
+        );
+
+        let mut state = alignment_sample();
+        assert_eq!(state.align_selected_right(), 3);
+        assert_eq!(state.undo_depth(), 1);
+        assert_positions(
+            &state,
+            [("a", 260.0, 40.0), ("b", 280.0, 100.0), ("c", 300.0, 220.0)],
+        );
+        assert!(state.undo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 40.0), ("b", 120.0, 100.0), ("c", 300.0, 220.0)],
+        );
+        assert!(state.redo());
+        assert_positions(
+            &state,
+            [("a", 260.0, 40.0), ("b", 280.0, 100.0), ("c", 300.0, 220.0)],
+        );
+
+        let mut state = alignment_sample();
+        assert_eq!(state.align_selected_middle_y(), 3);
+        assert_eq!(state.undo_depth(), 1);
+        assert_positions(
+            &state,
+            [("a", 50.0, 120.0), ("b", 120.0, 125.0), ("c", 300.0, 130.0)],
+        );
+        assert!(state.undo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 40.0), ("b", 120.0, 100.0), ("c", 300.0, 220.0)],
+        );
+        assert!(state.redo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 120.0), ("b", 120.0, 125.0), ("c", 300.0, 130.0)],
+        );
+
+        let mut state = alignment_sample();
+        assert_eq!(state.align_selected_bottom(), 3);
+        assert_eq!(state.undo_depth(), 1);
+        assert_positions(
+            &state,
+            [("a", 50.0, 200.0), ("b", 120.0, 210.0), ("c", 300.0, 220.0)],
+        );
+        assert!(state.undo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 40.0), ("b", 120.0, 100.0), ("c", 300.0, 220.0)],
+        );
+        assert!(state.redo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 200.0), ("b", 120.0, 210.0), ("c", 300.0, 220.0)],
+        );
+    }
+
+    #[test]
+    fn distribute_vertically_spaces_between_extremes_in_one_undo_step() {
+        let mut state = alignment_sample();
+        assert_eq!(state.distribute_selected_vertically(), 3);
+        assert_eq!(state.undo_depth(), 1);
+        assert_positions(
+            &state,
+            [("a", 50.0, 40.0), ("b", 120.0, 130.0), ("c", 300.0, 220.0)],
+        );
+        assert_eq!(state.distribute_selected_vertically(), 0);
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 40.0), ("b", 120.0, 100.0), ("c", 300.0, 220.0)],
+        );
+        assert!(state.redo());
+        assert_positions(
+            &state,
+            [("a", 50.0, 40.0), ("b", 120.0, 130.0), ("c", 300.0, 220.0)],
+        );
+
+        let mut only_two = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(50.0, 50.0),
+                FlowNode::new("b", 100.0, 100.0).size(50.0, 50.0),
+            ],
+            vec![],
+        );
+        only_two.select_all();
+        assert_eq!(only_two.distribute_selected_vertically(), 0);
+        assert_eq!(only_two.undo_depth(), 0);
+    }
+
+    #[test]
+    fn distribute_vertically_tie_breaks_on_x_then_id() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("z", 0.0, 0.0).size(50.0, 50.0),
+                FlowNode::new("y", 0.0, 0.0).size(50.0, 50.0),
+                FlowNode::new("x", 0.0, 300.0).size(50.0, 50.0),
+            ],
+            vec![],
+        );
+        state.select_all();
+        assert_eq!(state.distribute_selected_vertically(), 3);
+        assert_eq!(
+            state.get_node(&"x".into()).unwrap().position,
+            FlowPoint::new(0.0, 300.0)
+        );
+        assert_eq!(
+            state.get_node(&"y".into()).unwrap().position,
+            FlowPoint::new(0.0, 0.0)
+        );
+        assert_eq!(
+            state.get_node(&"z".into()).unwrap().position,
+            FlowPoint::new(0.0, 150.0)
+        );
+
+        let mut by_x = FlowState::new(
+            vec![
+                FlowNode::new("a", 10.0, 0.0).size(50.0, 50.0),
+                FlowNode::new("b", 0.0, 0.0).size(50.0, 50.0),
+                FlowNode::new("c", 100.0, 300.0).size(50.0, 50.0),
+            ],
+            vec![],
+        );
+        by_x.select_all();
+        assert_eq!(by_x.distribute_selected_vertically(), 3);
+        assert_eq!(
+            by_x.get_node(&"a".into()).unwrap().position,
+            FlowPoint::new(10.0, 150.0)
+        );
+        assert_eq!(
+            by_x.get_node(&"b".into()).unwrap().position,
+            FlowPoint::new(0.0, 0.0)
+        );
+        assert_eq!(
+            by_x.get_node(&"c".into()).unwrap().position,
+            FlowPoint::new(100.0, 300.0)
+        );
+    }
+
+    #[test]
+    fn apply_alignment_dispatches_all_actions() {
+        let cases = [
+            (
+                AlignAction::Left,
+                3,
+                [("a", 50.0, 40.0), ("b", 50.0, 100.0), ("c", 50.0, 220.0)],
+            ),
+            (
+                AlignAction::CenterX,
+                3,
+                [("a", 155.0, 40.0), ("b", 165.0, 100.0), ("c", 175.0, 220.0)],
+            ),
+            (
+                AlignAction::Right,
+                3,
+                [("a", 260.0, 40.0), ("b", 280.0, 100.0), ("c", 300.0, 220.0)],
+            ),
+            (
+                AlignAction::Top,
+                3,
+                [("a", 50.0, 40.0), ("b", 120.0, 40.0), ("c", 300.0, 40.0)],
+            ),
+            (
+                AlignAction::MiddleY,
+                3,
+                [("a", 50.0, 120.0), ("b", 120.0, 125.0), ("c", 300.0, 130.0)],
+            ),
+            (
+                AlignAction::Bottom,
+                3,
+                [("a", 50.0, 200.0), ("b", 120.0, 210.0), ("c", 300.0, 220.0)],
+            ),
+            (
+                AlignAction::Row,
+                2,
+                [("a", 50.0, 40.0), ("b", 185.0, 40.0), ("c", 300.0, 40.0)],
+            ),
+            (
+                AlignAction::DistributeH,
+                3,
+                [("a", 50.0, 40.0), ("b", 175.0, 100.0), ("c", 300.0, 220.0)],
+            ),
+            (
+                AlignAction::DistributeV,
+                3,
+                [("a", 50.0, 40.0), ("b", 120.0, 130.0), ("c", 300.0, 220.0)],
+            ),
+        ];
+        for (action, expected_count, expected_positions) in cases {
+            let mut state = alignment_sample();
+            assert_eq!(state.apply_alignment(action), expected_count, "{action:?}");
+            assert_eq!(state.undo_depth(), 1, "{action:?}");
+            assert_positions(&state, expected_positions);
+        }
+    }
+
+    #[test]
+    fn float_noise_is_a_noop_and_skips_undo() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 100.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("b", 100.004, 0.004).size(100.0, 50.0),
+            ],
+            vec![],
+        );
+        state.select_all();
+        assert_eq!(state.align_selected_center_x(), 0);
+        assert_eq!(state.align_selected_right(), 0);
+        assert_eq!(state.align_selected_middle_y(), 0);
+        assert_eq!(state.align_selected_bottom(), 0);
+        assert_eq!(state.undo_depth(), 0);
+
+        state.nodes[1].position = FlowPoint::new(100.004, 100.004);
+        state.nodes[0].position = FlowPoint::new(100.0, 0.0);
+        state
+            .nodes
+            .push(FlowNode::new("c", 100.0, 200.0).size(100.0, 50.0));
+        state.nodes[2].selected = true;
+        state.rebuild_lookup();
+        assert_eq!(state.distribute_selected_vertically(), 0);
+        assert_eq!(state.undo_depth(), 0);
+    }
+
+    #[test]
+    fn non_alignable_selected_nodes_are_skipped() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 100.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("b", 200.0, 50.0).size(100.0, 50.0),
+                FlowNode::new("locked", 1000.0, 0.0)
+                    .size(500.0, 500.0)
+                    .locked(true),
+                FlowNode::new("hidden", 2000.0, 0.0)
+                    .size(500.0, 500.0)
+                    .user_hidden(true),
+                FlowNode::new("ink", 3000.0, 0.0)
+                    .size(500.0, 500.0)
+                    .z_index(-1),
+            ],
+            vec![],
+        );
+        state.sync_boundary_collapse();
+        state.select_all();
+        state.nodes[3].selected = true;
+        assert_eq!(state.align_selected_middle_y(), 2);
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state.get_node(&"locked".into()).unwrap().position,
+            FlowPoint::new(1000.0, 0.0)
+        );
+        assert_eq!(
+            state.get_node(&"hidden".into()).unwrap().position,
+            FlowPoint::new(2000.0, 0.0)
+        );
+        assert_eq!(
+            state.get_node(&"ink".into()).unwrap().position,
+            FlowPoint::new(3000.0, 0.0)
+        );
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().position,
+            FlowPoint::new(100.0, 25.0)
+        );
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().position,
+            FlowPoint::new(200.0, 25.0)
+        );
+
+        state.nodes_draggable = false;
+        state.nodes[0].position = FlowPoint::new(0.0, 0.0);
+        assert_eq!(state.align_selected_right(), 0);
+        state.nodes_draggable = true;
+        state.interactive = false;
+        assert_eq!(state.align_selected_center_x(), 0);
+        assert_eq!(state.distribute_selected_vertically(), 0);
+    }
+
+    #[test]
+    fn alignment_moves_hidden_descendants_of_collapsed_boundaries() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("box", 100.0, 100.0)
+                    .node_type("Boundary")
+                    .size(400.0, 300.0),
+                FlowNode::new("child", 140.0, 160.0)
+                    .parent("box")
+                    .size(100.0, 50.0),
+                FlowNode::new("peer", 500.0, 400.0).size(100.0, 50.0),
+            ],
+            vec![],
+        );
+        assert!(state.set_boundary_collapsed("box", true));
+        state.get_node_mut(&"box".into()).unwrap().selected = true;
+        state.get_node_mut(&"peer".into()).unwrap().selected = true;
+        let child_before = state.get_node(&"child".into()).unwrap().position;
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+
+        assert_eq!(state.align_selected_center_x(), 2);
+        assert_eq!(state.undo_depth(), 1);
+        let box_after = state.get_node(&"box".into()).unwrap().position;
+        assert_eq!(box_after, FlowPoint::new(238.0, 100.0));
+        let child_after = state.get_node(&"child".into()).unwrap().position;
+        let dx = box_after.x - 100.0;
+        let dy = box_after.y - 100.0;
+        assert_eq!(
+            child_after,
+            FlowPoint::new(child_before.x + dx, child_before.y + dy)
+        );
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+        assert_eq!(
+            state.get_node(&"peer".into()).unwrap().position,
+            FlowPoint::new(300.0, 400.0)
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"child".into()).unwrap().position,
+            child_before
+        );
+
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("box", 100.0, 100.0)
+                    .node_type("Boundary")
+                    .size(400.0, 300.0),
+                FlowNode::new("child", 140.0, 160.0)
+                    .parent("box")
+                    .size(100.0, 50.0),
+                FlowNode::new("top", 500.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("bottom", 500.0, 400.0).size(100.0, 50.0),
+            ],
+            vec![],
+        );
+        assert!(state.set_boundary_collapsed("box", true));
+        for id in ["box", "top", "bottom"] {
+            state.get_node_mut(&id.into()).unwrap().selected = true;
+        }
+        let child_before = state.get_node(&"child".into()).unwrap().position;
+        assert_eq!(state.distribute_selected_vertically(), 3);
+        assert_eq!(state.undo_depth(), 1);
+        let box_after = state.get_node(&"box".into()).unwrap().position;
+        assert_eq!(box_after, FlowPoint::new(100.0, 200.0));
+        let child_after = state.get_node(&"child".into()).unwrap().position;
+        assert_eq!(
+            child_after,
+            FlowPoint::new(child_before.x, child_before.y + 100.0)
+        );
+        assert!(state.get_node(&"child".into()).unwrap().hidden);
+    }
+
+    #[test]
+    fn set_edge_markers_is_single_step_guarded_and_undoable() {
+        let mut state = FlowState::new(
+            vec![FlowNode::new("a", 0.0, 0.0), FlowNode::new("b", 200.0, 0.0)],
+            vec![FlowEdge::new("e", "a", "b")],
+        );
+        let edge_id: EdgeId = "e".into();
+        assert_eq!(state.edges[0].marker_start, MarkerType::None);
+        assert_eq!(state.edges[0].marker_end, MarkerType::ArrowClosed);
+
+        state.interactive = false;
+        assert!(!state.set_edge_markers(&edge_id, MarkerType::ArrowOpen, MarkerType::Diamond));
+        assert_eq!(state.undo_depth(), 0);
+
+        state.interactive = true;
+        assert!(state.set_edge_markers(&edge_id, MarkerType::ArrowOpen, MarkerType::Diamond));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.edges[0].marker_start, MarkerType::ArrowOpen);
+        assert_eq!(state.edges[0].marker_end, MarkerType::Diamond);
+
+        assert!(!state.set_edge_markers(&edge_id, MarkerType::ArrowOpen, MarkerType::Diamond));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(state.undo());
+        assert_eq!(state.edges[0].marker_start, MarkerType::None);
+        assert_eq!(state.edges[0].marker_end, MarkerType::ArrowClosed);
+        assert!(state.redo());
+        assert_eq!(state.edges[0].marker_start, MarkerType::ArrowOpen);
+        assert_eq!(state.edges[0].marker_end, MarkerType::Diamond);
+
+        assert!(!state.set_edge_markers(&"missing".into(), MarkerType::None, MarkerType::None));
+        assert_eq!(state.undo_depth(), 1);
     }
 }
