@@ -5,6 +5,7 @@ pub mod edges;
 mod export;
 pub mod graph;
 mod history_cue;
+pub mod ink;
 pub mod layout;
 pub mod minimap;
 mod overlay;
