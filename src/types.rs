@@ -47,9 +47,47 @@ pub const MAX_LAYOUT_CONSTRAINTS: usize = 256;
 /// Maximum accepted byte length of a layout constraint identifier.
 pub const MAX_CONSTRAINT_ID_LEN: usize = 128;
 
+/// Maximum accepted character length of an endpoint cardinality label.
+pub const MAX_CARDINALITY_LEN: usize = 12;
+/// Preset cardinality cycle. The empty slot represents the unset state.
+pub const CARDINALITY_CYCLE: [&str; 6] = ["", "1", "0..1", "1..*", "0..*", "*"];
+/// Maximum number of handles attached to one node.
+pub const MAX_NODE_HANDLES: usize = 16;
+/// Maximum accepted character length of a named handle identifier.
+pub const MAX_HANDLE_ID_LEN: usize = 48;
+
 /// Whether `id` is a non-empty, bounded trunk identifier without control characters.
 pub fn is_valid_trunk_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= MAX_TRUNK_ID_LEN && !id.chars().any(char::is_control)
+}
+
+/// Whether `value` is a bounded, trimmed cardinality label without control characters.
+pub fn is_valid_cardinality(value: &str) -> bool {
+    !value.is_empty()
+        && value == value.trim()
+        && value.chars().count() <= MAX_CARDINALITY_LEN
+        && !value.chars().any(char::is_control)
+}
+
+/// Whether `id` is a bounded, trimmed handle identifier without control characters.
+pub fn is_valid_handle_id(id: &str) -> bool {
+    !id.is_empty()
+        && id == id.trim()
+        && id.chars().count() <= MAX_HANDLE_ID_LEN
+        && !id.chars().any(char::is_control)
+}
+
+/// Cycle through the preset endpoint cardinalities, returning to the unset state after `*`.
+pub fn next_cardinality(current: Option<&str>) -> Option<&'static str> {
+    let next = match current {
+        None => 1,
+        Some("1") => 2,
+        Some("0..1") => 3,
+        Some("1..*") => 4,
+        Some("0..*") => 5,
+        Some(_) => return None,
+    };
+    CARDINALITY_CYCLE.get(next).copied()
 }
 
 /// A 2D point in flow (graph) coordinates.
@@ -134,6 +172,43 @@ impl HandleDef {
         self.color = Some(color);
         self
     }
+}
+
+/// World-space center of a handle on a node for a side slot.
+pub fn handle_world_position(
+    node: &FlowNode,
+    handle: &HandleDef,
+    index_on_side: usize,
+    count_on_side: usize,
+) -> FlowPoint {
+    let (w, h) = node.dimensions();
+    let frac = crate::store::FlowState::handle_slot_fraction(count_on_side, index_on_side);
+    match handle.position {
+        HandlePosition::Top => FlowPoint::new(node.position.x + w * frac, node.position.y),
+        HandlePosition::Bottom => FlowPoint::new(node.position.x + w * frac, node.position.y + h),
+        HandlePosition::Left => FlowPoint::new(node.position.x, node.position.y + h * frac),
+        HandlePosition::Right => FlowPoint::new(node.position.x + w, node.position.y + h * frac),
+    }
+}
+
+/// World-space center of a node handle addressed by its index in `node.handles`.
+pub fn node_handle_world_position(node: &FlowNode, handle_index: usize) -> Option<FlowPoint> {
+    let handle = node.handles.get(handle_index)?;
+    let count_on_side = node
+        .handles
+        .iter()
+        .filter(|h| h.position == handle.position)
+        .count();
+    let index_on_side = node.handles[..handle_index]
+        .iter()
+        .filter(|h| h.position == handle.position)
+        .count();
+    Some(handle_world_position(
+        node,
+        handle,
+        index_on_side,
+        count_on_side,
+    ))
 }
 
 /// Controls whether handles only connect Source↔Target (`Strict`) or any-to-any (`Loose`).
@@ -957,6 +1032,10 @@ pub struct FlowEdge {
     pub target: NodeId,
     pub source_handle: Option<SharedString>,
     pub target_handle: Option<SharedString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_cardinality: Option<SharedString>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_cardinality: Option<SharedString>,
     pub edge_type: EdgeType,
     pub selected: bool,
     pub selectable: bool,
@@ -1007,6 +1086,8 @@ impl FlowEdge {
             target: target.into(),
             source_handle: None,
             target_handle: None,
+            source_cardinality: None,
+            target_cardinality: None,
             edge_type: EdgeType::default(),
             selected: false,
             selectable: true,
@@ -1061,6 +1142,16 @@ impl FlowEdge {
 
     pub fn target_handle(mut self, handle: impl Into<SharedString>) -> Self {
         self.target_handle = Some(handle.into());
+        self
+    }
+
+    pub fn source_cardinality(mut self, value: impl Into<SharedString>) -> Self {
+        self.source_cardinality = Some(value.into());
+        self
+    }
+
+    pub fn target_cardinality(mut self, value: impl Into<SharedString>) -> Self {
+        self.target_cardinality = Some(value.into());
         self
     }
 
@@ -2273,6 +2364,107 @@ mod trunk_id_tests {
         assert!(!is_valid_trunk_id("trunk\u{7}id"));
         assert!(is_valid_trunk_id(&"x".repeat(MAX_TRUNK_ID_LEN)));
         assert!(!is_valid_trunk_id(&"x".repeat(MAX_TRUNK_ID_LEN + 1)));
+    }
+}
+
+#[cfg(test)]
+mod cardinality_port_tests {
+    use super::*;
+
+    #[test]
+    fn cardinality_validation_and_cycle_cover_presets_and_custom_values() {
+        assert_eq!(CARDINALITY_CYCLE, ["", "1", "0..1", "1..*", "0..*", "*"]);
+        for value in ["1", "0..1", "1..*", "0..*", "*", "custom"] {
+            assert!(is_valid_cardinality(value), "{value} should be valid");
+        }
+        assert!(is_valid_cardinality(&"x".repeat(MAX_CARDINALITY_LEN)));
+        for invalid in [
+            String::new(),
+            " 1".to_string(),
+            "1 ".to_string(),
+            "1\n".to_string(),
+            "1\u{7}".to_string(),
+            "x".repeat(MAX_CARDINALITY_LEN + 1),
+        ] {
+            assert!(
+                !is_valid_cardinality(&invalid),
+                "{invalid:?} should be invalid"
+            );
+        }
+
+        assert_eq!(next_cardinality(None), Some("1"));
+        assert_eq!(next_cardinality(Some("1")), Some("0..1"));
+        assert_eq!(next_cardinality(Some("0..1")), Some("1..*"));
+        assert_eq!(next_cardinality(Some("1..*")), Some("0..*"));
+        assert_eq!(next_cardinality(Some("0..*")), Some("*"));
+        assert_eq!(next_cardinality(Some("*")), None);
+        assert_eq!(next_cardinality(Some("custom")), None);
+        assert_eq!(next_cardinality(Some("")), None);
+    }
+
+    #[test]
+    fn handle_id_validation_and_world_positions_share_slot_math() {
+        assert!(is_valid_handle_id("in"));
+        assert!(is_valid_handle_id(&"x".repeat(MAX_HANDLE_ID_LEN)));
+        for invalid in [
+            String::new(),
+            " in".to_string(),
+            "in ".to_string(),
+            "in\n".to_string(),
+            "in\u{7}".to_string(),
+            "x".repeat(MAX_HANDLE_ID_LEN + 1),
+        ] {
+            assert!(
+                !is_valid_handle_id(&invalid),
+                "{invalid:?} should be invalid"
+            );
+        }
+
+        let mut node = FlowNode::new("n", 100.0, 50.0).size(200.0, 100.0);
+        node.handles = vec![
+            HandleDef::source(HandlePosition::Right).id("out-a"),
+            HandleDef::source(HandlePosition::Right).id("out-b"),
+            HandleDef::target(HandlePosition::Top).id("input"),
+        ];
+        assert_eq!(crate::store::FlowState::handle_slot_fraction(1, 0), 0.5);
+        assert_eq!(crate::store::FlowState::handle_slot_fraction(2, 0), 0.14);
+        assert_eq!(crate::store::FlowState::handle_slot_fraction(2, 1), 0.86);
+        assert_eq!(
+            handle_world_position(&node, &node.handles[0], 0, 2),
+            FlowPoint::new(300.0, 64.0)
+        );
+        assert_eq!(
+            node_handle_world_position(&node, 1),
+            Some(FlowPoint::new(300.0, 136.0))
+        );
+        assert_eq!(
+            node_handle_world_position(&node, 2),
+            Some(FlowPoint::new(200.0, 50.0))
+        );
+        assert_eq!(node_handle_world_position(&node, 3), None);
+    }
+
+    #[test]
+    fn edge_cardinalities_omit_none_and_round_trip_when_set() {
+        let edge = FlowEdge::new("e", "a", "b");
+        assert_eq!(edge.source_cardinality, None);
+        assert_eq!(edge.target_cardinality, None);
+        let json = serde_json::to_string(&edge).unwrap();
+        assert!(!json.contains("source_cardinality"));
+        assert!(!json.contains("target_cardinality"));
+        let decoded: FlowEdge = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, edge);
+
+        let filled = FlowEdge::new("e", "a", "b")
+            .source_cardinality("1")
+            .target_cardinality("0..*");
+        assert_eq!(filled.source_cardinality.as_deref(), Some("1"));
+        assert_eq!(filled.target_cardinality.as_deref(), Some("0..*"));
+        let json = serde_json::to_string(&filled).unwrap();
+        assert!(json.contains(r#""source_cardinality":"1""#));
+        assert!(json.contains(r#""target_cardinality":"0..*""#));
+        let decoded: FlowEdge = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, filled);
     }
 }
 

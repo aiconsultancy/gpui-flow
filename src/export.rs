@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock};
 use resvg::{tiny_skia, usvg};
 
 use crate::edges::{EdgeRoute, RouteBounds, sketch_stroke_widths};
-use crate::{EdgeLabelTarget, FlowPoint, FlowState, MarkerType, NodeShape};
+use crate::{EdgeLabelTarget, FlowPoint, FlowState, HandlePosition, MarkerType, NodeShape};
 
 impl FlowState {
     /// Export a standalone SVG of the document. Custom GPUI widgets are represented by
@@ -47,10 +47,13 @@ impl FlowState {
         let (background, _, _) = self.paper.resolve_colors(default_bg, default_grid);
         let scene = crate::edges::resolve_edges(self, None);
         let placed_labels = crate::edges::layout_edge_labels(self);
+        let placed_cardinalities = crate::edges::layout_edge_cardinalities(self);
         let mut bounds: Option<RouteBounds> = None;
         let mut paths = String::new();
         let mut badges = String::new();
         let mut labels = String::new();
+        let mut cardinalities = String::new();
+        let mut ports = String::new();
         for resolved in &scene.edges {
             if resolved.temporary {
                 continue;
@@ -170,6 +173,92 @@ impl FlowState {
                 r##"<g data-edge-id="{edge_attr}" data-edge-label="1" data-label-id="{label_attr}"><text x="{cx}" y="{cy}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="service">{label_text}</text><text x="{cx}" y="{cy}" fill="#{text:06x}" data-detail="service">{label_text}</text></g>"##
             );
         }
+        for placed in &placed_cardinalities {
+            let (w, h) = placed.size;
+            let (cx, cy) = placed.center;
+            include_bounds(
+                &mut bounds,
+                RouteBounds {
+                    min_x: cx - w * 0.5,
+                    min_y: cy - h * 0.5,
+                    max_x: cx + w * 0.5,
+                    max_y: cy + h * 0.5,
+                },
+            );
+            let edge_attr = escape(placed.edge_id.as_ref());
+            let role = if placed.is_source { "source" } else { "target" };
+            let card_text = escape(&placed.text);
+            let _ = write!(
+                cardinalities,
+                r##"<g data-edge-id="{edge_attr}" data-cardinality="{role}"><text x="{cx}" y="{cy}" font-size="11" font-weight="600" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="service">{card_text}</text><text x="{cx}" y="{cy}" font-size="11" font-weight="600" fill="#{text:06x}" data-detail="service">{card_text}</text></g>"##
+            );
+        }
+        if include_background {
+            for node in self
+                .nodes
+                .iter()
+                .filter(|node| !node.hidden && node.node_type.as_deref() != Some("Boundary"))
+            {
+                let mut pins = String::new();
+                let mut port_bounds: Option<RouteBounds> = None;
+                for (index, handle) in node.handles.iter().enumerate() {
+                    let Some(id) = handle.id.as_deref() else {
+                        continue;
+                    };
+                    let Some(point) = crate::node_handle_world_position(node, index) else {
+                        continue;
+                    };
+                    let (x, y) = (point.x, point.y);
+                    let text_w = (id.chars().count() as f32 * 5.4).max(6.0);
+                    let (tx, ty, anchor, min_x, max_x) = match handle.position {
+                        HandlePosition::Left => {
+                            (x - 7.0, y + 3.2, "end", x - 7.0 - text_w, x - 7.0)
+                        }
+                        HandlePosition::Right => {
+                            (x + 7.0, y + 3.2, "start", x + 7.0, x + 7.0 + text_w)
+                        }
+                        HandlePosition::Top => {
+                            (x, y - 7.0, "middle", x - text_w * 0.5, x + text_w * 0.5)
+                        }
+                        HandlePosition::Bottom => {
+                            (x, y + 13.0, "middle", x - text_w * 0.5, x + text_w * 0.5)
+                        }
+                    };
+                    let pin_fill = handle.color.unwrap_or(background);
+                    let port_label = escape(id);
+                    let _ = write!(
+                        pins,
+                        r##"<circle cx="{x}" cy="{y}" r="2" fill="#{pin_fill:06x}" stroke="#{border:06x}" stroke-width="1"/><text x="{tx}" y="{ty}" font-size="9.5" font-weight="500" text-anchor="{anchor}" fill="#{text:06x}" stroke="#{background:06x}" stroke-width="3" data-detail="detail">{port_label}</text><text x="{tx}" y="{ty}" font-size="9.5" font-weight="500" text-anchor="{anchor}" fill="#{text:06x}" data-detail="detail">{port_label}</text>"##
+                    );
+                    include_bounds(
+                        &mut port_bounds,
+                        RouteBounds {
+                            min_x,
+                            min_y: ty - 9.0,
+                            max_x,
+                            max_y: ty + 2.5,
+                        },
+                    );
+                    include_bounds(
+                        &mut port_bounds,
+                        RouteBounds {
+                            min_x: x - 3.0,
+                            min_y: y - 3.0,
+                            max_x: x + 3.0,
+                            max_y: y + 3.0,
+                        },
+                    );
+                }
+                if let Some(port_bounds) = port_bounds {
+                    include_bounds(&mut bounds, port_bounds);
+                    let node_attr = escape(node.id.as_ref());
+                    let _ = writeln!(
+                        ports,
+                        r##"<g data-node-ports="{node_attr}" data-detail="detail">{pins}</g>"##
+                    );
+                }
+            }
+        }
         let mut nodes: Vec<_> = self.nodes.iter().filter(|node| !node.hidden).collect();
         nodes.sort_by_key(|node| node.z_index);
         let mut shapes = String::new();
@@ -266,7 +355,7 @@ impl FlowState {
         };
         format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="{x} {y} {width} {height}">
-{background_rect}<g font-family="sans-serif" font-size="13" text-anchor="middle">{frames}{paths}{badges}{shapes}{labels}</g>
+{background_rect}<g font-family="sans-serif" font-size="13" text-anchor="middle">{frames}{paths}{badges}{shapes}{labels}{cardinalities}{ports}</g>
 </svg>"##
         )
     }
@@ -728,5 +817,113 @@ mod trunk_export_tests {
         assert!(expanded.contains(r#"<g data-edge-id="cross">"#));
         assert!(!expanded.contains("data-trunk-badge"));
         assert!(!expanded.contains("data-trunk-expanded"));
+    }
+}
+
+#[cfg(test)]
+mod cardinality_port_export_tests {
+    use super::*;
+    use crate::{EdgeType, FlowEdge, FlowNode, HandleDef, HandlePosition};
+
+    fn viewbox_bounds(svg: &str) -> (f32, f32, f32, f32) {
+        let marker = "viewBox=\"";
+        let start = svg.find(marker).expect("viewBox") + marker.len();
+        let end = svg[start..].find('"').expect("closing viewBox quote");
+        let nums: Vec<f32> = svg[start..start + end]
+            .split_whitespace()
+            .map(|value| value.parse().expect("numeric viewBox"))
+            .collect();
+        assert_eq!(nums.len(), 4);
+        (nums[0], nums[1], nums[0] + nums[2], nums[1] + nums[3])
+    }
+
+    #[test]
+    fn svg_export_emits_cardinalities_in_opaque_and_transparent_modes() {
+        let source = FlowNode::new("source", 0.0, 0.0).size(100.0, 40.0);
+        let target = FlowNode::new("target", 400.0, 0.0).size(100.0, 40.0);
+        let edge = FlowEdge::new("edge", "source", "target")
+            .edge_type(EdgeType::Straight)
+            .source_cardinality("1")
+            .target_cardinality("0..*");
+        let state = FlowState::new(vec![source, target], vec![edge]);
+        let placed = crate::edges::layout_edge_cardinalities(&state);
+        assert_eq!(placed.len(), 2);
+        for svg in [
+            state.export_svg(false),
+            state.export_svg_transparent(false, |_| None),
+        ] {
+            assert_eq!(svg.matches(r#"data-cardinality="source""#).count(), 1);
+            assert_eq!(svg.matches(r#"data-cardinality="target""#).count(), 1);
+            assert!(svg.contains(r#"<g data-edge-id="edge" data-cardinality="source">"#));
+            assert!(svg.contains(r#"<g data-edge-id="edge" data-cardinality="target">"#));
+            assert!(svg.contains(r#"font-size="11" font-weight="600""#));
+            assert!(svg.contains(r#"data-detail="service">1</text>"#));
+            assert!(svg.contains(r#"data-detail="service">0..*</text>"#));
+            let (min_x, min_y, max_x, max_y) = viewbox_bounds(&svg);
+            for item in &placed {
+                let x0 = item.center.0 - item.size.0 * 0.5;
+                let y0 = item.center.1 - item.size.1 * 0.5;
+                let x1 = item.center.0 + item.size.0 * 0.5;
+                let y1 = item.center.1 + item.size.1 * 0.5;
+                assert!(
+                    min_x <= x0 && min_y <= y0 && max_x >= x1 && max_y >= y1,
+                    "viewBox ({min_x}, {min_y}, {max_x}, {max_y}) clips {item:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn standalone_svg_export_emits_named_ports_but_transparent_overlay_does_not() {
+        let mut boundary = FlowNode::new("frame", 0.0, 0.0)
+            .size(300.0, 200.0)
+            .node_type("Boundary");
+        boundary.handles = vec![HandleDef::target(HandlePosition::Top).id("frame-in")];
+        let source = FlowNode::new("source", 20.0, 40.0)
+            .size(120.0, 60.0)
+            .handles(vec![
+                HandleDef::source(HandlePosition::Right).id("out"),
+                HandleDef::source(HandlePosition::Right),
+            ]);
+        let target = FlowNode::new("target", 420.0, 40.0)
+            .size(120.0, 60.0)
+            .handles(vec![HandleDef::target(HandlePosition::Left).id("in")]);
+        let state = FlowState::new(
+            vec![boundary, source, target],
+            vec![
+                FlowEdge::new("e", "source", "target")
+                    .edge_type(EdgeType::Straight)
+                    .source_handle("out")
+                    .target_handle("in"),
+            ],
+        );
+        let opaque = state.export_svg(false);
+        assert_eq!(opaque.matches("data-node-ports").count(), 2);
+        assert!(opaque.contains(r#"<g data-node-ports="source" data-detail="detail">"#));
+        assert!(opaque.contains(r#"<g data-node-ports="target" data-detail="detail">"#));
+        assert!(!opaque.contains(r#"<g data-node-ports="frame""#));
+        assert!(opaque.contains(r#"font-size="9.5""#));
+        assert!(opaque.contains(">out</text>"));
+        assert!(opaque.contains(">in</text>"));
+        assert!(!opaque.contains(">frame-in</text>"));
+
+        let source_pin =
+            crate::node_handle_world_position(state.get_node(&"source".into()).unwrap(), 0)
+                .unwrap();
+        let target_pin =
+            crate::node_handle_world_position(state.get_node(&"target".into()).unwrap(), 0)
+                .unwrap();
+        let (min_x, min_y, max_x, max_y) = viewbox_bounds(&opaque);
+        for pin in [source_pin, target_pin] {
+            assert!(
+                pin.x >= min_x && pin.x <= max_x && pin.y >= min_y && pin.y <= max_y,
+                "viewBox clips named port pin {pin:?}"
+            );
+        }
+
+        let transparent = state.export_svg_transparent(false, |_| None);
+        assert!(!transparent.contains("data-node-ports"));
+        assert!(!transparent.contains(">out</text>"));
+        assert!(!transparent.contains(">in</text>"));
     }
 }

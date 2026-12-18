@@ -69,7 +69,12 @@ fn eligible_edge(
     {
         return None;
     }
-    if !edge.waypoints.is_empty() || edge.source_handle.is_some() || edge.target_handle.is_some() {
+    if !edge.waypoints.is_empty()
+        || edge.source_handle.is_some()
+        || edge.target_handle.is_some()
+        || edge.source_cardinality.is_some()
+        || edge.target_cardinality.is_some()
+    {
         return None;
     }
     let source = state.resolved_endpoint_id(&edge.source)?;
