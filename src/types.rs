@@ -3253,6 +3253,646 @@ impl SnapshotTrigger {
     }
 }
 
+/// How a connector routes between its endpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ConnectorRoute {
+    #[default]
+    Straight,
+    Elbow,
+    Curve,
+}
+
+impl ConnectorRoute {
+    pub const ALL: [Self; 3] = [Self::Straight, Self::Elbow, Self::Curve];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Straight => "straight",
+            Self::Elbow => "elbow",
+            Self::Curve => "curve",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Straight => "Straight",
+            Self::Elbow => "Elbow",
+            Self::Curve => "Curve",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        if id.eq_ignore_ascii_case("straight") {
+            Some(Self::Straight)
+        } else if id.eq_ignore_ascii_case("elbow") {
+            Some(Self::Elbow)
+        } else if id.eq_ignore_ascii_case("curve") {
+            Some(Self::Curve)
+        } else {
+            None
+        }
+    }
+
+    pub fn to_edge_type(self) -> EdgeType {
+        match self {
+            Self::Straight => EdgeType::Straight,
+            Self::Elbow => EdgeType::Step { offset: 18.0 },
+            Self::Curve => EdgeType::SimpleBezier,
+        }
+    }
+}
+
+/// Scope that supplied the effective tool defaults for a tool.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DefaultsScope {
+    #[default]
+    Baseline,
+    Workspace,
+    Document,
+}
+
+impl DefaultsScope {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Baseline => "Default",
+            Self::Workspace => "Workspace",
+            Self::Document => "Doc",
+        }
+    }
+}
+
+/// Maximum accepted stroke or pencil width for tool defaults.
+pub const MAX_TOOL_STROKE_WIDTH: u8 = 12;
+
+/// Sparse per-shape tool overrides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShapeToolDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fill: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<u8>,
+}
+
+impl ShapeToolDefaults {
+    pub fn is_empty(self) -> bool {
+        self.fill.is_none() && self.stroke.is_none() && self.stroke_width.is_none()
+    }
+
+    pub fn is_empty_ref(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.fill.is_none_or(|c| c <= 0x00ff_ffff)
+            && self.stroke.is_none_or(|c| c <= 0x00ff_ffff)
+            && self
+                .stroke_width
+                .is_none_or(|w| (1..=MAX_TOOL_STROKE_WIDTH).contains(&w))
+    }
+
+    pub fn merge_over(base: Self, over: Self) -> Self {
+        Self {
+            fill: over.fill.or(base.fill),
+            stroke: over.stroke.or(base.stroke),
+            stroke_width: over.stroke_width.or(base.stroke_width),
+        }
+    }
+}
+
+/// Sparse per-connector tool overrides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectorToolDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<ConnectorRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dashed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_marker: Option<MarkerType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_marker: Option<MarkerType>,
+}
+
+impl ConnectorToolDefaults {
+    pub fn is_empty(self) -> bool {
+        self.route.is_none()
+            && self.dashed.is_none()
+            && self.start_marker.is_none()
+            && self.end_marker.is_none()
+    }
+
+    pub fn is_empty_ref(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn is_valid(self) -> bool {
+        true
+    }
+
+    pub fn merge_over(base: Self, over: Self) -> Self {
+        Self {
+            route: over.route.or(base.route),
+            dashed: over.dashed.or(base.dashed),
+            start_marker: over.start_marker.or(base.start_marker),
+            end_marker: over.end_marker.or(base.end_marker),
+        }
+    }
+}
+
+/// Sparse pencil tool overrides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PencilToolDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recognize: Option<bool>,
+}
+
+impl PencilToolDefaults {
+    pub fn is_empty(self) -> bool {
+        self.color.is_none() && self.width.is_none() && self.recognize.is_none()
+    }
+
+    pub fn is_empty_ref(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn is_valid(self) -> bool {
+        self.color.is_none_or(|c| c <= 0x00ff_ffff)
+            && self
+                .width
+                .is_none_or(|w| (1..=MAX_TOOL_STROKE_WIDTH).contains(&w))
+    }
+
+    pub fn merge_over(base: Self, over: Self) -> Self {
+        Self {
+            color: over.color.or(base.color),
+            width: over.width.or(base.width),
+            recognize: over.recognize.or(base.recognize),
+        }
+    }
+}
+
+/// Sparse eraser tool overrides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EraserToolDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whole: Option<bool>,
+}
+
+impl EraserToolDefaults {
+    pub fn is_empty(self) -> bool {
+        self.whole.is_none()
+    }
+
+    pub fn is_empty_ref(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn is_valid(self) -> bool {
+        true
+    }
+
+    pub fn merge_over(base: Self, over: Self) -> Self {
+        Self {
+            whole: over.whole.or(base.whole),
+        }
+    }
+}
+
+/// Sparse note tool overrides.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NoteToolDefaults {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub font: Option<TextFont>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub size: Option<TextSize>,
+}
+
+impl NoteToolDefaults {
+    pub fn is_empty(self) -> bool {
+        self.font.is_none() && self.size.is_none()
+    }
+
+    pub fn is_empty_ref(&self) -> bool {
+        self.is_empty()
+    }
+
+    pub fn is_valid(self) -> bool {
+        true
+    }
+
+    pub fn merge_over(base: Self, over: Self) -> Self {
+        Self {
+            font: over.font.or(base.font),
+            size: over.size.or(base.size),
+        }
+    }
+}
+
+/// Sparse persistent defaults for every drawing tool.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolDefaults {
+    #[serde(skip_serializing_if = "ShapeToolDefaults::is_empty_ref")]
+    pub rectangle: ShapeToolDefaults,
+    #[serde(skip_serializing_if = "ShapeToolDefaults::is_empty_ref")]
+    pub diamond: ShapeToolDefaults,
+    #[serde(skip_serializing_if = "ShapeToolDefaults::is_empty_ref")]
+    pub ellipse: ShapeToolDefaults,
+    #[serde(skip_serializing_if = "ShapeToolDefaults::is_empty_ref")]
+    pub triangle: ShapeToolDefaults,
+    #[serde(skip_serializing_if = "ConnectorToolDefaults::is_empty_ref")]
+    pub arrow: ConnectorToolDefaults,
+    #[serde(skip_serializing_if = "ConnectorToolDefaults::is_empty_ref")]
+    pub line: ConnectorToolDefaults,
+    #[serde(skip_serializing_if = "PencilToolDefaults::is_empty_ref")]
+    pub pencil: PencilToolDefaults,
+    #[serde(skip_serializing_if = "EraserToolDefaults::is_empty_ref")]
+    pub eraser: EraserToolDefaults,
+    #[serde(skip_serializing_if = "NoteToolDefaults::is_empty_ref")]
+    pub note: NoteToolDefaults,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sticky: Option<bool>,
+}
+
+impl ToolDefaults {
+    pub fn is_empty(&self) -> bool {
+        self.rectangle.is_empty()
+            && self.diamond.is_empty()
+            && self.ellipse.is_empty()
+            && self.triangle.is_empty()
+            && self.arrow.is_empty()
+            && self.line.is_empty()
+            && self.pencil.is_empty()
+            && self.eraser.is_empty()
+            && self.note.is_empty()
+            && self.sticky.is_none()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.rectangle.is_valid()
+            && self.diamond.is_valid()
+            && self.ellipse.is_valid()
+            && self.triangle.is_valid()
+            && self.arrow.is_valid()
+            && self.line.is_valid()
+            && self.pencil.is_valid()
+            && self.eraser.is_valid()
+            && self.note.is_valid()
+    }
+
+    pub fn shape(&self, kind: &str) -> Option<&ShapeToolDefaults> {
+        match kind {
+            "rectangle" => Some(&self.rectangle),
+            "diamond" => Some(&self.diamond),
+            "ellipse" => Some(&self.ellipse),
+            "triangle" => Some(&self.triangle),
+            _ => None,
+        }
+    }
+
+    pub fn shape_mut(&mut self, kind: &str) -> Option<&mut ShapeToolDefaults> {
+        match kind {
+            "rectangle" => Some(&mut self.rectangle),
+            "diamond" => Some(&mut self.diamond),
+            "ellipse" => Some(&mut self.ellipse),
+            "triangle" => Some(&mut self.triangle),
+            _ => None,
+        }
+    }
+
+    pub fn connector(&self, kind: &str) -> Option<&ConnectorToolDefaults> {
+        match kind {
+            "arrow" => Some(&self.arrow),
+            "line" => Some(&self.line),
+            _ => None,
+        }
+    }
+
+    pub fn connector_mut(&mut self, kind: &str) -> Option<&mut ConnectorToolDefaults> {
+        match kind {
+            "arrow" => Some(&mut self.arrow),
+            "line" => Some(&mut self.line),
+            _ => None,
+        }
+    }
+
+    pub fn has_tool(&self, tool: &str) -> bool {
+        match tool {
+            "rectangle" | "diamond" | "ellipse" | "triangle" => self
+                .shape(tool)
+                .is_some_and(|defaults| !defaults.is_empty()),
+            "arrow" | "line" => self
+                .connector(tool)
+                .is_some_and(|defaults| !defaults.is_empty()),
+            "pencil" => !self.pencil.is_empty(),
+            "eraser" => !self.eraser.is_empty(),
+            "text" | "note" => !self.note.is_empty(),
+            "sticky" => self.sticky.is_some(),
+            _ => false,
+        }
+    }
+
+    pub fn clear_tool(&mut self, tool: &str) -> bool {
+        match tool {
+            "rectangle" | "diamond" | "ellipse" | "triangle" => {
+                let slot = self.shape_mut(tool).expect("known shape tool");
+                if slot.is_empty() {
+                    return false;
+                }
+                *slot = ShapeToolDefaults::default();
+                true
+            }
+            "arrow" | "line" => {
+                let slot = self.connector_mut(tool).expect("known connector tool");
+                if slot.is_empty() {
+                    return false;
+                }
+                *slot = ConnectorToolDefaults::default();
+                true
+            }
+            "pencil" => {
+                if self.pencil.is_empty() {
+                    return false;
+                }
+                self.pencil = PencilToolDefaults::default();
+                true
+            }
+            "eraser" => {
+                if self.eraser.is_empty() {
+                    return false;
+                }
+                self.eraser = EraserToolDefaults::default();
+                true
+            }
+            "text" | "note" => {
+                if self.note.is_empty() {
+                    return false;
+                }
+                self.note = NoteToolDefaults::default();
+                true
+            }
+            "sticky" => {
+                if self.sticky.is_none() {
+                    return false;
+                }
+                self.sticky = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn copy_tool_from(&mut self, tool: &str, resolved: &ResolvedToolDefaults) {
+        match tool {
+            "rectangle" | "diamond" | "ellipse" | "triangle" => {
+                let shape = resolved.shape(tool);
+                if let Some(slot) = self.shape_mut(tool) {
+                    *slot = ShapeToolDefaults {
+                        fill: shape.fill,
+                        stroke: shape.stroke,
+                        stroke_width: shape.stroke_width,
+                    };
+                }
+                self.sticky = Some(resolved.sticky);
+            }
+            "arrow" | "line" => {
+                let connector = resolved.connector(tool);
+                if let Some(slot) = self.connector_mut(tool) {
+                    *slot = ConnectorToolDefaults {
+                        route: Some(connector.route),
+                        dashed: Some(connector.dashed),
+                        start_marker: Some(connector.start_marker),
+                        end_marker: Some(connector.end_marker),
+                    };
+                }
+                self.sticky = Some(resolved.sticky);
+            }
+            "pencil" => {
+                self.pencil = PencilToolDefaults {
+                    color: resolved.pencil.color,
+                    width: resolved.pencil.width,
+                    recognize: Some(resolved.pencil.recognize),
+                };
+            }
+            "eraser" => {
+                self.eraser = EraserToolDefaults {
+                    whole: Some(resolved.eraser.whole),
+                };
+            }
+            "text" | "note" => {
+                self.note = NoteToolDefaults {
+                    font: Some(resolved.note.font),
+                    size: Some(resolved.note.size),
+                };
+            }
+            "sticky" => {
+                self.sticky = Some(resolved.sticky);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn merge(workspace: &Self, document: &Self) -> Self {
+        Self {
+            rectangle: ShapeToolDefaults::merge_over(workspace.rectangle, document.rectangle),
+            diamond: ShapeToolDefaults::merge_over(workspace.diamond, document.diamond),
+            ellipse: ShapeToolDefaults::merge_over(workspace.ellipse, document.ellipse),
+            triangle: ShapeToolDefaults::merge_over(workspace.triangle, document.triangle),
+            arrow: ConnectorToolDefaults::merge_over(workspace.arrow, document.arrow),
+            line: ConnectorToolDefaults::merge_over(workspace.line, document.line),
+            pencil: PencilToolDefaults::merge_over(workspace.pencil, document.pencil),
+            eraser: EraserToolDefaults::merge_over(workspace.eraser, document.eraser),
+            note: NoteToolDefaults::merge_over(workspace.note, document.note),
+            sticky: document.sticky.or(workspace.sticky),
+        }
+    }
+
+    pub fn resolve(workspace: &Self, document: &Self) -> ResolvedToolDefaults {
+        let merged = Self::merge(workspace, document);
+        let shape = |defaults: ShapeToolDefaults| ResolvedShapeDefaults {
+            fill: defaults.fill,
+            stroke: defaults.stroke,
+            stroke_width: defaults.stroke_width,
+        };
+        let arrow = &merged.arrow;
+        let line = &merged.line;
+        ResolvedToolDefaults {
+            rectangle: shape(merged.rectangle),
+            diamond: shape(merged.diamond),
+            ellipse: shape(merged.ellipse),
+            triangle: shape(merged.triangle),
+            arrow: ResolvedConnectorDefaults {
+                route: arrow.route.unwrap_or(ConnectorRoute::Straight),
+                dashed: arrow.dashed.unwrap_or(false),
+                start_marker: arrow.start_marker.unwrap_or(MarkerType::None),
+                end_marker: arrow.end_marker.unwrap_or(MarkerType::ArrowClosed),
+            },
+            line: ResolvedConnectorDefaults {
+                route: line.route.unwrap_or(ConnectorRoute::Straight),
+                dashed: line.dashed.unwrap_or(false),
+                start_marker: line.start_marker.unwrap_or(MarkerType::None),
+                end_marker: line.end_marker.unwrap_or(MarkerType::None),
+            },
+            pencil: ResolvedPencilDefaults {
+                color: merged.pencil.color,
+                width: merged.pencil.width,
+                recognize: merged.pencil.recognize.unwrap_or(true),
+            },
+            eraser: ResolvedEraserDefaults {
+                whole: merged.eraser.whole.unwrap_or(false),
+            },
+            note: ResolvedNoteDefaults {
+                font: merged.note.font.unwrap_or(TextFont::Auto),
+                size: merged.note.size.unwrap_or(TextSize::Medium),
+            },
+            sticky: merged.sticky.unwrap_or(false),
+        }
+    }
+
+    pub fn tool_source(tool: &str, workspace: &Self, document: &Self) -> DefaultsScope {
+        if document.has_tool(tool) {
+            DefaultsScope::Document
+        } else if workspace.has_tool(tool) {
+            DefaultsScope::Workspace
+        } else {
+            DefaultsScope::Baseline
+        }
+    }
+}
+
+/// Concrete effective defaults for one shape tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedShapeDefaults {
+    pub fill: Option<u32>,
+    pub stroke: Option<u32>,
+    pub stroke_width: Option<u8>,
+}
+
+/// Concrete effective defaults for one connector tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedConnectorDefaults {
+    pub route: ConnectorRoute,
+    pub dashed: bool,
+    pub start_marker: MarkerType,
+    pub end_marker: MarkerType,
+}
+
+/// Concrete effective defaults for the pencil tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedPencilDefaults {
+    pub color: Option<u32>,
+    pub width: Option<u8>,
+    pub recognize: bool,
+}
+
+/// Concrete effective defaults for the eraser tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedEraserDefaults {
+    pub whole: bool,
+}
+
+/// Concrete effective defaults for the note tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedNoteDefaults {
+    pub font: TextFont,
+    pub size: TextSize,
+}
+
+/// Fully resolved tool defaults after applying baseline, workspace, and document layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedToolDefaults {
+    pub rectangle: ResolvedShapeDefaults,
+    pub diamond: ResolvedShapeDefaults,
+    pub ellipse: ResolvedShapeDefaults,
+    pub triangle: ResolvedShapeDefaults,
+    pub arrow: ResolvedConnectorDefaults,
+    pub line: ResolvedConnectorDefaults,
+    pub pencil: ResolvedPencilDefaults,
+    pub eraser: ResolvedEraserDefaults,
+    pub note: ResolvedNoteDefaults,
+    pub sticky: bool,
+}
+
+impl Default for ResolvedToolDefaults {
+    fn default() -> Self {
+        let shape = ResolvedShapeDefaults {
+            fill: None,
+            stroke: None,
+            stroke_width: None,
+        };
+        Self {
+            rectangle: shape,
+            diamond: shape,
+            ellipse: shape,
+            triangle: shape,
+            arrow: ResolvedConnectorDefaults {
+                route: ConnectorRoute::Straight,
+                dashed: false,
+                start_marker: MarkerType::None,
+                end_marker: MarkerType::ArrowClosed,
+            },
+            line: ResolvedConnectorDefaults {
+                route: ConnectorRoute::Straight,
+                dashed: false,
+                start_marker: MarkerType::None,
+                end_marker: MarkerType::None,
+            },
+            pencil: ResolvedPencilDefaults {
+                color: None,
+                width: None,
+                recognize: true,
+            },
+            eraser: ResolvedEraserDefaults { whole: false },
+            note: ResolvedNoteDefaults {
+                font: TextFont::Auto,
+                size: TextSize::Medium,
+            },
+            sticky: false,
+        }
+    }
+}
+
+impl ResolvedToolDefaults {
+    pub fn shape(&self, kind: &str) -> ResolvedShapeDefaults {
+        match kind {
+            "rectangle" => self.rectangle,
+            "diamond" => self.diamond,
+            "ellipse" => self.ellipse,
+            "triangle" => self.triangle,
+            _ => ResolvedShapeDefaults {
+                fill: None,
+                stroke: None,
+                stroke_width: None,
+            },
+        }
+    }
+
+    pub fn connector(&self, kind: &str) -> ResolvedConnectorDefaults {
+        match kind {
+            "arrow" => self.arrow,
+            "line" => self.line,
+            _ => ResolvedConnectorDefaults {
+                route: ConnectorRoute::Straight,
+                dashed: false,
+                start_marker: MarkerType::None,
+                end_marker: MarkerType::None,
+            },
+        }
+    }
+}
+
 /// Persisted point-in-time copy of a flow document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3283,6 +3923,8 @@ pub struct VersionSnapshot {
     pub presentation_frames: Vec<PresentationFrame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub components: Vec<ComponentDef>,
+    #[serde(default, skip_serializing_if = "ToolDefaults::is_empty")]
+    pub tool_defaults: ToolDefaults,
 }
 
 impl VersionSnapshot {
@@ -3343,7 +3985,7 @@ impl VersionSnapshot {
                 return false;
             }
         }
-        if !self.design_system.is_valid() {
+        if !self.design_system.is_valid() || !self.tool_defaults.is_valid() {
             return false;
         }
         if self.bookmarks.len() > MAX_BOOKMARKS {
@@ -3416,6 +4058,7 @@ impl VersionSnapshot {
             && self.layout_constraints == other.layout_constraints
             && self.presentation_frames == other.presentation_frames
             && self.components == other.components
+            && self.tool_defaults == other.tool_defaults
     }
 }
 
@@ -6154,6 +6797,7 @@ mod version_snapshot_tests {
                 "Card".to_string(),
                 &FlowNode::new("c", 0.0, 0.0),
             )],
+            tool_defaults: ToolDefaults::default(),
         }
     }
 
@@ -6908,5 +7552,511 @@ mod radial_geometry_tests {
             clamp_radial_center((10.0, 10.0), (800.0, 600.0), 100.0, 100.0, -20.0),
             (100.0, 100.0)
         );
+    }
+}
+#[cfg(test)]
+mod tool_defaults_tests {
+    use super::*;
+
+    #[test]
+    fn connector_route_and_scope_metadata() {
+        assert_eq!(
+            ConnectorRoute::ALL,
+            [
+                ConnectorRoute::Straight,
+                ConnectorRoute::Elbow,
+                ConnectorRoute::Curve
+            ]
+        );
+        let expected = [
+            (ConnectorRoute::Straight, "straight", "Straight"),
+            (ConnectorRoute::Elbow, "elbow", "Elbow"),
+            (ConnectorRoute::Curve, "curve", "Curve"),
+        ];
+        for (route, id, label) in expected {
+            assert_eq!(route.id(), id);
+            assert_eq!(route.label(), label);
+            assert_eq!(ConnectorRoute::from_id(id), Some(route));
+            let capitalized = format!("{}{}", &label[..1], label[1..].to_lowercase());
+            assert_eq!(ConnectorRoute::from_id(&capitalized), Some(route));
+        }
+        assert_eq!(ConnectorRoute::from_id("zigzag"), None);
+        assert_eq!(ConnectorRoute::default(), ConnectorRoute::Straight);
+        assert_eq!(ConnectorRoute::Straight.to_edge_type(), EdgeType::Straight);
+        assert_eq!(
+            ConnectorRoute::Elbow.to_edge_type(),
+            EdgeType::Step { offset: 18.0 }
+        );
+        assert_eq!(ConnectorRoute::Curve.to_edge_type(), EdgeType::SimpleBezier);
+        assert_eq!(DefaultsScope::Baseline.label(), "Default");
+        assert_eq!(DefaultsScope::Workspace.label(), "Workspace");
+        assert_eq!(DefaultsScope::Document.label(), "Doc");
+        assert_eq!(
+            serde_json::to_string(&ConnectorRoute::Straight).unwrap(),
+            "\"straight\""
+        );
+        assert_eq!(
+            serde_json::to_string(&DefaultsScope::Document).unwrap(),
+            "\"document\""
+        );
+    }
+
+    #[test]
+    fn tool_defaults_empty_serializes_to_object_and_round_trips() {
+        let empty = ToolDefaults::default();
+        assert!(empty.is_empty());
+        assert!(empty.is_valid());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+        assert_eq!(
+            serde_json::from_str::<ToolDefaults>("{}").unwrap(),
+            ToolDefaults::default()
+        );
+
+        let defaults = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0x11_2233),
+                stroke: Some(0x44_5566),
+                stroke_width: Some(4),
+            },
+            diamond: ShapeToolDefaults {
+                stroke_width: Some(1),
+                ..Default::default()
+            },
+            ellipse: ShapeToolDefaults {
+                fill: Some(0),
+                ..Default::default()
+            },
+            triangle: ShapeToolDefaults {
+                stroke: Some(0x00ff_ffff),
+                ..Default::default()
+            },
+            arrow: ConnectorToolDefaults {
+                route: Some(ConnectorRoute::Elbow),
+                dashed: Some(true),
+                start_marker: Some(MarkerType::Diamond),
+                end_marker: Some(MarkerType::ArrowOpen),
+            },
+            line: ConnectorToolDefaults {
+                route: Some(ConnectorRoute::Curve),
+                ..Default::default()
+            },
+            pencil: PencilToolDefaults {
+                color: Some(0xabcdef),
+                width: Some(MAX_TOOL_STROKE_WIDTH),
+                recognize: Some(false),
+            },
+            eraser: EraserToolDefaults { whole: Some(true) },
+            note: NoteToolDefaults {
+                font: Some(TextFont::Hand),
+                size: Some(TextSize::Large),
+            },
+            sticky: Some(true),
+        };
+        assert!(!defaults.is_empty());
+        assert!(defaults.is_valid());
+        let encoded = serde_json::to_string(&defaults).unwrap();
+        let decoded: ToolDefaults = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, defaults);
+
+        // Every individual tool override round-trips on its own.
+        let samples: Vec<ToolDefaults> = vec![
+            ToolDefaults {
+                rectangle: ShapeToolDefaults {
+                    fill: Some(1),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                diamond: ShapeToolDefaults {
+                    stroke: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                ellipse: ShapeToolDefaults {
+                    stroke_width: Some(3),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                triangle: ShapeToolDefaults {
+                    fill: Some(4),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                arrow: ConnectorToolDefaults {
+                    route: Some(ConnectorRoute::Curve),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                line: ConnectorToolDefaults {
+                    dashed: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                pencil: PencilToolDefaults {
+                    width: Some(2),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                eraser: EraserToolDefaults { whole: Some(true) },
+                ..Default::default()
+            },
+            ToolDefaults {
+                note: NoteToolDefaults {
+                    font: Some(TextFont::Sans),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ToolDefaults {
+                sticky: Some(false),
+                ..Default::default()
+            },
+        ];
+        for sample in samples {
+            let encoded = serde_json::to_string(&sample).unwrap();
+            let decoded: ToolDefaults = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, sample);
+        }
+
+        let only_rect = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0xff),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&only_rect).unwrap(),
+            "{\"rectangle\":{\"fill\":255}}"
+        );
+    }
+
+    #[test]
+    fn tool_defaults_rejects_unknown_fields() {
+        assert!(serde_json::from_str::<ToolDefaults>(r#"{"bogus":true}"#).is_err());
+        assert!(serde_json::from_str::<ToolDefaults>(r#"{"rectangle":{"tint":1}}"#).is_err());
+        assert!(serde_json::from_str::<ToolDefaults>(r#"{"arrow":{"bogus":true}}"#).is_err());
+        assert!(serde_json::from_str::<ToolDefaults>(r#"{"pencil":{"extra":1}}"#).is_err());
+        assert!(serde_json::from_str::<ToolDefaults>(r#"{"eraser":{"extra":1}}"#).is_err());
+        assert!(serde_json::from_str::<ToolDefaults>(r#"{"note":{"extra":1}}"#).is_err());
+        assert!(serde_json::from_str::<ShapeToolDefaults>(r#"{"tint":1}"#).is_err());
+    }
+
+    #[test]
+    fn tool_defaults_validation_checks_colors_and_widths() {
+        assert!(ShapeToolDefaults::default().is_valid());
+        assert!(
+            ShapeToolDefaults {
+                fill: Some(0x00ff_ffff),
+                stroke: Some(0x00ff_ffff),
+                stroke_width: Some(MAX_TOOL_STROKE_WIDTH),
+            }
+            .is_valid()
+        );
+        assert!(
+            !ShapeToolDefaults {
+                fill: Some(0x0100_0000),
+                ..Default::default()
+            }
+            .is_valid()
+        );
+        assert!(
+            !ShapeToolDefaults {
+                stroke: Some(0x0100_0000),
+                ..Default::default()
+            }
+            .is_valid()
+        );
+        for width in [0, MAX_TOOL_STROKE_WIDTH + 1] {
+            assert!(
+                !ShapeToolDefaults {
+                    stroke_width: Some(width),
+                    ..Default::default()
+                }
+                .is_valid()
+            );
+        }
+        assert!(
+            ShapeToolDefaults {
+                stroke_width: Some(1),
+                ..Default::default()
+            }
+            .is_valid()
+        );
+        assert!(PencilToolDefaults::default().is_valid());
+        assert!(
+            !PencilToolDefaults {
+                color: Some(0x0100_0000),
+                ..Default::default()
+            }
+            .is_valid()
+        );
+        for width in [0, 13] {
+            assert!(
+                !PencilToolDefaults {
+                    width: Some(width),
+                    ..Default::default()
+                }
+                .is_valid()
+            );
+            assert!(
+                !ToolDefaults {
+                    pencil: PencilToolDefaults {
+                        width: Some(width),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .is_valid()
+            );
+        }
+        assert!(
+            !ToolDefaults {
+                diamond: ShapeToolDefaults {
+                    fill: Some(0x0100_0000),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn layered_resolution_prefers_document_then_workspace_then_baseline() {
+        let baseline = ResolvedToolDefaults::default();
+        let resolved = ToolDefaults::resolve(&ToolDefaults::default(), &ToolDefaults::default());
+        assert_eq!(resolved, baseline);
+        assert_eq!(
+            baseline.shape("rectangle"),
+            ResolvedShapeDefaults {
+                fill: None,
+                stroke: None,
+                stroke_width: None
+            }
+        );
+        assert_eq!(
+            baseline.connector("arrow"),
+            ResolvedConnectorDefaults {
+                route: ConnectorRoute::Straight,
+                dashed: false,
+                start_marker: MarkerType::None,
+                end_marker: MarkerType::ArrowClosed,
+            }
+        );
+        assert_eq!(
+            baseline.connector("line"),
+            ResolvedConnectorDefaults {
+                route: ConnectorRoute::Straight,
+                dashed: false,
+                start_marker: MarkerType::None,
+                end_marker: MarkerType::None,
+            }
+        );
+        assert_eq!(
+            baseline.pencil,
+            ResolvedPencilDefaults {
+                color: None,
+                width: None,
+                recognize: true
+            }
+        );
+        assert!(!baseline.eraser.whole);
+        assert_eq!(baseline.note.font, TextFont::Auto);
+        assert_eq!(baseline.note.size, TextSize::Medium);
+        assert!(!baseline.sticky);
+
+        let workspace = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0x111111),
+                stroke_width: Some(2),
+                stroke: None,
+            },
+            diamond: ShapeToolDefaults {
+                stroke: Some(0x222222),
+                ..Default::default()
+            },
+            arrow: ConnectorToolDefaults {
+                route: Some(ConnectorRoute::Elbow),
+                dashed: Some(true),
+                start_marker: Some(MarkerType::ArrowOpen),
+                ..Default::default()
+            },
+            pencil: PencilToolDefaults {
+                color: Some(0x333333),
+                recognize: Some(false),
+                ..Default::default()
+            },
+            eraser: EraserToolDefaults { whole: Some(true) },
+            note: NoteToolDefaults {
+                font: Some(TextFont::Mono),
+                ..Default::default()
+            },
+            sticky: Some(true),
+            ..Default::default()
+        };
+        let document = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0x444444),
+                ..Default::default()
+            },
+            // Explicitly overrides a workspace override back to the baseline value.
+            arrow: ConnectorToolDefaults {
+                dashed: Some(false),
+                ..Default::default()
+            },
+            sticky: Some(false),
+            ..Default::default()
+        };
+
+        let resolved = ToolDefaults::resolve(&workspace, &document);
+        // Rectangle: document fill overrides workspace fill; workspace width carries through.
+        assert_eq!(resolved.rectangle.fill, Some(0x444444));
+        assert_eq!(resolved.rectangle.stroke, None);
+        assert_eq!(resolved.rectangle.stroke_width, Some(2));
+        // Diamond stays independent from rectangle's workspace/document overrides.
+        assert_eq!(resolved.diamond.fill, None);
+        assert_eq!(resolved.diamond.stroke, Some(0x222222));
+        // Arrow: document explicitly overriding workspace back to baseline false.
+        assert!(!resolved.arrow.dashed);
+        assert_eq!(resolved.arrow.route, ConnectorRoute::Elbow);
+        assert_eq!(resolved.arrow.start_marker, MarkerType::ArrowOpen);
+        assert_eq!(resolved.arrow.end_marker, MarkerType::ArrowClosed);
+        assert_eq!(resolved.pencil.color, Some(0x333333));
+        assert_eq!(resolved.pencil.width, None);
+        assert!(!resolved.pencil.recognize);
+        assert!(resolved.eraser.whole);
+        assert_eq!(resolved.note.font, TextFont::Mono);
+        assert_eq!(resolved.note.size, TextSize::Medium);
+        assert!(!resolved.sticky);
+
+        let merged = ToolDefaults::merge(&workspace, &document);
+        assert_eq!(merged.rectangle.fill, Some(0x444444));
+        assert_eq!(merged.rectangle.stroke_width, Some(2));
+        assert_eq!(merged.arrow.dashed, Some(false));
+        assert_eq!(merged.arrow.route, Some(ConnectorRoute::Elbow));
+        assert_eq!(merged.sticky, Some(false));
+
+        assert_eq!(
+            ToolDefaults::tool_source("rectangle", &workspace, &document),
+            DefaultsScope::Document
+        );
+        assert_eq!(
+            ToolDefaults::tool_source("diamond", &workspace, &document),
+            DefaultsScope::Workspace
+        );
+        assert_eq!(
+            ToolDefaults::tool_source("ellipse", &workspace, &document),
+            DefaultsScope::Baseline
+        );
+        assert_eq!(
+            ToolDefaults::tool_source("sticky", &workspace, &document),
+            DefaultsScope::Document
+        );
+        assert_eq!(
+            ToolDefaults::tool_source("bogus", &workspace, &document),
+            DefaultsScope::Baseline
+        );
+    }
+
+    #[test]
+    fn copy_tool_from_and_clear_tool_handle_aliases_and_independence() {
+        let workspace = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0xabcdef),
+                stroke: Some(0x123456),
+                stroke_width: Some(5),
+            },
+            diamond: ShapeToolDefaults {
+                fill: Some(0x999999),
+                ..Default::default()
+            },
+            pencil: PencilToolDefaults {
+                color: Some(0x333333),
+                width: Some(3),
+                recognize: Some(false),
+            },
+            eraser: EraserToolDefaults { whole: Some(true) },
+            note: NoteToolDefaults {
+                font: Some(TextFont::Hand),
+                size: Some(TextSize::XLarge),
+            },
+            sticky: Some(true),
+            ..Default::default()
+        };
+        let resolved = ToolDefaults::resolve(&workspace, &ToolDefaults::default());
+        let mut copy = ToolDefaults::default();
+        copy.copy_tool_from("rectangle", &resolved);
+        assert_eq!(copy.rectangle.fill, Some(0xabcdef));
+        assert_eq!(copy.rectangle.stroke, Some(0x123456));
+        assert_eq!(copy.rectangle.stroke_width, Some(5));
+        assert_eq!(copy.sticky, Some(true));
+        assert!(copy.has_tool("rectangle"));
+        assert!(!copy.has_tool("diamond"));
+
+        copy.copy_tool_from("arrow", &resolved);
+        assert_eq!(copy.arrow.route, Some(ConnectorRoute::Straight));
+        assert_eq!(copy.arrow.dashed, Some(false));
+        assert_eq!(copy.arrow.start_marker, Some(MarkerType::None));
+        assert_eq!(copy.arrow.end_marker, Some(MarkerType::ArrowClosed));
+        assert!(copy.has_tool("arrow"));
+
+        copy.copy_tool_from("line", &resolved);
+        assert_eq!(copy.line.end_marker, Some(MarkerType::None));
+        assert_eq!(copy.line.dashed, Some(false));
+
+        copy.copy_tool_from("pencil", &resolved);
+        assert_eq!(copy.pencil.color, Some(0x333333));
+        assert_eq!(copy.pencil.width, Some(3));
+        assert_eq!(copy.pencil.recognize, Some(false));
+
+        copy.copy_tool_from("eraser", &resolved);
+        assert_eq!(copy.eraser.whole, Some(true));
+
+        copy.copy_tool_from("text", &resolved);
+        assert_eq!(copy.note.font, Some(TextFont::Hand));
+        assert_eq!(copy.note.size, Some(TextSize::XLarge));
+        assert!(copy.has_tool("text"));
+        assert!(copy.has_tool("note"));
+
+        // Clearing rectangle leaves diamond untouched.
+        assert!(copy.clear_tool("rectangle"));
+        assert!(!copy.has_tool("rectangle"));
+        assert!(copy.rectangle.is_empty());
+        assert_eq!(copy.diamond, ShapeToolDefaults::default());
+        assert!(!copy.clear_tool("rectangle"));
+
+        assert!(copy.clear_tool("text"));
+        assert!(!copy.has_tool("note"));
+        assert!(!copy.clear_tool("note"));
+
+        assert!(copy.clear_tool("sticky"));
+        assert!(!copy.has_tool("sticky"));
+        assert!(!copy.clear_tool("sticky"));
+        assert!(!copy.clear_tool("bogus"));
+        assert!(!copy.has_tool("bogus"));
+
+        let mut mutable = ToolDefaults::default();
+        mutable.shape_mut("ellipse").unwrap().fill = Some(7);
+        assert_eq!(mutable.shape("ellipse").unwrap().fill, Some(7));
+        assert!(mutable.shape_mut("bogus").is_none());
+        assert!(mutable.shape("bogus").is_none());
+        mutable.connector_mut("arrow").unwrap().dashed = Some(true);
+        assert_eq!(mutable.connector("arrow").unwrap().dashed, Some(true));
+        assert!(mutable.connector_mut("bogus").is_none());
+        assert!(mutable.connector("bogus").is_none());
     }
 }
