@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use resvg::{tiny_skia, usvg};
 
-use crate::edges::{EdgeRoute, RouteBounds, sketch_stroke_widths};
+use crate::edges::{EdgeRoute, RouteBounds, sketch_stroke_widths_scaled};
 use crate::{EdgeLabelTarget, FlowPoint, FlowState, HandlePosition, MarkerType, NodeShape};
 
 impl FlowState {
@@ -44,7 +44,20 @@ impl FlowState {
         } else {
             (0xf8fafc, 0xcbd5e1, 0xffffff, 0xcbd5e1, 0x0f172a, 0x64748b)
         };
-        let (background, _, _) = self.paper.resolve_colors(default_bg, default_grid);
+        let canvas = self
+            .style
+            .resolve_canvas(self.paper, default_bg, default_grid);
+        let background = canvas.bg;
+        let text = if canvas.dark_surface {
+            canvas.edge_ink.unwrap_or(0xf8fafc)
+        } else {
+            text
+        };
+        let border = if canvas.dark_surface {
+            canvas.major
+        } else {
+            border
+        };
         let scene = crate::edges::resolve_edges(self, None);
         let placed_labels = crate::edges::layout_edge_labels(self);
         let placed_cardinalities = crate::edges::layout_edge_cardinalities(self);
@@ -60,8 +73,8 @@ impl FlowState {
             }
             let route = &resolved.route;
             include_bounds(&mut bounds, route.bounds());
-            let color = resolved.color.unwrap_or(edge_color);
-            let stroke = resolved.stroke_width;
+            let color = resolved.color.or(canvas.edge_ink).unwrap_or(edge_color);
+            let stroke = resolved.stroke_width * resolved.stroke_scale;
             let dash = if resolved.dashed {
                 r#" stroke-dasharray="7 5""#
             } else {
@@ -88,8 +101,12 @@ impl FlowState {
                     write_polyline_d(&mut edge_paths, points);
                     edge_paths.push_str("\"/>\n");
                 }
-                EdgeRoute::Sketch { strokes, .. } => {
-                    let widths = sketch_stroke_widths(stroke);
+                EdgeRoute::Sketch {
+                    strokes,
+                    second_ratio,
+                    ..
+                } => {
+                    let widths = sketch_stroke_widths_scaled(stroke, *second_ratio);
                     for (points, width) in strokes.iter().zip(widths) {
                         if points.is_empty() {
                             continue;
@@ -453,7 +470,9 @@ fn escape(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::edges::world_route;
-    use crate::{EdgeLabel, EdgeType, FlowEdge, FlowNode, Paper, PaperPattern, PaperTone};
+    use crate::{
+        EdgeLabel, EdgeType, FlowEdge, FlowNode, Paper, PaperPattern, PaperTone, VisualStyle,
+    };
 
     #[test]
     fn vector_and_raster_export_preserve_shape_labels_and_route() {
@@ -743,6 +762,75 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn svg_export_applies_visual_style_canvas_ink_and_scaled_edge_widths() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("source", 0.0, 0.0).size(120.0, 40.0),
+                FlowNode::new("target", 300.0, 100.0).size(120.0, 40.0),
+            ],
+            vec![
+                FlowEdge::new("edge", "source", "target")
+                    .edge_type(EdgeType::Straight)
+                    .marker_end(MarkerType::None),
+            ],
+        );
+
+        state.style = VisualStyle::Blueprint;
+        let blueprint_light = state.export_svg(false);
+        assert!(blueprint_light.contains(r##"fill="#0d3660"/>"##));
+        let blueprint_stroke = format!(r##"stroke="#e6f4ff" stroke-width="{}""##, 2.0_f32 * 0.95);
+        assert!(blueprint_light.contains(&blueprint_stroke));
+        let blueprint_dark = state.export_svg(true);
+        assert!(blueprint_dark.contains(r##"fill="#0a294a"/>"##));
+        assert!(blueprint_dark.contains(&blueprint_stroke));
+
+        state.style = VisualStyle::Comic;
+        let comic_light = state.export_svg(false);
+        assert!(comic_light.contains(r##"fill="#fffbec"/>"##));
+        let comic_stroke = format!(r##"stroke="#111827" stroke-width="{}""##, 2.0_f32 * 1.45);
+        assert!(comic_light.contains(&comic_stroke));
+        let comic_dark = state.export_svg(true);
+        assert!(comic_dark.contains(r##"fill="#1c1a24"/>"##));
+        let comic_dark_stroke = format!(r##"stroke="#f8fafc" stroke-width="{}""##, 2.0_f32 * 1.45);
+        assert!(comic_dark.contains(&comic_dark_stroke));
+
+        state.edges[0].color = Some(0x123456);
+        let custom = state.export_svg(false);
+        let custom_stroke = format!(r##"stroke="#123456" stroke-width="{}""##, 2.0_f32 * 1.45);
+        assert!(custom.contains(&custom_stroke));
+    }
+
+    #[test]
+    fn svg_export_uses_style_sketch_second_ratio_and_scaled_widths() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("source", 0.0, 0.0).size(120.0, 40.0),
+                FlowNode::new("target", 300.0, 100.0).size(120.0, 40.0),
+            ],
+            vec![
+                FlowEdge::new("edge", "source", "target")
+                    .edge_type(EdgeType::Straight)
+                    .marker_end(MarkerType::None)
+                    .sketch(true),
+            ],
+        );
+        state.style = VisualStyle::Notebook;
+        let svg = state.export_svg(false);
+        assert!(svg.contains(r##"fill="#fbf7ea"/>"##));
+        let stroke = 2.0_f32 * 0.95;
+        let widths = crate::edges::sketch_stroke_widths_scaled(stroke, 0.35);
+        for width in widths {
+            let attrs =
+                format!(r##"stroke="#1e3a6e" stroke-width="{width}" stroke-linecap="round""##);
+            assert!(
+                svg.contains(&attrs),
+                "Notebook sketch export should use scaled stroke width {width}"
+            );
+        }
+        assert_eq!(svg.matches(r#"<path fill="none""#).count(), 2);
+    }
 }
 #[cfg(test)]
 mod trunk_export_tests {
@@ -925,5 +1013,30 @@ mod cardinality_port_export_tests {
         assert!(!transparent.contains("data-node-ports"));
         assert!(!transparent.contains(">out</text>"));
         assert!(!transparent.contains(">in</text>"));
+    }
+
+    #[test]
+    fn blueprint_transparent_svg_uses_light_label_ink() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(120.0, 60.0),
+                FlowNode::new("b", 260.0, 0.0).size(120.0, 60.0),
+            ],
+            vec![
+                FlowEdge::new("e", "a", "b")
+                    .edge_type(EdgeType::Straight)
+                    .label("Route"),
+            ],
+        );
+        state.style = crate::VisualStyle::Blueprint;
+        let svg = state.export_svg_transparent(false, |_| None);
+        assert!(
+            svg.contains(r##"fill="#e6f4ff""##) && svg.contains(">Route</text>"),
+            "expected light blueprint edge label ink, got: {svg}"
+        );
+        assert!(
+            !svg.contains(r##"fill="#0f172a""##),
+            "blueprint edge labels should not use dark ink: {svg}"
+        );
     }
 }

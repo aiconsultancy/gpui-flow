@@ -3439,6 +3439,7 @@ struct HistoryEntry {
     collapse_edge_visibility: HashMap<EdgeId, bool>,
     viewport: Option<Viewport>,
     paper: Paper,
+    style: VisualStyle,
     bookmarks: Vec<ViewportBookmark>,
     expanded_trunks: Vec<String>,
     layout_constraints: Vec<LayoutConstraint>,
@@ -3463,6 +3464,7 @@ pub struct FlowState {
     /// Ephemeral semantic zoom mode (auto or pinned tier), not part of document history.
     pub semantic_zoom: SemanticZoom,
     pub paper: Paper,
+    pub style: VisualStyle,
     pub bookmarks: Vec<ViewportBookmark>,
     /// Canonical IDs of shared trunks explicitly expanded into parallel lanes.
     pub expanded_trunks: Vec<String>,
@@ -3644,6 +3646,7 @@ impl FlowState {
             viewport: Viewport::default(),
             semantic_zoom: SemanticZoom::Auto,
             paper: Paper::default(),
+            style: VisualStyle::Clean,
             bookmarks: Vec::new(),
             expanded_trunks: Vec::new(),
             layout_constraints: Vec::new(),
@@ -3740,6 +3743,7 @@ impl FlowState {
         self.set_viewport(viewport);
         self.semantic_zoom = SemanticZoom::Auto;
         self.paper = Paper::default();
+        self.style = VisualStyle::Clean;
         self.bookmarks.clear();
         self.expanded_trunks.clear();
         self.layout_constraints.clear();
@@ -3750,6 +3754,38 @@ impl FlowState {
         self.isolated_layer = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+    }
+
+    /// Resolve the visual style actually in effect, honoring legacy per-node sketch flags.
+    pub fn active_visual_style(&self) -> VisualStyle {
+        if self.style != VisualStyle::Clean {
+            self.style
+        } else if self.nodes.first().is_some_and(|n| n.sketch) {
+            VisualStyle::Pencil
+        } else {
+            VisualStyle::Clean
+        }
+    }
+
+    /// Switch the document visual style, clearing legacy per-element sketch flags.
+    pub fn set_visual_style(&mut self, style: VisualStyle) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let legacy_active =
+            self.nodes.iter().any(|n| n.sketch) || self.edges.iter().any(|e| e.sketch);
+        if self.style == style && (style != VisualStyle::Clean || !legacy_active) {
+            return false;
+        }
+        self.push_undo();
+        self.style = style;
+        for node in &mut self.nodes {
+            node.sketch = false;
+        }
+        for edge in &mut self.edges {
+            edge.sketch = false;
+        }
+        true
     }
 
     /// Detach this page's undo/redo stacks, resetting any active gesture.
@@ -3800,6 +3836,7 @@ impl FlowState {
             collapse_edge_visibility: self.collapse_edge_visibility.clone(),
             viewport: None,
             paper: self.paper,
+            style: self.style,
             bookmarks: self.bookmarks.clone(),
             expanded_trunks: self.expanded_trunks.clone(),
             layout_constraints: self.layout_constraints.clone(),
@@ -3814,6 +3851,7 @@ impl FlowState {
         self.collapse_node_visibility = entry.collapse_node_visibility;
         self.collapse_edge_visibility = entry.collapse_edge_visibility;
         self.paper = entry.paper;
+        self.style = entry.style;
         self.bookmarks = entry.bookmarks;
         self.expanded_trunks = entry.expanded_trunks;
         self.layout_constraints = entry.layout_constraints;
@@ -9455,6 +9493,111 @@ mod trunk_state_tests {
         assert!(state.expanded_trunks.is_empty());
         assert_eq!(state.undo_depth(), 0);
         assert_eq!(state.redo_depth(), 0);
+    }
+}
+
+#[cfg(test)]
+mod visual_style_state_tests {
+    use super::*;
+
+    #[test]
+    fn set_visual_style_undo_redo_clears_legacy_sketch_and_detects_noops() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).sketch(true),
+                FlowNode::new("b", 400.0, 0.0),
+            ],
+            vec![FlowEdge::new("e", "a", "b").sketch(true)],
+        );
+        assert_eq!(state.style, VisualStyle::Clean);
+        assert_eq!(state.active_visual_style(), VisualStyle::Pencil);
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(state.set_visual_style(VisualStyle::Marker));
+        assert_eq!(state.style, VisualStyle::Marker);
+        assert_eq!(state.active_visual_style(), VisualStyle::Marker);
+        assert!(state.nodes.iter().all(|node| !node.sketch));
+        assert!(state.edges.iter().all(|edge| !edge.sketch));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(!state.set_visual_style(VisualStyle::Marker));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(state.set_visual_style(VisualStyle::Notebook));
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(state.undo());
+        assert_eq!(state.style, VisualStyle::Marker);
+        assert!(!state.nodes[0].sketch);
+        assert!(!state.edges[0].sketch);
+        assert!(state.undo());
+        assert_eq!(state.style, VisualStyle::Clean);
+        assert!(state.nodes[0].sketch);
+        assert!(state.edges[0].sketch);
+        assert_eq!(state.active_visual_style(), VisualStyle::Pencil);
+
+        assert!(state.redo());
+        assert_eq!(state.style, VisualStyle::Marker);
+        assert!(!state.nodes[0].sketch);
+        assert!(!state.edges[0].sketch);
+        assert!(state.redo());
+        assert_eq!(state.style, VisualStyle::Notebook);
+
+        assert!(state.set_visual_style(VisualStyle::Clean));
+        assert_eq!(state.style, VisualStyle::Clean);
+        assert_eq!(state.active_visual_style(), VisualStyle::Clean);
+    }
+
+    #[test]
+    fn set_visual_style_clean_clears_legacy_flags_once_and_respects_readonly() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0).sketch(true)], vec![]);
+        assert!(state.set_visual_style(VisualStyle::Clean));
+        assert_eq!(state.style, VisualStyle::Clean);
+        assert!(!state.nodes[0].sketch);
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_visual_style(VisualStyle::Clean));
+        assert_eq!(state.undo_depth(), 1);
+
+        state.interactive = false;
+        assert!(!state.set_visual_style(VisualStyle::Comic));
+        assert_eq!(state.style, VisualStyle::Clean);
+        assert_eq!(state.undo_depth(), 1);
+        state.interactive = true;
+        assert!(state.set_visual_style(VisualStyle::Comic));
+        assert_eq!(state.style, VisualStyle::Comic);
+    }
+
+    #[test]
+    fn visual_style_resets_when_opening_a_document() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        assert!(state.set_visual_style(VisualStyle::Blueprint));
+        assert_eq!(state.undo_depth(), 1);
+
+        state.open_document(
+            vec![FlowNode::new("b", 0.0, 0.0)],
+            vec![],
+            Viewport::default(),
+        );
+        assert_eq!(state.style, VisualStyle::Clean);
+        assert_eq!(state.active_visual_style(), VisualStyle::Clean);
+        assert_eq!(state.undo_depth(), 0);
+        assert_eq!(state.redo_depth(), 0);
+    }
+
+    #[test]
+    fn active_visual_style_uses_first_node_legacy_sketch_fallback() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0),
+                FlowNode::new("b", 400.0, 0.0).sketch(true),
+            ],
+            vec![FlowEdge::new("e", "a", "b").sketch(true)],
+        );
+        assert_eq!(state.active_visual_style(), VisualStyle::Clean);
+        state.nodes[0].sketch = true;
+        assert_eq!(state.active_visual_style(), VisualStyle::Pencil);
+        state.style = VisualStyle::Architectural;
+        assert_eq!(state.active_visual_style(), VisualStyle::Architectural);
     }
 }
 

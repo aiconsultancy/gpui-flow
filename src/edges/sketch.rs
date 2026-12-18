@@ -53,8 +53,13 @@ impl WaveParams {
 }
 
 /// Stroke widths for the primary and secondary passes of a double-stroke sketch path.
-pub(crate) fn sketch_stroke_widths(stroke: f32) -> [f32; 2] {
-    [stroke, stroke * 0.62]
+pub fn sketch_stroke_widths(stroke: f32) -> [f32; 2] {
+    sketch_stroke_widths_scaled(stroke, 0.62)
+}
+
+/// Stroke widths for a double-stroke sketch path with a custom secondary-pass ratio.
+pub fn sketch_stroke_widths_scaled(stroke: f32, second_ratio: f32) -> [f32; 2] {
+    [stroke, (stroke * second_ratio).max(0.5)]
 }
 
 /// Generate two deterministic, smooth, rough hand-drawn strokes from a world-space polyline
@@ -63,6 +68,12 @@ pub(crate) fn sketch_stroke_widths(stroke: f32) -> [f32; 2] {
 /// Endpoints are kept exact, long segments are gently bowed with bounded subdivisions, and
 /// the wobble is derived purely from world coordinates so it remains stable across pan/zoom.
 pub fn sketch_strokes(points: &[(f32, f32)]) -> [Vec<(f32, f32)>; 2] {
+    sketch_strokes_scaled(points, 1.0)
+}
+
+/// Generate sketch strokes with a scaled lateral bow and wave amplitude.
+pub fn sketch_strokes_scaled(points: &[(f32, f32)], amplitude_scale: f32) -> [Vec<(f32, f32)>; 2] {
+    let amplitude = amplitude_scale.clamp(0.15, 2.0);
     if points.is_empty() {
         return [Vec::new(), Vec::new()];
     }
@@ -149,7 +160,7 @@ pub fn sketch_strokes(points: &[(f32, f32)]) -> [Vec<(f32, f32)>; 2] {
                 * (1.0 - seg_t)
                 * (1.0 + skew * (1.0 - 2.0 * seg_t));
             let wave = waves[pass].eval(arc, path_scale);
-            let offset = env * (bow + wave);
+            let offset = env * (bow + wave) * amplitude;
             out.push((x + nx * offset, y + ny * offset));
         }
         out.push(points[points.len() - 1]);
