@@ -3458,6 +3458,7 @@ struct HistoryEntry {
     viewport: Option<Viewport>,
     paper: Paper,
     style: VisualStyle,
+    design_system: DesignSystem,
     bookmarks: Vec<ViewportBookmark>,
     expanded_trunks: Vec<String>,
     layout_constraints: Vec<LayoutConstraint>,
@@ -3484,6 +3485,8 @@ pub struct FlowState {
     pub semantic_zoom: SemanticZoom,
     pub paper: Paper,
     pub style: VisualStyle,
+    /// Document design system resolving semantic roles into visual tokens.
+    pub design_system: DesignSystem,
     pub bookmarks: Vec<ViewportBookmark>,
     /// Canonical IDs of shared trunks explicitly expanded into parallel lanes.
     pub expanded_trunks: Vec<String>,
@@ -3668,6 +3671,7 @@ impl FlowState {
             semantic_zoom: SemanticZoom::Auto,
             paper: Paper::default(),
             style: VisualStyle::Clean,
+            design_system: DesignSystem::default(),
             bookmarks: Vec::new(),
             expanded_trunks: Vec::new(),
             layout_constraints: Vec::new(),
@@ -3766,6 +3770,7 @@ impl FlowState {
         self.semantic_zoom = SemanticZoom::Auto;
         self.paper = Paper::default();
         self.style = VisualStyle::Clean;
+        self.design_system = DesignSystem::default();
         self.bookmarks.clear();
         self.expanded_trunks.clear();
         self.layout_constraints.clear();
@@ -3809,6 +3814,42 @@ impl FlowState {
             edge.sketch = false;
         }
         true
+    }
+
+    /// Replace the document design system as one undoable edit.
+    pub fn set_design_system(&mut self, next: DesignSystem) -> bool {
+        if !self.interactive || !next.is_valid() || self.design_system == next {
+            return false;
+        }
+        self.push_undo();
+        self.design_system = next;
+        true
+    }
+
+    /// Switch the document design system to a built-in preset in one undo step.
+    pub fn set_design_system_preset(&mut self, preset: DesignSystemPreset) -> bool {
+        self.set_design_system(DesignSystem::from_preset(preset))
+    }
+
+    /// Override one semantic role token in one undo step, pruning values that
+    /// match the active preset default.
+    pub fn set_design_system_role_token(&mut self, role: SemanticRole, token: RoleToken) -> bool {
+        if !self.interactive || !token.is_valid() {
+            return false;
+        }
+        let mut next = self.design_system.clone();
+        next.set_role_token(role, token);
+        self.set_design_system(next)
+    }
+
+    /// Clear all role token overrides in one undo step.
+    pub fn reset_design_system_overrides(&mut self) -> bool {
+        if !self.interactive || self.design_system.overrides.is_empty() {
+            return false;
+        }
+        let mut next = self.design_system.clone();
+        next.overrides.clear();
+        self.set_design_system(next)
     }
 
     /// Detach this page's undo/redo stacks, resetting any active gesture.
@@ -3860,6 +3901,7 @@ impl FlowState {
             viewport: None,
             paper: self.paper,
             style: self.style,
+            design_system: self.design_system.clone(),
             bookmarks: self.bookmarks.clone(),
             expanded_trunks: self.expanded_trunks.clone(),
             layout_constraints: self.layout_constraints.clone(),
@@ -3876,6 +3918,7 @@ impl FlowState {
         self.collapse_edge_visibility = entry.collapse_edge_visibility;
         self.paper = entry.paper;
         self.style = entry.style;
+        self.design_system = entry.design_system;
         self.bookmarks = entry.bookmarks;
         self.expanded_trunks = entry.expanded_trunks;
         self.layout_constraints = entry.layout_constraints;
@@ -6777,6 +6820,7 @@ impl FlowState {
         node.shape_style = def.shape_style;
         node.text_style = def.text_style;
         node.frame_style = def.frame_style;
+        node.semantic_role = def.semantic_role;
         node.handles = def.handles.clone();
         node.width = Some(def.width);
         node.height = Some(def.height);
@@ -6818,7 +6862,9 @@ impl FlowState {
         };
         self.sync_component_overrides();
         let old_def = self.components[component_index].clone();
-        if old_def.compute_overrides(&self.nodes[index]).is_empty() {
+        if old_def.compute_overrides(&self.nodes[index]).is_empty()
+            && old_def.semantic_role == self.nodes[index].semantic_role
+        {
             return 0;
         }
         let updated =
@@ -6861,7 +6907,10 @@ impl FlowState {
             return false;
         };
         let overrides = def.compute_overrides(&self.nodes[index]);
-        if overrides.is_empty() && self.nodes[index].component_overrides.is_empty() {
+        if overrides.is_empty()
+            && self.nodes[index].component_overrides.is_empty()
+            && self.nodes[index].semantic_role == def.semantic_role
+        {
             return false;
         }
         self.push_undo();
@@ -6979,6 +7028,46 @@ impl FlowState {
             self.nodes[index].text_style = style;
         }
         self.sync_component_overrides();
+        true
+    }
+
+    /// Assign or clear a node's semantic role as one undoable edit.
+    pub fn set_node_semantic_role(&mut self, id: &NodeId, role: Option<SemanticRole>) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let Some(index) = self.node_index(id) else {
+            return false;
+        };
+        let node = &self.nodes[index];
+        if !node.can_be_component() || node.semantic_role == role {
+            return false;
+        }
+        self.push_undo();
+        self.nodes[index].semantic_role = role;
+        true
+    }
+
+    /// Assign or clear a semantic role on every eligible node in one undo step.
+    pub fn set_nodes_semantic_role(&mut self, ids: &[NodeId], role: Option<SemanticRole>) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let targets: Vec<usize> = ids
+            .iter()
+            .filter_map(|id| self.node_index(id))
+            .filter(|&index| {
+                let node = &self.nodes[index];
+                node.can_be_component() && node.semantic_role != role
+            })
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        for index in targets {
+            self.nodes[index].semantic_role = role;
+        }
         true
     }
 
@@ -12517,5 +12606,277 @@ mod component_state_tests {
         assert_eq!(detached_paste.component_id, None);
         assert!(detached_paste.component_overrides.is_empty());
         assert_eq!(detached_paste.label.as_ref(), "Custom");
+    }
+}
+
+#[cfg(test)]
+mod design_system_state_tests {
+    use super::*;
+
+    fn custom_token() -> RoleToken {
+        RoleToken {
+            fill: 0x112233,
+            stroke: 0x445566,
+            font: TextFont::Hand,
+            radius: Some(10),
+            stroke_width: Some(3),
+        }
+    }
+
+    #[test]
+    fn design_system_preset_switch_uses_single_undo_step() {
+        let mut state = FlowState::new(
+            vec![FlowNode::new("db", 0., 0.).node_type("database")],
+            vec![],
+        );
+        assert!(state.design_system.is_default());
+        assert!(state.set_design_system_preset(DesignSystemPreset::CloudNeon));
+        assert_eq!(state.design_system.preset, DesignSystemPreset::CloudNeon);
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_design_system_preset(DesignSystemPreset::CloudNeon));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert!(state.design_system.is_default());
+        assert!(state.redo());
+        assert_eq!(state.design_system.preset, DesignSystemPreset::CloudNeon);
+        assert_eq!(state.redo_depth(), 0);
+    }
+
+    #[test]
+    fn design_system_role_override_prunes_matches_and_resets() {
+        let mut state = FlowState::new(vec![], vec![]);
+        assert!(state.set_design_system_preset(DesignSystemPreset::HighContrast));
+        assert!(!state.reset_design_system_overrides());
+        let token = custom_token();
+        assert!(state.set_design_system_role_token(SemanticRole::Service, token));
+        assert_eq!(state.design_system.overrides.len(), 1);
+        assert_eq!(state.design_system.token(SemanticRole::Service), token);
+        assert_eq!(state.undo_depth(), 2);
+        assert!(!state.set_design_system_role_token(SemanticRole::Service, token));
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(!state.set_design_system_role_token(
+            SemanticRole::Service,
+            RoleToken {
+                fill: 0x1000000,
+                ..token
+            }
+        ));
+        assert!(!state.set_design_system_role_token(
+            SemanticRole::Service,
+            RoleToken {
+                radius: Some(33),
+                ..token
+            }
+        ));
+        assert!(!state.set_design_system_role_token(
+            SemanticRole::Service,
+            RoleToken {
+                stroke_width: Some(9),
+                ..token
+            }
+        ));
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(state.set_design_system_role_token(
+            SemanticRole::Service,
+            DesignSystemPreset::HighContrast.token(SemanticRole::Service)
+        ));
+        assert!(state.design_system.overrides.is_empty());
+        assert_eq!(state.undo_depth(), 3);
+        assert!(state.undo());
+        assert_eq!(
+            state.design_system.overrides.get(&SemanticRole::Service),
+            Some(&token)
+        );
+        assert!(state.redo());
+        assert!(state.design_system.overrides.is_empty());
+
+        assert!(state.set_design_system_role_token(SemanticRole::Queue, token));
+        assert!(state.set_design_system_role_token(SemanticRole::Risk, token));
+        assert_eq!(state.design_system.overrides.len(), 2);
+        let depth = state.undo_depth();
+        assert!(state.reset_design_system_overrides());
+        assert!(state.design_system.overrides.is_empty());
+        assert_eq!(state.undo_depth(), depth + 1);
+        assert!(state.undo());
+        assert_eq!(state.design_system.overrides.len(), 2);
+        assert!(state.redo());
+        assert!(state.design_system.overrides.is_empty());
+    }
+
+    #[test]
+    fn design_system_rejects_invalid_and_locked_state() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0., 0.)], vec![]);
+        let invalid = DesignSystem {
+            name: "bad\nname".to_string(),
+            ..DesignSystem::default()
+        };
+        assert!(!state.set_design_system(invalid));
+        assert!(state.design_system.is_default());
+        assert_eq!(state.undo_depth(), 0);
+
+        let token = custom_token();
+        assert!(state.set_design_system_role_token(SemanticRole::Risk, token));
+        state.interactive = false;
+        assert!(!state.set_design_system(DesignSystem::from_preset(DesignSystemPreset::CloudNeon)));
+        assert!(!state.set_design_system_preset(DesignSystemPreset::CloudNeon));
+        assert!(!state.set_design_system_role_token(SemanticRole::Queue, custom_token()));
+        assert!(!state.reset_design_system_overrides());
+        assert!(!state.set_node_semantic_role(&"a".into(), Some(SemanticRole::Risk)));
+        assert!(!state.set_nodes_semantic_role(&["a".into()], Some(SemanticRole::Risk)));
+        assert_eq!(state.design_system.overrides.len(), 1);
+        state.interactive = true;
+        assert!(state.reset_design_system_overrides());
+    }
+
+    #[test]
+    fn node_semantic_role_single_update_guards_ineligible_and_undoes() {
+        let mut ink = FlowNode::new("ink", 200., 0.);
+        ink.stroke_points = vec![FlowPoint::new(0.1, 0.2)];
+        let mut hidden = FlowNode::new("hidden", 300., 0.);
+        hidden.hidden = true;
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0., 0.),
+                FlowNode::new("locked", 100., 0.).locked(true),
+                hidden,
+                ink,
+            ],
+            vec![],
+        );
+        let a: NodeId = "a".into();
+        let missing: NodeId = "missing".into();
+        assert!(!state.set_node_semantic_role(&missing, Some(SemanticRole::Risk)));
+        assert!(!state.set_node_semantic_role(&"locked".into(), Some(SemanticRole::Risk)));
+        assert!(!state.set_node_semantic_role(&"hidden".into(), Some(SemanticRole::Risk)));
+        assert!(!state.set_node_semantic_role(&"ink".into(), Some(SemanticRole::Risk)));
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(state.set_node_semantic_role(&a, Some(SemanticRole::Risk)));
+        assert_eq!(
+            state.get_node(&a).unwrap().semantic_role,
+            Some(SemanticRole::Risk)
+        );
+        assert_eq!(state.undo_depth(), 1);
+        assert!(!state.set_node_semantic_role(&a, Some(SemanticRole::Risk)));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_eq!(state.get_node(&a).unwrap().semantic_role, None);
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&a).unwrap().semantic_role,
+            Some(SemanticRole::Risk)
+        );
+
+        assert!(state.set_node_semantic_role(&a, None));
+        assert_eq!(state.get_node(&a).unwrap().semantic_role, None);
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&a).unwrap().semantic_role,
+            Some(SemanticRole::Risk)
+        );
+    }
+
+    #[test]
+    fn nodes_semantic_role_batches_eligible_nodes_in_one_undo_step() {
+        let mut ink = FlowNode::new("ink", 300., 0.);
+        ink.stroke_points = vec![FlowPoint::new(0.1, 0.2)];
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0., 0.),
+                FlowNode::new("b", 100., 0.),
+                FlowNode::new("locked", 200., 0.).locked(true),
+                ink,
+            ],
+            vec![],
+        );
+        let ids: Vec<NodeId> = vec![
+            "a".into(),
+            "b".into(),
+            "locked".into(),
+            "ink".into(),
+            "missing".into(),
+        ];
+        assert!(state.set_nodes_semantic_role(&ids, Some(SemanticRole::Store)));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().semantic_role,
+            Some(SemanticRole::Store)
+        );
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().semantic_role,
+            Some(SemanticRole::Store)
+        );
+        assert_eq!(
+            state.get_node(&"locked".into()).unwrap().semantic_role,
+            None
+        );
+        assert_eq!(state.get_node(&"ink".into()).unwrap().semantic_role, None);
+        assert!(!state.set_nodes_semantic_role(&ids, Some(SemanticRole::Store)));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_eq!(state.get_node(&"a".into()).unwrap().semantic_role, None);
+        assert_eq!(state.get_node(&"b".into()).unwrap().semantic_role, None);
+        assert!(state.redo());
+        assert!(state.set_nodes_semantic_role(&ids, None));
+        assert_eq!(state.undo_depth(), 2);
+        assert_eq!(state.get_node(&"a".into()).unwrap().semantic_role, None);
+        assert_eq!(state.get_node(&"b".into()).unwrap().semantic_role, None);
+    }
+
+    #[test]
+    fn open_document_resets_design_system_and_history() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0., 0.)], vec![]);
+        assert!(state.set_design_system_preset(DesignSystemPreset::CloudNeon));
+        assert!(state.set_design_system_role_token(SemanticRole::Service, custom_token()));
+        assert!(!state.design_system.is_default());
+        state.open_document(vec![], vec![], Viewport::default());
+        assert!(state.design_system.is_default());
+        assert!(state.design_system.overrides.is_empty());
+        assert!(!state.can_undo());
+        assert_eq!(state.undo_depth(), 0);
+    }
+
+    #[test]
+    fn components_capture_instantiate_and_sync_semantic_role() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("source", 100., 100.)
+                    .semantic_role(SemanticRole::Risk)
+                    .size(200., 100.),
+            ],
+            vec![],
+        );
+        let source: NodeId = "source".into();
+        let comp = state
+            .create_component_from_node(&source, Some("Risk Card"))
+            .unwrap();
+        assert_eq!(
+            state.component(&comp).unwrap().semantic_role,
+            Some(SemanticRole::Risk)
+        );
+        let inst = state
+            .instantiate_component(&comp, FlowPoint::new(400., 100.))
+            .unwrap();
+        assert_eq!(
+            state.get_node(&inst).unwrap().semantic_role,
+            Some(SemanticRole::Risk)
+        );
+
+        assert!(state.set_node_semantic_role(&inst, Some(SemanticRole::Store)));
+        assert_eq!(state.push_instance_to_component(&inst), 2);
+        assert_eq!(
+            state.component(&comp).unwrap().semantic_role,
+            Some(SemanticRole::Store)
+        );
+        assert_eq!(
+            state.get_node(&source).unwrap().semantic_role,
+            Some(SemanticRole::Store)
+        );
+        assert_eq!(
+            state.get_node(&inst).unwrap().semantic_role,
+            Some(SemanticRole::Store)
+        );
     }
 }
