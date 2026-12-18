@@ -230,6 +230,7 @@ pub struct FlowGraph {
     spotlight: crate::spotlight::Spotlight,
     last_spacing: Option<(Instant, [Option<SpacingGuide>; 4])>,
     cue_timer: Option<(Instant, Task<()>)>,
+    journey_timer: Option<Task<()>>,
 }
 
 impl Focusable for FlowGraph {
@@ -270,6 +271,7 @@ impl FlowGraph {
             spotlight: Default::default(),
             last_spacing: None,
             cue_timer: None,
+            journey_timer: None,
         }
     }
 
@@ -492,6 +494,14 @@ impl FlowGraph {
             state.read(cx).focused_element.as_ref(),
             Some(FocusedElement::Node(id)) if *id == node.id
         );
+        let presentation_spotlight = {
+            let state = state.read(cx);
+            state.presentation.active
+                && !state.search_highlight.is_active()
+                && search_state != NodeSearchState::Active
+                && !is_kbd_focused
+                && state.presentation.is_node_focused(&node.id)
+        };
         let dragging = node.dragging;
         let show_chrome = self.chrome == Chrome::Standard;
         let card = self.chrome == Chrome::Card;
@@ -790,6 +800,17 @@ impl FlowGraph {
                     )
                 },
             )
+            .when(presentation_spotlight, |el: Stateful<Div>| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset(px(-3.0))
+                        .rounded(px(12.0))
+                        .border_2()
+                        .border_color(gpui::rgb(0x0d9488))
+                        .bg(gpui::rgba(0x14b8a614)),
+                )
+            })
             .on_mouse_down(MouseButton::Right, {
                 let node_id = node_id.clone();
                 let state = state.clone();
@@ -1436,6 +1457,31 @@ impl Render for FlowGraph {
         if self.spotlight.moving() {
             window.request_animation_frame();
         }
+        let journey_animating = {
+            let state_ref = self.state.read(cx);
+            !reduced
+                && !state_ref.search_highlight.is_active()
+                && state_ref.presentation.active
+                && !state_ref.presentation.paused
+                && !state_ref.presentation.journey_edges.is_empty()
+        };
+        if journey_animating {
+            window.request_animation_frame();
+            if self.journey_timer.is_none() {
+                let timer = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_millis(33));
+                self.journey_timer = Some(cx.spawn(async move |view, cx| {
+                    timer.await;
+                    let _ = view.update(cx, |this, cx| {
+                        this.journey_timer = None;
+                        cx.notify();
+                    });
+                }));
+            }
+        } else {
+            self.journey_timer = None;
+        }
 
         let entity_id = cx.entity_id();
         let window_size = window.viewport_size();
@@ -1466,6 +1512,8 @@ impl Render for FlowGraph {
             bg_pattern,
             isolated_layer,
             trunk_pills,
+            search_active,
+            presentation,
         ) = {
             let state = self.state.read(cx);
             let paper = state.paper;
@@ -1483,6 +1531,7 @@ impl Render for FlowGraph {
             let search_active = search.is_active();
             let (proxy_matches, proxy_active) = state.search_proxy_nodes();
             let isolated_layer = state.isolated_layer_set();
+            let presentation = state.presentation.clone();
 
             // Build visible node indices
             let mut visible_indices: Vec<usize> = Vec::new();
@@ -1710,6 +1759,12 @@ impl Render for FlowGraph {
                                 (true, true) => {}
                             }
                         }
+                        if !search_active
+                            && state.presentation.active
+                            && !state.presentation.is_edge_revealed(&edge.id)
+                        {
+                            opacity = opacity.min(0.14);
+                        }
                         opacity
                     })
                     .w(px(width))
@@ -1845,6 +1900,12 @@ impl Render for FlowGraph {
                         (true, true) => {}
                     }
                 }
+                if !search_active
+                    && state.presentation.active
+                    && !state.presentation.is_edge_revealed(&edge.id)
+                {
+                    opacity = opacity.min(0.14);
+                }
                 let ink = if search_active && edge_active {
                     0x2563eb
                 } else if search_active && edge_matched {
@@ -1883,6 +1944,63 @@ impl Render for FlowGraph {
                 edge_label_elements.push(badge.into_any_element());
             }
 
+            if !search_active
+                && state.presentation.active
+                && !state.presentation.journey_edges.is_empty()
+            {
+                let active_hop = if reduced || state.presentation.paused {
+                    None
+                } else {
+                    state
+                        .presentation
+                        .active_journey_hop(now)
+                        .map(|(index, _)| index)
+                };
+                for (hop_idx, edge_id) in state.presentation.journey_edges.iter().enumerate() {
+                    let Some(resolved) = scene
+                        .edges
+                        .iter()
+                        .find(|resolved| resolved.member_ids.contains(edge_id))
+                    else {
+                        continue;
+                    };
+                    let samples = resolved.route.samples();
+                    let label_center = resolved.route.label_position();
+                    let mut point = edges::point_along_polyline(&samples, 0.26);
+                    if let Some((x, y)) = point
+                        && (x - label_center.0).hypot(y - label_center.1) < 34.0
+                    {
+                        point = edges::point_along_polyline(&samples, 0.74).or(point);
+                    }
+                    let Some(world_point) = point else {
+                        continue;
+                    };
+                    let (sx, sy) =
+                        viewport.flow_to_screen(FlowPoint::new(world_point.0, world_point.1));
+                    let is_active = active_hop == Some(hop_idx);
+                    let size = if is_active { 20.0 } else { 18.0 };
+                    let badge = div()
+                        .absolute()
+                        .left(px(sx - size * 0.5))
+                        .top(px(sy - size * 0.5))
+                        .size(px(size))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .bg(gpui::rgb(if is_active { 0x14b8a6 } else { 0x0d9488 }))
+                        .border(px(if is_active { 2.0 } else { 1.5 }))
+                        .border_color(gpui::rgb(0xffffff))
+                        .text_size(px(10.0))
+                        .line_height(px(12.0))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(gpui::rgb(0xffffff))
+                        .when(is_active, |el| el.shadow_sm())
+                        .child(format!("{}", hop_idx + 1));
+                    edge_label_elements.push(badge.into_any_element());
+                }
+            }
+
             let helper_lines = state.helper_lines;
             let context_menu_state = state.context_menu.clone();
             (
@@ -1903,6 +2021,8 @@ impl Render for FlowGraph {
                 bg_pattern,
                 isolated_layer,
                 trunk_pills,
+                search_active,
+                presentation,
             )
         }; // state borrow ends here
 
@@ -2103,6 +2223,9 @@ impl Render for FlowGraph {
                 && !isolated.contains(&node.id)
             {
                 opacity = opacity.min(0.18);
+            }
+            if !search_active && presentation.active && !presentation.is_node_revealed(&node.id) {
+                opacity = opacity.min(0.14);
             }
             let el = self.render_node(
                 node,
@@ -2383,6 +2506,7 @@ impl Render for FlowGraph {
                             state,
                             origin,
                             if reduced { 0. } else { anim_phase },
+                            reduced,
                             trace.as_ref(),
                             bg_color,
                             window,
