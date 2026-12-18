@@ -7,6 +7,10 @@ use gpui::{Bounds, Pixels, SharedString};
 
 use crate::types::*;
 
+fn can_edit_text_style(node: &FlowNode) -> bool {
+    !node.locked && !node.hidden && node.stroke_points.is_empty()
+}
+
 #[cfg(test)]
 mod remediation_tests {
     use super::*;
@@ -6578,6 +6582,83 @@ impl FlowState {
         true
     }
 
+    /// Set a node's typography overrides as one undoable edit.
+    pub fn set_node_text_style(&mut self, id: &str, style: TextStyle) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let id: NodeId = id.into();
+        let Some(index) = self.node_index(&id) else {
+            return false;
+        };
+        let node = &self.nodes[index];
+        if !can_edit_text_style(node) || node.text_style == style {
+            return false;
+        }
+        self.push_undo();
+        self.nodes[index].text_style = style;
+        true
+    }
+
+    /// Apply typography overrides to every matching editable node in one undo step.
+    pub fn set_nodes_text_style(&mut self, ids: &[NodeId], style: TextStyle) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let targets: Vec<usize> = ids
+            .iter()
+            .filter_map(|id| self.node_index(id))
+            .filter(|&index| {
+                let node = &self.nodes[index];
+                can_edit_text_style(node) && node.text_style != style
+            })
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        self.push_undo();
+        for index in targets {
+            self.nodes[index].text_style = style;
+        }
+        true
+    }
+
+    /// Toggle bold and/or italic on selected editable nodes using word-processor semantics.
+    pub fn toggle_selected_text_emphasis(&mut self, bold: bool, italic: bool) -> bool {
+        if !self.interactive || (!bold && !italic) {
+            return false;
+        }
+        let targets: Vec<usize> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| node.selected && can_edit_text_style(node))
+            .map(|(index, _)| index)
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        let turn_bold_on = bold
+            && targets
+                .iter()
+                .any(|&index| !self.nodes[index].text_style.bold);
+        let turn_italic_on = italic
+            && targets
+                .iter()
+                .any(|&index| !self.nodes[index].text_style.italic);
+        self.push_undo();
+        for index in targets {
+            let style = &mut self.nodes[index].text_style;
+            if bold {
+                style.bold = turn_bold_on;
+            }
+            if italic {
+                style.italic = turn_italic_on;
+            }
+        }
+        true
+    }
+
     /// Remove every link pointing at `page_id` without recording undo history.
     pub fn clear_links_to_page(&mut self, page_id: &str) -> usize {
         let mut cleared = 0;
@@ -11154,5 +11235,178 @@ mod presentation_state_tests {
         assert!(!state.stop_presentation());
         assert!(!state.step_presentation(1, 800.0, 600.0, true));
         assert!(!state.toggle_presentation_pause());
+    }
+
+    #[test]
+    fn text_style_guards_noops_and_single_undo() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("plain", 0.0, 0.0),
+                FlowNode::new("locked", 100.0, 0.0),
+                FlowNode::new("hidden", 200.0, 0.0).user_hidden(true),
+                FlowNode::new("ink", 300.0, 0.0),
+            ],
+            vec![],
+        );
+        state.get_node_mut(&"locked".into()).unwrap().locked = true;
+        state.get_node_mut(&"hidden".into()).unwrap().hidden = true;
+        state.get_node_mut(&"ink".into()).unwrap().stroke_points = vec![FlowPoint::new(0.5, 0.5)];
+
+        let bold = TextStyle {
+            bold: true,
+            ..TextStyle::default()
+        };
+
+        assert!(!state.set_node_text_style("missing", bold));
+        assert!(!state.set_node_text_style("locked", bold));
+        assert!(!state.set_node_text_style("hidden", bold));
+        assert!(!state.set_node_text_style("ink", bold));
+        assert!(!state.set_node_text_style("plain", TextStyle::default()));
+        assert_eq!(state.undo_depth(), 0);
+
+        state.interactive = false;
+        assert!(!state.set_node_text_style("plain", bold));
+        state.interactive = true;
+
+        assert!(state.set_node_text_style("plain", bold));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.get_node(&"plain".into()).unwrap().text_style, bold);
+        assert!(!state.set_node_text_style("plain", bold));
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"plain".into()).unwrap().text_style,
+            TextStyle::default()
+        );
+        assert_eq!(state.undo_depth(), 0);
+        assert!(state.redo());
+        assert_eq!(state.get_node(&"plain".into()).unwrap().text_style, bold);
+    }
+
+    #[test]
+    fn set_nodes_text_style_updates_eligible_nodes_in_one_undo_step() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).text_style(TextStyle {
+                    bold: true,
+                    ..TextStyle::default()
+                }),
+                FlowNode::new("b", 100.0, 0.0),
+                FlowNode::new("locked", 200.0, 0.0),
+                FlowNode::new("hidden", 300.0, 0.0),
+                FlowNode::new("ink", 400.0, 0.0),
+            ],
+            vec![],
+        );
+        state.get_node_mut(&"locked".into()).unwrap().locked = true;
+        state.get_node_mut(&"hidden".into()).unwrap().hidden = true;
+        state.get_node_mut(&"ink".into()).unwrap().stroke_points = vec![FlowPoint::new(0.2, 0.2)];
+
+        let mono = TextStyle {
+            font: TextFont::Mono,
+            size: TextSize::Large,
+            align: TextAlign::Left,
+            bold: true,
+            italic: true,
+        };
+        let ids: Vec<NodeId> = ["a", "b", "locked", "hidden", "ink", "missing"]
+            .into_iter()
+            .map(NodeId::from)
+            .collect();
+
+        assert!(state.set_nodes_text_style(&ids, mono));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(state.get_node(&"a".into()).unwrap().text_style, mono);
+        assert_eq!(state.get_node(&"b".into()).unwrap().text_style, mono);
+        assert_eq!(
+            state.get_node(&"locked".into()).unwrap().text_style,
+            TextStyle::default()
+        );
+        assert_eq!(
+            state.get_node(&"hidden".into()).unwrap().text_style,
+            TextStyle::default()
+        );
+        assert_eq!(
+            state.get_node(&"ink".into()).unwrap().text_style,
+            TextStyle::default()
+        );
+
+        assert!(!state.set_nodes_text_style(&ids, mono));
+        assert!(
+            !state.set_nodes_text_style(&["locked".into(), "ink".into()], TextStyle::default())
+        );
+        assert_eq!(state.undo_depth(), 1);
+
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().text_style,
+            TextStyle {
+                bold: true,
+                ..TextStyle::default()
+            }
+        );
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().text_style,
+            TextStyle::default()
+        );
+        assert!(state.redo());
+        assert_eq!(state.get_node(&"b".into()).unwrap().text_style, mono);
+    }
+
+    #[test]
+    fn toggle_selected_text_emphasis_uses_word_processor_semantics() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("b", 200.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("off", 400.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("locked", 600.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("ink", 800.0, 0.0).size(100.0, 50.0),
+            ],
+            vec![],
+        );
+        state.get_node_mut(&"a".into()).unwrap().selected = true;
+        state.get_node_mut(&"b".into()).unwrap().selected = true;
+        state.get_node_mut(&"locked".into()).unwrap().selected = true;
+        state.get_node_mut(&"locked".into()).unwrap().locked = true;
+        state.get_node_mut(&"ink".into()).unwrap().selected = true;
+        state.get_node_mut(&"ink".into()).unwrap().stroke_points = vec![FlowPoint::new(0.1, 0.1)];
+
+        assert!(!state.toggle_selected_text_emphasis(false, false));
+        assert_eq!(state.undo_depth(), 0);
+
+        state.get_node_mut(&"a".into()).unwrap().text_style.bold = true;
+        assert!(state.toggle_selected_text_emphasis(true, false));
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.get_node(&"a".into()).unwrap().text_style.bold);
+        assert!(state.get_node(&"b".into()).unwrap().text_style.bold);
+        assert!(!state.get_node(&"off".into()).unwrap().text_style.bold);
+        assert!(!state.get_node(&"locked".into()).unwrap().text_style.bold);
+        assert!(!state.get_node(&"ink".into()).unwrap().text_style.bold);
+
+        assert!(state.toggle_selected_text_emphasis(true, false));
+        assert_eq!(state.undo_depth(), 2);
+        assert!(!state.get_node(&"a".into()).unwrap().text_style.bold);
+        assert!(!state.get_node(&"b".into()).unwrap().text_style.bold);
+
+        assert!(state.toggle_selected_text_emphasis(true, true));
+        assert_eq!(state.undo_depth(), 3);
+        assert!(state.get_node(&"a".into()).unwrap().text_style.bold);
+        assert!(state.get_node(&"b".into()).unwrap().text_style.bold);
+        assert!(state.get_node(&"a".into()).unwrap().text_style.italic);
+        assert!(state.get_node(&"b".into()).unwrap().text_style.italic);
+        assert!(!state.get_node(&"off".into()).unwrap().text_style.italic);
+
+        assert!(state.undo());
+        assert!(!state.get_node(&"a".into()).unwrap().text_style.italic);
+        assert!(!state.get_node(&"b".into()).unwrap().text_style.bold);
+        assert!(state.redo());
+        assert!(state.get_node(&"b".into()).unwrap().text_style.italic);
+
+        for id in ["a", "b", "locked", "ink"] {
+            state.get_node_mut(&id.into()).unwrap().selected = false;
+        }
+        assert!(!state.toggle_selected_text_emphasis(true, true));
     }
 }
