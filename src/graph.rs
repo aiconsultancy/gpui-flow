@@ -494,6 +494,23 @@ impl FlowGraph {
             state.read(cx).focused_element.as_ref(),
             Some(FocusedElement::Node(id)) if *id == node.id
         );
+        let (version_status, version_focused, version_dimmed) = {
+            let state = state.read(cx);
+            if state.version_diff.active {
+                (
+                    state.version_diff.status_for_node(&node.id),
+                    state.version_diff.focused_node.as_ref() == Some(&node.id),
+                    state.version_diff.focused_node.is_some(),
+                )
+            } else {
+                (None, false, false)
+            }
+        };
+        let opacity = if version_dimmed && !version_focused {
+            opacity.min(0.45)
+        } else {
+            opacity
+        };
         let presentation_spotlight = {
             let state = state.read(cx);
             state.presentation.active
@@ -809,6 +826,75 @@ impl FlowGraph {
                         .border_2()
                         .border_color(gpui::rgb(0x0d9488))
                         .bg(gpui::rgba(0x14b8a614)),
+                )
+            })
+            .when(
+                version_status == Some(DiffStatus::Deleted),
+                |el: Stateful<Div>| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset(px(-4.0))
+                            .rounded(px(14.0))
+                            .border(px(2.5))
+                            .border_color(gpui::rgb(0x10b981))
+                            .bg(gpui::rgba(0x10b9811a)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-22.0))
+                            .right(px(-2.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(gpui::rgb(0x10b981))
+                            .text_size(px(9.0))
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(0xffffff))
+                            .child("Deleted"),
+                    )
+                },
+            )
+            .when(
+                version_status == Some(DiffStatus::Modified),
+                |el: Stateful<Div>| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset(px(-3.0))
+                            .rounded(px(13.0))
+                            .border(px(2.5))
+                            .border_color(gpui::rgb(0xf59e0b))
+                            .bg(gpui::rgba(0xf59e0b12)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(-21.0))
+                            .right(px(-2.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(gpui::rgb(0xf59e0b))
+                            .text_size(px(9.0))
+                            .line_height(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gpui::rgb(0x111827))
+                            .child("Modified"),
+                    )
+                },
+            )
+            .when(version_focused, |el: Stateful<Div>| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset(px(-6.0))
+                        .rounded(px(16.0))
+                        .border(px(3.0))
+                        .border_color(gpui::rgb(0x06b6d4))
+                        .bg(gpui::rgba(0x06b6d41a)),
                 )
             })
             .on_mouse_down(MouseButton::Right, {
