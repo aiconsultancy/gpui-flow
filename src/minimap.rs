@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::*;
 
 use crate::store::FlowState;
-use crate::types::{CAMERA_TRANSITION_MS, FlowNode, FrameBackground, Viewport};
+use crate::types::{CAMERA_TRANSITION_MS, FlowNode, FrameBackground, Viewport, VisualStyle};
 
 const MINIMAP_WIDTH: f32 = 224.0;
 const MINIMAP_HEIGHT: f32 = 154.0;
@@ -107,7 +107,17 @@ impl Render for Minimap {
         let origin_for_canvas = self.origin.clone();
         let origin_for_down = self.origin.clone();
         let origin_for_move = self.origin.clone();
-        let bg = self.bg_color;
+        let bg = {
+            let state = self.state.read(cx);
+            if state.style != VisualStyle::Clean {
+                state
+                    .style
+                    .resolve_canvas(state.paper, self.bg_color, self.bg_color)
+                    .bg
+            } else {
+                self.bg_color
+            }
+        };
         let border = self.border_color;
         let ink = minimap_ink(bg);
         let light_surface = surface_is_light(bg);

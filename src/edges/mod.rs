@@ -7,8 +7,9 @@ pub mod straight;
 pub mod trunks;
 
 pub use self::bridges::BRIDGE_RADIUS;
-pub(crate) use self::sketch::sketch_stroke_widths;
-pub use self::sketch::sketch_strokes;
+pub use self::sketch::{
+    sketch_stroke_widths, sketch_stroke_widths_scaled, sketch_strokes, sketch_strokes_scaled,
+};
 pub use self::trunks::{SharedTrunk, TRUNK_LANE_GAP, detect_trunks, trunk_for_edge};
 
 use gpui::{Background, PathBuilder, Point, SharedString, Window, px};
@@ -165,6 +166,7 @@ pub(crate) enum EdgeRoute {
         strokes: [Vec<RoutePoint>; 2],
         label: RoutePoint,
         markers: [(RoutePoint, RoutePoint); 2],
+        second_ratio: f32,
     },
 }
 
@@ -253,14 +255,20 @@ fn point_and_normal_along_polyline(
 }
 
 impl EdgeRoute {
+    #[allow(dead_code)]
     fn into_sketch(self) -> Self {
+        self.into_sketch_scaled(1.0, 0.62)
+    }
+
+    fn into_sketch_scaled(self, amplitude_scale: f32, second_ratio: f32) -> Self {
         let label = self.label_position();
         let markers = self.marker_anchors();
-        let strokes = sketch_strokes(&self.samples());
+        let strokes = sketch_strokes_scaled(&self.samples(), amplitude_scale);
         Self::Sketch {
             strokes,
             label,
             markers,
+            second_ratio,
         }
     }
 
@@ -282,6 +290,7 @@ impl EdgeRoute {
                 strokes,
                 label,
                 markers,
+                ..
             } => {
                 for stroke in strokes {
                     for point in stroke {
@@ -391,8 +400,12 @@ impl EdgeRoute {
                 }
             }
             Self::Polyline(points) => paint_solid_polyline(points, stroke, color, window),
-            Self::Sketch { strokes, .. } => {
-                let [primary, secondary] = sketch_stroke_widths(stroke);
+            Self::Sketch {
+                strokes,
+                second_ratio,
+                ..
+            } => {
+                let [primary, secondary] = sketch_stroke_widths_scaled(stroke, *second_ratio);
                 paint_solid_polyline(&strokes[0], primary, color, window);
                 paint_solid_polyline(&strokes[1], secondary, color, window);
             }
@@ -414,8 +427,12 @@ impl EdgeRoute {
                 let samples = self.samples();
                 paint_dashed_polyline(&samples, stroke, phase, color, window);
             }
-            Self::Sketch { strokes, .. } => {
-                let [primary, secondary] = sketch_stroke_widths(stroke);
+            Self::Sketch {
+                strokes,
+                second_ratio,
+                ..
+            } => {
+                let [primary, secondary] = sketch_stroke_widths_scaled(stroke, *second_ratio);
                 paint_dashed_polyline(&strokes[0], primary, phase, color, window);
                 paint_dashed_polyline(&strokes[1], secondary, phase, color, window);
             }
@@ -504,11 +521,14 @@ pub(crate) fn edge_route(
 
 pub(crate) fn world_route(state: &FlowState, edge: &FlowEdge) -> Option<EdgeRoute> {
     let route = raw_world_route_ignoring(state, edge, None)?;
-    Some(if edge.sketch {
-        route.into_sketch()
-    } else {
-        route
-    })
+    let eff = state.style.effective(edge.sketch);
+    Some(
+        if let Some((amplitude_scale, second_ratio)) = eff.edge_sketch_roughness() {
+            route.into_sketch_scaled(amplitude_scale, second_ratio)
+        } else {
+            route
+        },
+    )
 }
 
 pub(crate) fn raw_world_route_ignoring(
@@ -614,6 +634,7 @@ pub(crate) struct ResolvedEdge {
     pub is_collapsed_trunk: bool,
     pub route: EdgeRoute,
     pub stroke_width: f32,
+    pub stroke_scale: f32,
     pub dashed: bool,
     pub marker_start: MarkerType,
     pub marker_end: MarkerType,
@@ -675,6 +696,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                 let Some(route) = route else {
                     continue;
                 };
+                let eff = state.style.effective(edge.sketch);
                 resolved.push(ResolvedEdge {
                     edge_id: edge.id.clone(),
                     member_ids: vec![edge.id.clone()],
@@ -682,6 +704,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                     is_collapsed_trunk: false,
                     route,
                     stroke_width: edge.stroke_width.unwrap_or(2.0),
+                    stroke_scale: eff.edge_stroke_scale(),
                     dashed: edge.dashed || edge.animated,
                     marker_start: edge.marker_start,
                     marker_end: edge.marker_end,
@@ -692,7 +715,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                     animated: edge.animated,
                     particle: edge.particle,
                     temporary: edge.temporary,
-                    sketch: edge.sketch,
+                    sketch: eff.edge_sketch_roughness().is_some(),
                     source_node,
                     target_node,
                 });
@@ -736,6 +759,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                 let color = lead_edge
                     .color
                     .or_else(|| members.iter().find_map(|edge| edge.color));
+                let eff = state.style.effective(lead_edge.sketch);
                 resolved.push(ResolvedEdge {
                     edge_id: lead_edge.id.clone(),
                     member_ids: trunk.edge_ids.clone(),
@@ -743,6 +767,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                     is_collapsed_trunk: true,
                     route,
                     stroke_width,
+                    stroke_scale: eff.edge_stroke_scale(),
                     dashed,
                     marker_start,
                     marker_end,
@@ -753,7 +778,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                     animated: members.iter().any(|edge| edge.animated),
                     particle: members.iter().any(|edge| edge.particle),
                     temporary: false,
-                    sketch: lead_edge.sketch,
+                    sketch: eff.edge_sketch_roughness().is_some(),
                     source_node: lead_source,
                     target_node: lead_target,
                 });
@@ -762,6 +787,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
             let Some(route) = raw_world_route_ignoring(state, edge, ignore_obstacle) else {
                 continue;
             };
+            let eff = state.style.effective(edge.sketch);
             resolved.push(ResolvedEdge {
                 edge_id: edge.id.clone(),
                 member_ids: vec![edge.id.clone()],
@@ -769,6 +795,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                 is_collapsed_trunk: false,
                 route,
                 stroke_width: edge.stroke_width.unwrap_or(2.0),
+                stroke_scale: eff.edge_stroke_scale(),
                 dashed: edge.dashed || edge.animated,
                 marker_start: edge.marker_start,
                 marker_end: edge.marker_end,
@@ -779,7 +806,7 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
                 animated: edge.animated,
                 particle: edge.particle,
                 temporary: edge.temporary,
-                sketch: edge.sketch,
+                sketch: eff.edge_sketch_roughness().is_some(),
                 source_node,
                 target_node,
             });
@@ -789,10 +816,17 @@ pub(crate) fn resolve_edges(state: &FlowState, ignore_obstacle: Option<&NodeId>)
     let mut crossing_points = Vec::new();
     for edge in &mut resolved {
         crossing_points.extend(edge.crossing_points.iter().copied());
-        if edge.sketch {
+        let legacy_sketch = state
+            .edges
+            .iter()
+            .find(|candidate| candidate.id == edge.edge_id)
+            .is_some_and(|candidate| candidate.sketch);
+        let eff = state.style.effective(legacy_sketch);
+        if let Some((amplitude_scale, second_ratio)) = eff.edge_sketch_roughness() {
             let route = std::mem::replace(&mut edge.route, EdgeRoute::Polyline(Vec::new()));
-            edge.route = route.into_sketch();
+            edge.route = route.into_sketch_scaled(amplitude_scale, second_ratio);
         }
+        edge.sketch = eff.edge_sketch_roughness().is_some();
     }
     ResolvedScene {
         edges: resolved,
@@ -1404,8 +1438,9 @@ fn route_for_edge_ignoring(
     ignore_obstacle: Option<&NodeId>,
 ) -> Option<EdgeRoute> {
     let route = world_route_ignoring(state, edge, ignore_obstacle)?;
-    let route = if edge.sketch {
-        route.into_sketch()
+    let eff = state.style.effective(edge.sketch);
+    let route = if let Some((amplitude_scale, second_ratio)) = eff.edge_sketch_roughness() {
+        route.into_sketch_scaled(amplitude_scale, second_ratio)
     } else {
         route
     };
@@ -1415,7 +1450,20 @@ fn route_for_edge_ignoring(
 /// Paint all edges for the flow graph, offset by the canvas origin in window coordinates.
 /// `anim_phase` is the marching-ants dash offset in pixels for `edge.animated` edges.
 pub fn paint_edges(state: &FlowState, origin: (f32, f32), anim_phase: f32, window: &mut Window) {
-    paint_paths(state, origin, anim_phase, false, None, 0xf8f8f8, window);
+    let default_edge_ink = state
+        .style
+        .resolve_canvas(state.paper, 0xf8f8f8, 0xf8f8f8)
+        .edge_ink;
+    paint_paths(
+        state,
+        origin,
+        anim_phase,
+        false,
+        None,
+        0xf8f8f8,
+        default_edge_ink,
+        window,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1426,6 +1474,7 @@ pub(crate) fn paint_paths(
     reduced: bool,
     trace: Option<&crate::spotlight::Path>,
     background: u32,
+    default_edge_ink: Option<u32>,
     window: &mut Window,
 ) -> bool {
     let (ox, oy) = origin;
@@ -1436,7 +1485,9 @@ pub(crate) fn paint_paths(
     let (width, height) = state.canvas_size().unwrap_or((win_w, win_h));
     let mut moving = false;
     let margin = 100.0;
-    let default_edge_color = if crate::contrast_ratio(0xb1b1b7, background) >= 3.0 {
+    let default_edge_color = if let Some(ink) = default_edge_ink {
+        ink
+    } else if crate::contrast_ratio(0xb1b1b7, background) >= 3.0 {
         0xb1b1b7
     } else if crate::contrast_ratio(0x526176, background) >= 3.0 {
         0x526176
@@ -1572,7 +1623,7 @@ pub(crate) fn paint_paths(
         } else {
             base_color_rgb
         };
-        let base_stroke = resolved.stroke_width;
+        let base_stroke = resolved.stroke_width * resolved.stroke_scale;
         let mut stroke = base_stroke
             + if resolved.selected || is_hovered {
                 1.0

@@ -254,6 +254,7 @@ pub enum BackgroundPattern {
     Dots,
     Lines,
     Cross,
+    Ruled,
     Plain,
 }
 
@@ -310,10 +311,7 @@ impl Paper {
 
     /// Resolve `(background, major_grid, minor_grid)` colors against the host theme's canvas colors.
     pub fn resolve_colors(self, theme_bg: u32, theme_grid: u32) -> (u32, u32, u32) {
-        let r = f32::from(((theme_bg >> 16) & 0xff) as u8);
-        let g = f32::from(((theme_bg >> 8) & 0xff) as u8);
-        let b = f32::from((theme_bg & 0xff) as u8);
-        let dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 128.0;
+        let dark = is_dark_rgb(theme_bg);
         match self.tone {
             PaperTone::Theme => (theme_bg, theme_grid, blend_rgb(theme_bg, theme_grid, 0.45)),
             PaperTone::Warm => {
@@ -332,6 +330,225 @@ impl Paper {
             }
         }
     }
+}
+
+/// Whether a `0xRRGGBB` color falls on the dark side of the luminance midpoint.
+fn is_dark_rgb(rgb: u32) -> bool {
+    let r = f32::from(((rgb >> 16) & 0xff) as u8);
+    let g = f32::from(((rgb >> 8) & 0xff) as u8);
+    let b = f32::from((rgb & 0xff) as u8);
+    0.2126 * r + 0.7152 * g + 0.0722 * b < 128.0
+}
+
+/// User-selectable visual theme applied across the canvas, text, and edges.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisualStyle {
+    #[default]
+    Clean,
+    Pencil,
+    Marker,
+    Notebook,
+    Blueprint,
+    Architectural,
+    Comic,
+}
+
+impl VisualStyle {
+    pub const ALL: [Self; 7] = [
+        Self::Clean,
+        Self::Pencil,
+        Self::Marker,
+        Self::Notebook,
+        Self::Blueprint,
+        Self::Architectural,
+        Self::Comic,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Clean => "clean",
+            Self::Pencil => "pencil",
+            Self::Marker => "marker",
+            Self::Notebook => "notebook",
+            Self::Blueprint => "blueprint",
+            Self::Architectural => "architectural",
+            Self::Comic => "comic",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean",
+            Self::Pencil => "Pencil",
+            Self::Marker => "Marker",
+            Self::Notebook => "Notebook",
+            Self::Blueprint => "Blueprint",
+            Self::Architectural => "Architectural",
+            Self::Comic => "Comic",
+        }
+    }
+
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Clean => "Crisp vectors and neutral sans",
+            Self::Pencil => "Soft graphite double-stroke and hand notes",
+            Self::Marker => "Bold felt-tip outlines and lively colour",
+            Self::Notebook => "Ruled paper, margin rule and pen ink",
+            Self::Blueprint => "Cyanotype technical grid and white drafting",
+            Self::Architectural => "Vellum drafting grid, corner ticks and mono",
+            Self::Comic => "Bold ink outlines, hard drop shadows and pop",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        let id = id.trim();
+        Self::ALL
+            .into_iter()
+            .find(|style| style.id().eq_ignore_ascii_case(id))
+    }
+
+    pub fn is_default(self) -> bool {
+        matches!(self, Self::Clean)
+    }
+
+    pub fn is_hand_drawn(self) -> bool {
+        matches!(
+            self,
+            Self::Pencil | Self::Marker | Self::Notebook | Self::Comic
+        )
+    }
+
+    pub fn auto_font(self) -> TextFont {
+        match self {
+            Self::Clean => TextFont::Sans,
+            Self::Pencil | Self::Marker | Self::Notebook | Self::Comic => TextFont::Hand,
+            Self::Blueprint | Self::Architectural => TextFont::Mono,
+        }
+    }
+
+    pub fn effective(self, legacy_sketch: bool) -> Self {
+        if self != Self::Clean {
+            self
+        } else if legacy_sketch {
+            Self::Pencil
+        } else {
+            Self::Clean
+        }
+    }
+
+    pub fn edge_stroke_scale(self) -> f32 {
+        match self {
+            Self::Clean => 1.0,
+            Self::Pencil => 1.0,
+            Self::Marker => 1.65,
+            Self::Notebook => 0.95,
+            Self::Blueprint => 0.95,
+            Self::Architectural => 0.9,
+            Self::Comic => 1.45,
+        }
+    }
+
+    pub fn edge_sketch_roughness(self) -> Option<(f32, f32)> {
+        match self {
+            Self::Pencil => Some((1.0, 0.62)),
+            Self::Marker => Some((0.72, 0.78)),
+            Self::Notebook => Some((0.48, 0.35)),
+            Self::Clean | Self::Blueprint | Self::Architectural | Self::Comic => None,
+        }
+    }
+
+    pub fn resolve_canvas(
+        self,
+        paper: Paper,
+        theme_bg: u32,
+        theme_grid: u32,
+    ) -> ResolvedCanvasStyle {
+        let pattern = if paper.pattern != PaperPattern::Dots {
+            paper.pattern.background_pattern()
+        } else {
+            match self {
+                Self::Notebook => BackgroundPattern::Ruled,
+                Self::Blueprint | Self::Architectural => BackgroundPattern::Cross,
+                Self::Clean | Self::Pencil | Self::Marker | Self::Comic => BackgroundPattern::Dots,
+            }
+        };
+        let (bg, major, minor, margin_rule, edge_ink) = match self {
+            Self::Clean => {
+                let (bg, major, minor) = paper.resolve_colors(theme_bg, theme_grid);
+                (bg, major, minor, None, None)
+            }
+            Self::Blueprint => {
+                let (bg, major, minor) = match paper.tone {
+                    PaperTone::Theme => {
+                        if is_dark_rgb(theme_bg) {
+                            (0x0a294a, 0x23598c, 0x153e66)
+                        } else {
+                            (0x0d3660, 0x2c6ca8, 0x1a4d7f)
+                        }
+                    }
+                    PaperTone::Warm => (0x103557, 0x326a99, 0x1d4d75),
+                    PaperTone::Cool => (0x092c54, 0x2462a1, 0x144375),
+                };
+                (bg, major, minor, None, Some(0xe6f4ff))
+            }
+            Self::Pencil | Self::Marker | Self::Notebook | Self::Architectural | Self::Comic => {
+                let (bg, major, minor) = if paper.tone == PaperTone::Theme {
+                    match (self, is_dark_rgb(theme_bg)) {
+                        (Self::Pencil, false) => (0xf7f4ec, 0xcbc3b2, 0xded8ca),
+                        (Self::Pencil, true) => (0x1c1b18, 0x3b3831, 0x2b2924),
+                        (Self::Marker, false) => (0xfcfcfd, 0xd0d6e0, 0xe3e7ee),
+                        (Self::Marker, true) => (0x161920, 0x323947, 0x232833),
+                        (Self::Notebook, false) => (0xfbf7ea, 0xb9d3ea, 0xd9e7f3),
+                        (Self::Notebook, true) => (0x191d28, 0x2c3954, 0x222b3e),
+                        (Self::Architectural, false) => (0xf4f2ec, 0xc2c0b6, 0xdcdad2),
+                        (Self::Architectural, true) => (0x181a1c, 0x343940, 0x25292e),
+                        (Self::Comic, false) => (0xfffbec, 0xe3d5b2, 0xf0e7cf),
+                        (Self::Comic, true) => (0x1c1a24, 0x3a354d, 0x292638),
+                        _ => unreachable!("grouped hand-drawn styles only"),
+                    }
+                } else {
+                    paper.resolve_colors(theme_bg, theme_grid)
+                };
+                let dark_surface = is_dark_rgb(bg);
+                let margin_rule = if self == Self::Notebook && pattern == BackgroundPattern::Ruled {
+                    Some((40.0, if dark_surface { 0x7d3f4a } else { 0xe5989b }))
+                } else {
+                    None
+                };
+                let edge_ink = match self {
+                    Self::Pencil => Some(if dark_surface { 0xd1d5db } else { 0x3f4959 }),
+                    Self::Marker => Some(if dark_surface { 0xf8fafc } else { 0x111827 }),
+                    Self::Notebook => Some(if dark_surface { 0x9ec5ff } else { 0x1e3a6e }),
+                    Self::Architectural => Some(if dark_surface { 0xdbe2ea } else { 0x22272c }),
+                    Self::Comic => Some(if dark_surface { 0xf8fafc } else { 0x111827 }),
+                    Self::Clean | Self::Blueprint => None,
+                };
+                (bg, major, minor, margin_rule, edge_ink)
+            }
+        };
+        ResolvedCanvasStyle {
+            bg,
+            major,
+            minor,
+            pattern,
+            margin_rule,
+            edge_ink,
+            dark_surface: is_dark_rgb(bg),
+        }
+    }
+}
+
+/// Concrete canvas colors and surface flags resolved from a `VisualStyle` and `Paper`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedCanvasStyle {
+    pub bg: u32,
+    pub major: u32,
+    pub minor: u32,
+    pub pattern: BackgroundPattern,
+    pub margin_rule: Option<(f32, u32)>,
+    pub edge_ink: Option<u32>,
+    pub dark_surface: bool,
 }
 
 /// Blend two `0xRRGGBB` colors channel-wise.
@@ -2247,6 +2464,388 @@ mod tests {
         );
 
         assert!(serde_json::from_str::<Paper>(r#"{"pattern":"dots","extra":true}"#).is_err());
+    }
+
+    #[test]
+    fn visual_style_metadata_serde_lookup_and_auto_font() {
+        let ids = [
+            "clean",
+            "pencil",
+            "marker",
+            "notebook",
+            "blueprint",
+            "architectural",
+            "comic",
+        ];
+        let labels = [
+            "Clean",
+            "Pencil",
+            "Marker",
+            "Notebook",
+            "Blueprint",
+            "Architectural",
+            "Comic",
+        ];
+        let summaries = [
+            "Crisp vectors and neutral sans",
+            "Soft graphite double-stroke and hand notes",
+            "Bold felt-tip outlines and lively colour",
+            "Ruled paper, margin rule and pen ink",
+            "Cyanotype technical grid and white drafting",
+            "Vellum drafting grid, corner ticks and mono",
+            "Bold ink outlines, hard drop shadows and pop",
+        ];
+        let fonts = [
+            TextFont::Sans,
+            TextFont::Hand,
+            TextFont::Hand,
+            TextFont::Hand,
+            TextFont::Mono,
+            TextFont::Mono,
+            TextFont::Hand,
+        ];
+        assert_eq!(VisualStyle::default(), VisualStyle::Clean);
+        assert_eq!(VisualStyle::ALL.len(), ids.len());
+        for (index, style) in VisualStyle::ALL.into_iter().enumerate() {
+            assert_eq!(style.id(), ids[index]);
+            assert_eq!(style.label(), labels[index]);
+            assert_eq!(style.summary(), summaries[index]);
+            assert_eq!(style.auto_font(), fonts[index]);
+            assert_eq!(style.is_default(), style == VisualStyle::Clean);
+            assert_eq!(
+                style.is_hand_drawn(),
+                matches!(
+                    style,
+                    VisualStyle::Pencil
+                        | VisualStyle::Marker
+                        | VisualStyle::Notebook
+                        | VisualStyle::Comic
+                )
+            );
+            let encoded = serde_json::to_string(&style).expect("serialize style");
+            assert_eq!(encoded, format!("\"{}\"", ids[index]));
+            let decoded: VisualStyle = serde_json::from_str(&encoded).expect("decode style");
+            assert_eq!(decoded, style);
+            let padded = format!("  {}  ", ids[index].to_uppercase());
+            assert_eq!(VisualStyle::from_id(&padded), Some(style));
+            assert_eq!(
+                VisualStyle::from_id(&ids[index].to_uppercase()),
+                Some(style)
+            );
+        }
+        assert_eq!(VisualStyle::from_id(""), None);
+        assert_eq!(VisualStyle::from_id("watercolor"), None);
+        assert_eq!(VisualStyle::from_id("clean pencil"), None);
+    }
+
+    #[test]
+    fn visual_style_effective_and_edge_parameters() {
+        assert_eq!(VisualStyle::Clean.effective(false), VisualStyle::Clean);
+        assert_eq!(VisualStyle::Clean.effective(true), VisualStyle::Pencil);
+        for style in VisualStyle::ALL {
+            if style != VisualStyle::Clean {
+                assert_eq!(style.effective(false), style);
+                assert_eq!(style.effective(true), style);
+            }
+        }
+        let expected_scales = [
+            (VisualStyle::Clean, 1.0),
+            (VisualStyle::Pencil, 1.0),
+            (VisualStyle::Marker, 1.65),
+            (VisualStyle::Notebook, 0.95),
+            (VisualStyle::Blueprint, 0.95),
+            (VisualStyle::Architectural, 0.9),
+            (VisualStyle::Comic, 1.45),
+        ];
+        for (style, expected) in expected_scales {
+            assert!((style.edge_stroke_scale() - expected).abs() < 1e-6);
+        }
+        assert_eq!(
+            VisualStyle::Pencil.edge_sketch_roughness(),
+            Some((1.0, 0.62))
+        );
+        assert_eq!(
+            VisualStyle::Marker.edge_sketch_roughness(),
+            Some((0.72, 0.78))
+        );
+        assert_eq!(
+            VisualStyle::Notebook.edge_sketch_roughness(),
+            Some((0.48, 0.35))
+        );
+        for style in [
+            VisualStyle::Clean,
+            VisualStyle::Blueprint,
+            VisualStyle::Architectural,
+            VisualStyle::Comic,
+        ] {
+            assert_eq!(style.edge_sketch_roughness(), None);
+        }
+    }
+
+    #[test]
+    fn visual_style_resolves_canvas_palettes_for_light_and_dark_themes() {
+        let light_bg = 0xf8f8f8;
+        let light_grid = 0xd4d4d4;
+        let dark_bg = 0x16181d;
+        let dark_grid = 0x334155;
+        let theme = Paper::default();
+
+        let clean_light = VisualStyle::Clean.resolve_canvas(theme, light_bg, light_grid);
+        assert_eq!(
+            clean_light,
+            ResolvedCanvasStyle {
+                bg: light_bg,
+                major: light_grid,
+                minor: blend_rgb(light_bg, light_grid, 0.45),
+                pattern: BackgroundPattern::Dots,
+                margin_rule: None,
+                edge_ink: None,
+                dark_surface: false,
+            }
+        );
+        let clean_dark = VisualStyle::Clean.resolve_canvas(theme, dark_bg, dark_grid);
+        assert_eq!(clean_dark.bg, dark_bg);
+        assert_eq!(clean_dark.major, dark_grid);
+        assert!(clean_dark.dark_surface);
+        assert_eq!(clean_dark.pattern, BackgroundPattern::Dots);
+        assert_eq!(clean_dark.margin_rule, None);
+        assert_eq!(clean_dark.edge_ink, None);
+
+        let pencil_light = VisualStyle::Pencil.resolve_canvas(theme, light_bg, light_grid);
+        assert_eq!(
+            (pencil_light.bg, pencil_light.major, pencil_light.minor),
+            (0xf7f4ec, 0xcbc3b2, 0xded8ca)
+        );
+        assert_eq!(pencil_light.edge_ink, Some(0x3f4959));
+        assert!(!pencil_light.dark_surface);
+        assert_eq!(pencil_light.pattern, BackgroundPattern::Dots);
+        let pencil_dark = VisualStyle::Pencil.resolve_canvas(theme, dark_bg, dark_grid);
+        assert_eq!(
+            (pencil_dark.bg, pencil_dark.major, pencil_dark.minor),
+            (0x1c1b18, 0x3b3831, 0x2b2924)
+        );
+        assert_eq!(pencil_dark.edge_ink, Some(0xd1d5db));
+        assert!(pencil_dark.dark_surface);
+
+        let marker_light = VisualStyle::Marker.resolve_canvas(theme, light_bg, light_grid);
+        assert_eq!(
+            (marker_light.bg, marker_light.major, marker_light.minor),
+            (0xfcfcfd, 0xd0d6e0, 0xe3e7ee)
+        );
+        assert_eq!(marker_light.edge_ink, Some(0x111827));
+        let marker_dark = VisualStyle::Marker.resolve_canvas(theme, dark_bg, dark_grid);
+        assert_eq!(
+            (marker_dark.bg, marker_dark.major, marker_dark.minor),
+            (0x161920, 0x323947, 0x232833)
+        );
+        assert_eq!(marker_dark.edge_ink, Some(0xf8fafc));
+
+        let notebook_light = VisualStyle::Notebook.resolve_canvas(theme, light_bg, light_grid);
+        assert_eq!(
+            (
+                notebook_light.bg,
+                notebook_light.major,
+                notebook_light.minor
+            ),
+            (0xfbf7ea, 0xb9d3ea, 0xd9e7f3)
+        );
+        assert_eq!(notebook_light.pattern, BackgroundPattern::Ruled);
+        assert_eq!(notebook_light.margin_rule, Some((40.0, 0xe5989b)));
+        assert_eq!(notebook_light.edge_ink, Some(0x1e3a6e));
+        assert!(!notebook_light.dark_surface);
+        let notebook_dark = VisualStyle::Notebook.resolve_canvas(theme, dark_bg, dark_grid);
+        assert_eq!(
+            (notebook_dark.bg, notebook_dark.major, notebook_dark.minor),
+            (0x191d28, 0x2c3954, 0x222b3e)
+        );
+        assert_eq!(notebook_dark.pattern, BackgroundPattern::Ruled);
+        assert_eq!(notebook_dark.margin_rule, Some((40.0, 0x7d3f4a)));
+        assert_eq!(notebook_dark.edge_ink, Some(0x9ec5ff));
+        assert!(notebook_dark.dark_surface);
+
+        let blueprint_light = VisualStyle::Blueprint.resolve_canvas(theme, light_bg, light_grid);
+        assert_eq!(
+            (
+                blueprint_light.bg,
+                blueprint_light.major,
+                blueprint_light.minor
+            ),
+            (0x0d3660, 0x2c6ca8, 0x1a4d7f)
+        );
+        assert_eq!(blueprint_light.pattern, BackgroundPattern::Cross);
+        assert_eq!(blueprint_light.margin_rule, None);
+        assert_eq!(blueprint_light.edge_ink, Some(0xe6f4ff));
+        assert!(blueprint_light.dark_surface);
+        let blueprint_dark = VisualStyle::Blueprint.resolve_canvas(theme, dark_bg, dark_grid);
+        assert_eq!(
+            (
+                blueprint_dark.bg,
+                blueprint_dark.major,
+                blueprint_dark.minor
+            ),
+            (0x0a294a, 0x23598c, 0x153e66)
+        );
+        assert_eq!(blueprint_dark.pattern, BackgroundPattern::Cross);
+        assert_eq!(blueprint_dark.edge_ink, Some(0xe6f4ff));
+        assert!(blueprint_dark.dark_surface);
+
+        let architectural_light =
+            VisualStyle::Architectural.resolve_canvas(theme, light_bg, light_grid);
+        assert_eq!(
+            (
+                architectural_light.bg,
+                architectural_light.major,
+                architectural_light.minor
+            ),
+            (0xf4f2ec, 0xc2c0b6, 0xdcdad2)
+        );
+        assert_eq!(architectural_light.pattern, BackgroundPattern::Cross);
+        assert_eq!(architectural_light.edge_ink, Some(0x22272c));
+        assert!(!architectural_light.dark_surface);
+        let architectural_dark =
+            VisualStyle::Architectural.resolve_canvas(theme, dark_bg, dark_grid);
+        assert_eq!(
+            (
+                architectural_dark.bg,
+                architectural_dark.major,
+                architectural_dark.minor
+            ),
+            (0x181a1c, 0x343940, 0x25292e)
+        );
+        assert_eq!(architectural_dark.edge_ink, Some(0xdbe2ea));
+        assert!(architectural_dark.dark_surface);
+
+        let comic_light = VisualStyle::Comic.resolve_canvas(theme, light_bg, light_grid);
+        assert_eq!(
+            (comic_light.bg, comic_light.major, comic_light.minor),
+            (0xfffbec, 0xe3d5b2, 0xf0e7cf)
+        );
+        assert_eq!(comic_light.pattern, BackgroundPattern::Dots);
+        assert_eq!(comic_light.edge_ink, Some(0x111827));
+        assert!(!comic_light.dark_surface);
+        let comic_dark = VisualStyle::Comic.resolve_canvas(theme, dark_bg, dark_grid);
+        assert_eq!(
+            (comic_dark.bg, comic_dark.major, comic_dark.minor),
+            (0x1c1a24, 0x3a354d, 0x292638)
+        );
+        assert_eq!(comic_dark.edge_ink, Some(0xf8fafc));
+        assert!(comic_dark.dark_surface);
+    }
+
+    #[test]
+    fn visual_style_honors_paper_pattern_and_tone_overrides() {
+        let light_bg = 0xf8f8f8;
+        let light_grid = 0xd4d4d4;
+        let warm = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Warm,
+        };
+        let cool = Paper {
+            pattern: PaperPattern::Dots,
+            tone: PaperTone::Cool,
+        };
+
+        // Explicit paper patterns override every style's default pattern.
+        let notebook_lines = VisualStyle::Notebook.resolve_canvas(
+            Paper {
+                pattern: PaperPattern::Lines,
+                tone: PaperTone::Theme,
+            },
+            light_bg,
+            light_grid,
+        );
+        assert_eq!(notebook_lines.pattern, BackgroundPattern::Cross);
+        assert_eq!(notebook_lines.margin_rule, None);
+        let notebook_plain = VisualStyle::Notebook.resolve_canvas(
+            Paper {
+                pattern: PaperPattern::Plain,
+                tone: PaperTone::Theme,
+            },
+            light_bg,
+            light_grid,
+        );
+        assert_eq!(notebook_plain.pattern, BackgroundPattern::Plain);
+        assert_eq!(notebook_plain.margin_rule, None);
+
+        let comic_plain = VisualStyle::Comic.resolve_canvas(
+            Paper {
+                pattern: PaperPattern::Plain,
+                tone: PaperTone::Theme,
+            },
+            light_bg,
+            light_grid,
+        );
+        assert_eq!(comic_plain.pattern, BackgroundPattern::Plain);
+        let blueprint_plain = VisualStyle::Blueprint.resolve_canvas(
+            Paper {
+                pattern: PaperPattern::Plain,
+                tone: PaperTone::Theme,
+            },
+            light_bg,
+            light_grid,
+        );
+        assert_eq!(blueprint_plain.pattern, BackgroundPattern::Plain);
+        assert_eq!(blueprint_plain.bg, 0x0d3660);
+
+        // Warm and cool papers use the shared paper palette for hand-drawn styles.
+        let notebook_warm = VisualStyle::Notebook.resolve_canvas(warm, light_bg, light_grid);
+        assert_eq!(
+            (notebook_warm.bg, notebook_warm.major, notebook_warm.minor),
+            warm.resolve_colors(light_bg, light_grid)
+        );
+        assert_eq!(notebook_warm.pattern, BackgroundPattern::Ruled);
+        assert_eq!(notebook_warm.edge_ink, Some(0x1e3a6e));
+        assert_eq!(notebook_warm.margin_rule, Some((40.0, 0xe5989b)));
+        let comic_cool = VisualStyle::Comic.resolve_canvas(cool, light_bg, light_grid);
+        assert_eq!(
+            (comic_cool.bg, comic_cool.major, comic_cool.minor),
+            cool.resolve_colors(light_bg, light_grid)
+        );
+        assert_eq!(comic_cool.edge_ink, Some(0x111827));
+        let marker_warm = VisualStyle::Marker.resolve_canvas(warm, light_bg, light_grid);
+        assert_eq!(
+            (marker_warm.bg, marker_warm.major, marker_warm.minor),
+            warm.resolve_colors(light_bg, light_grid)
+        );
+        let pencil_cool = VisualStyle::Pencil.resolve_canvas(cool, light_bg, light_grid);
+        assert_eq!(
+            (pencil_cool.bg, pencil_cool.major, pencil_cool.minor),
+            cool.resolve_colors(light_bg, light_grid)
+        );
+        let architectural_warm =
+            VisualStyle::Architectural.resolve_canvas(warm, light_bg, light_grid);
+        assert_eq!(
+            (
+                architectural_warm.bg,
+                architectural_warm.major,
+                architectural_warm.minor
+            ),
+            warm.resolve_colors(light_bg, light_grid)
+        );
+        assert_eq!(architectural_warm.pattern, BackgroundPattern::Cross);
+
+        // Blueprint keeps its own cyanotype tones regardless of theme or paper tone.
+        let blueprint_warm = VisualStyle::Blueprint.resolve_canvas(warm, light_bg, light_grid);
+        assert_eq!(
+            (
+                blueprint_warm.bg,
+                blueprint_warm.major,
+                blueprint_warm.minor
+            ),
+            (0x103557, 0x326a99, 0x1d4d75)
+        );
+        assert_eq!(blueprint_warm.edge_ink, Some(0xe6f4ff));
+        assert!(blueprint_warm.dark_surface);
+        let blueprint_cool = VisualStyle::Blueprint.resolve_canvas(cool, 0x16181d, 0x334155);
+        assert_eq!(
+            (
+                blueprint_cool.bg,
+                blueprint_cool.major,
+                blueprint_cool.minor
+            ),
+            (0x092c54, 0x2462a1, 0x144375)
+        );
+        assert!(blueprint_cool.dark_surface);
     }
 
     #[test]

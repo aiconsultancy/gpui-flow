@@ -1440,3 +1440,173 @@ fn connector_labels_avoid_endpoint_cardinality_tags() {
         "label {label_rect:?} overlaps cardinality {card_rect:?}"
     );
 }
+
+#[test]
+fn sketch_strokes_scaled_scales_amplitude_clamps_and_keeps_endpoints() {
+    let line = [(0.0, 0.0), (300.0, 0.0)];
+    let full = sketch_strokes_scaled(&line, 1.0);
+    assert_eq!(full, sketch_strokes(&line));
+    assert_eq!(full, sketch_strokes_scaled(&line, 1.0));
+
+    let half = sketch_strokes_scaled(&line, 0.5);
+    let double = sketch_strokes_scaled(&line, 2.0);
+    for pass in 0..2 {
+        assert_eq!(half[pass].len(), full[pass].len());
+        assert_eq!(half[pass][0], line[0]);
+        assert_eq!(half[pass][half[pass].len() - 1], line[line.len() - 1]);
+        assert_eq!(double[pass][0], line[0]);
+        assert_eq!(double[pass][double[pass].len() - 1], line[1]);
+        for (index, point) in half[pass]
+            .iter()
+            .enumerate()
+            .skip(1)
+            .take(full[pass].len() - 2)
+        {
+            let expected = full[pass][index].1 * 0.5;
+            assert!(
+                (point.1 - expected).abs() < 1e-5,
+                "half amplitude should scale lateral offset on pass {pass} index {index}"
+            );
+            let expected_double = full[pass][index].1 * 2.0;
+            assert!(
+                (double[pass][index].1 - expected_double).abs() < 1e-4,
+                "double amplitude should scale lateral offset on pass {pass} index {index}"
+            );
+        }
+    }
+
+    // Out-of-range amplitudes clamp to [0.15, 2.0].
+    assert_eq!(
+        sketch_strokes_scaled(&line, 0.0),
+        sketch_strokes_scaled(&line, 0.15)
+    );
+    assert_eq!(
+        sketch_strokes_scaled(&line, -4.0),
+        sketch_strokes_scaled(&line, 0.15)
+    );
+    assert_eq!(
+        sketch_strokes_scaled(&line, 100.0),
+        sketch_strokes_scaled(&line, 2.0)
+    );
+    assert_eq!(sketch_strokes_scaled(&[], 0.5), [Vec::new(), Vec::new()]);
+    let single = [(5.0, 6.0)];
+    assert_eq!(
+        sketch_strokes_scaled(&single, 0.5),
+        [vec![(5.0, 6.0)], vec![(5.0, 6.0)]]
+    );
+}
+
+#[test]
+fn sketch_stroke_widths_scaled_custom_secondary_ratio_and_floor() {
+    assert_eq!(sketch_stroke_widths(2.0), [2.0, 1.24]);
+    assert_eq!(sketch_stroke_widths_scaled(2.0, 0.62), [2.0, 1.24]);
+    let marker = sketch_stroke_widths_scaled(2.0, 0.78);
+    assert_eq!(marker[0], 2.0);
+    assert!((marker[1] - 1.56).abs() < 1e-6);
+    let notebook = sketch_stroke_widths_scaled(2.0, 0.35);
+    assert!((notebook[1] - 0.7).abs() < 1e-6);
+    let floored = sketch_stroke_widths_scaled(0.5, 0.35);
+    assert_eq!(floored, [0.5, 0.5]);
+}
+
+#[test]
+fn visual_styles_control_edge_stroke_scale_and_sketch_roughness() {
+    let make_state = || {
+        FlowState::new(
+            vec![
+                FlowNode::new("a", 0.0, 0.0).size(100.0, 60.0),
+                FlowNode::new("b", 400.0, 0.0).size(100.0, 60.0),
+            ],
+            vec![FlowEdge::new("e", "a", "b").edge_type(EdgeType::Straight)],
+        )
+    };
+    let cases = [
+        (VisualStyle::Clean, 1.0, None),
+        (VisualStyle::Pencil, 1.0, Some(0.62)),
+        (VisualStyle::Marker, 1.65, Some(0.78)),
+        (VisualStyle::Notebook, 0.95, Some(0.35)),
+        (VisualStyle::Blueprint, 0.95, None),
+        (VisualStyle::Architectural, 0.9, None),
+        (VisualStyle::Comic, 1.45, None),
+    ];
+    let mut pencil_deviation = 0.0_f32;
+    let mut marker_deviation = 0.0_f32;
+    for (style, expected_scale, expected_ratio) in cases {
+        let mut state = make_state();
+        state.style = style;
+        let scene = resolve_edges(&state, None);
+        assert_eq!(scene.edges.len(), 1);
+        let resolved = &scene.edges[0];
+        assert!(
+            (resolved.stroke_scale - expected_scale).abs() < 1e-6,
+            "{style:?} stroke scale"
+        );
+        assert_eq!(
+            resolved.sketch,
+            expected_ratio.is_some(),
+            "{style:?} sketch flag"
+        );
+        match &resolved.route {
+            EdgeRoute::Sketch {
+                strokes,
+                second_ratio,
+                ..
+            } => {
+                assert_eq!(Some(*second_ratio), expected_ratio, "{style:?} ratio");
+                let deviation = strokes[0]
+                    .iter()
+                    .map(|(_, y)| y.abs())
+                    .fold(0.0_f32, f32::max);
+                if style == VisualStyle::Pencil {
+                    pencil_deviation = deviation;
+                } else if style == VisualStyle::Marker {
+                    marker_deviation = deviation;
+                }
+            }
+            EdgeRoute::Polyline(_) => assert_eq!(expected_ratio, None, "{style:?} polyline"),
+            EdgeRoute::Cubic(_) => panic!("straight edge should not be cubic"),
+        }
+        let world = world_route(&state, &state.edges[0]).expect("world route");
+        assert_eq!(
+            matches!(world, EdgeRoute::Sketch { .. }),
+            expected_ratio.is_some(),
+            "{style:?} world route"
+        );
+    }
+    assert!(
+        marker_deviation > 0.0 && pencil_deviation > 0.0,
+        "sketched styles should bow strokes"
+    );
+    assert!(
+        marker_deviation < pencil_deviation,
+        "marker should have tighter sketch amplitude than pencil: {marker_deviation} vs {pencil_deviation}"
+    );
+}
+
+#[test]
+fn legacy_sketch_flags_resolve_as_pencil_and_clear_when_style_overrides() {
+    let mut state = FlowState::new(
+        vec![
+            FlowNode::new("a", 0.0, 0.0).size(100.0, 60.0),
+            FlowNode::new("b", 400.0, 0.0).size(100.0, 60.0),
+        ],
+        vec![
+            FlowEdge::new("legacy", "a", "b")
+                .edge_type(EdgeType::Straight)
+                .sketch(true),
+        ],
+    );
+    let scene = resolve_edges(&state, None);
+    assert!(scene.edges[0].sketch);
+    assert!((scene.edges[0].stroke_scale - 1.0).abs() < 1e-6);
+    let EdgeRoute::Sketch { second_ratio, .. } = &scene.edges[0].route else {
+        panic!("legacy sketch edge should resolve to sketch route");
+    };
+    assert_eq!(*second_ratio, 0.62);
+
+    state.style = VisualStyle::Blueprint;
+    let scene = resolve_edges(&state, None);
+    assert!(!scene.edges[0].sketch);
+    assert!(matches!(scene.edges[0].route, EdgeRoute::Polyline(_)));
+    assert!((scene.edges[0].stroke_scale - 0.95).abs() < 1e-6);
+}

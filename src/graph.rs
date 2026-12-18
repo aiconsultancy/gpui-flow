@@ -1240,9 +1240,10 @@ impl FlowGraph {
         bg_color: u32,
         grid_color: u32,
         pattern: BackgroundPattern,
+        margin_rule: Option<(f32, u32)>,
         window: &mut Window,
     ) {
-        if pattern == BackgroundPattern::Plain {
+        if pattern == BackgroundPattern::Plain && margin_rule.is_none() {
             return;
         }
         let step = adaptive_grid_step(viewport.zoom);
@@ -1355,7 +1356,33 @@ impl FlowGraph {
                     }
                 }
             }
+            BackgroundPattern::Ruled => {
+                let line_w = px(1.0);
+                let mut y = major_y;
+                while y < bh {
+                    window.paint_quad(gpui::fill(
+                        Bounds::new(
+                            Point::new(ox, oy + px(y)),
+                            Size::new(bounds.size.width, line_w),
+                        ),
+                        major_color,
+                    ));
+                    y += step.screen_major;
+                }
+            }
             BackgroundPattern::Plain => {}
+        }
+        if let Some((world_x, margin_color)) = margin_rule {
+            let screen_x = viewport.flow_to_screen(FlowPoint::new(world_x, 0.0)).0;
+            if (-2.0..=bw + 2.0).contains(&screen_x) {
+                window.paint_quad(gpui::fill(
+                    Bounds::new(
+                        Point::new(ox + px(screen_x), oy),
+                        Size::new(px(1.5), bounds.size.height),
+                    ),
+                    gpui::rgb(margin_color),
+                ));
+            }
         }
     }
 
@@ -1510,17 +1537,22 @@ impl Render for FlowGraph {
             bg_color,
             grid_color,
             bg_pattern,
+            margin_rule,
+            edge_ink,
             isolated_layer,
             trunk_pills,
             search_active,
             presentation,
         ) = {
             let state = self.state.read(cx);
-            let paper = state.paper;
-            let (bg_color, grid_color, _) = paper.resolve_colors(self.bg_color, self.grid_color);
-            let bg_pattern = self
-                .bg_pattern
-                .unwrap_or_else(|| paper.pattern.background_pattern());
+            let canvas = state
+                .style
+                .resolve_canvas(state.paper, self.bg_color, self.grid_color);
+            let bg_color = canvas.bg;
+            let grid_color = canvas.major;
+            let bg_pattern = self.bg_pattern.unwrap_or(canvas.pattern);
+            let margin_rule = canvas.margin_rule;
+            let edge_ink = canvas.edge_ink;
             let viewport = state.viewport;
             let is_panning = state.pan_drag.is_some();
             let is_connecting = state.connecting.is_some();
@@ -1708,7 +1740,11 @@ impl Render for FlowGraph {
                     drag.edge_id == placed.edge_id && drag.target == placed.target
                 });
                 let interactive = state.interactive;
-                let node_border = self.node_border_color;
+                let node_border = if canvas.dark_surface {
+                    canvas.major
+                } else {
+                    self.node_border_color
+                };
                 let element_id = match &placed.target {
                     EdgeLabelTarget::Primary => format!("edge-label-{}", placed.edge_id),
                     EdgeLabelTarget::Extra(id) => format!("edge-label-{}-{id}", placed.edge_id),
@@ -2019,6 +2055,8 @@ impl Render for FlowGraph {
                 bg_color,
                 grid_color,
                 bg_pattern,
+                margin_rule,
+                edge_ink,
                 isolated_layer,
                 trunk_pills,
                 search_active,
@@ -2486,6 +2524,7 @@ impl Render for FlowGraph {
                             bg_color,
                             grid_color,
                             bg_pattern,
+                            margin_rule,
                             window,
                         );
                     }
@@ -2509,6 +2548,7 @@ impl Render for FlowGraph {
                             reduced,
                             trace.as_ref(),
                             bg_color,
+                            edge_ink,
                             window,
                         );
                         if !reduced
