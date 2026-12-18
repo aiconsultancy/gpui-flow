@@ -2590,6 +2590,814 @@ mod remediation_tests {
         state.cancel_gestures();
         assert!(state.label_drag.is_none());
     }
+
+    fn frame_row_state() -> FlowState {
+        let style = FrameStyle {
+            padding: 20,
+            gap: 10,
+            reflow: FrameReflow::Row,
+            ..FrameStyle::default()
+        };
+        let frame = FlowNode::new("frame", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(600.0, 400.0)
+            .frame_style(style);
+        let first = FlowNode::new("first", 300.0, 100.0)
+            .parent("frame")
+            .size(150.0, 70.0);
+        let second = FlowNode::new("second", 400.0, 100.0)
+            .parent("frame")
+            .size(150.0, 70.0);
+        let third = FlowNode::new("third", 600.0, 200.0)
+            .parent("frame")
+            .size(150.0, 70.0);
+        FlowState::new(vec![frame, first, second, third], vec![])
+    }
+
+    #[test]
+    fn frame_style_guards_noops_and_single_undo_appearance() {
+        let frame = FlowNode::new("frame", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(600.0, 400.0);
+        let card = FlowNode::new("card", 500.0, 300.0)
+            .parent("frame")
+            .size(160.0, 80.0);
+        let plain = FlowNode::new("plain", 0.0, 0.0).size(100.0, 50.0);
+        let mut state = FlowState::new(vec![frame, card, plain], vec![]);
+        let row_style = FrameStyle {
+            padding: 20,
+            gap: 10,
+            reflow: FrameReflow::Row,
+            ..FrameStyle::default()
+        };
+        let invalid = FrameStyle {
+            gap: 0,
+            ..FrameStyle::default()
+        };
+        assert!(!state.set_frame_style(&"frame".into(), invalid));
+        assert!(!state.set_frame_style(&"plain".into(), row_style));
+        assert!(!state.set_frame_style(&"missing".into(), row_style));
+        assert!(!state.set_frame_appearance(
+            &"plain".into(),
+            Some(0x112233),
+            Some(0x445566),
+            FrameStyle::default(),
+        ));
+        assert_eq!(state.undo_depth(), 0);
+
+        state.get_node_mut(&"frame".into()).unwrap().locked = true;
+        assert!(!state.set_frame_style(&"frame".into(), row_style));
+        assert!(!state.set_frame_appearance(
+            &"frame".into(),
+            Some(0x112233),
+            Some(0x445566),
+            FrameStyle::default(),
+        ));
+        state.get_node_mut(&"frame".into()).unwrap().locked = false;
+        state.get_node_mut(&"frame".into()).unwrap().user_hidden = true;
+        assert!(!state.set_frame_style(&"frame".into(), row_style));
+        state.get_node_mut(&"frame".into()).unwrap().user_hidden = false;
+
+        assert!(!state.set_frame_style(&"frame".into(), FrameStyle::default()));
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(state.set_frame_style(&"frame".into(), row_style));
+        assert_eq!(state.undo_depth(), 1);
+        let frame_after = state.get_node(&"frame".into()).unwrap();
+        assert_eq!(frame_after.frame_style, row_style);
+        assert_eq!(frame_after.dimensions(), (200.0, 152.0));
+        let card_after = state.get_node(&"card".into()).unwrap();
+        assert_eq!(card_after.position, FlowPoint::new(120.0, 152.0));
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().frame_style,
+            FrameStyle::default()
+        );
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (600.0, 400.0)
+        );
+        assert_eq!(
+            state.get_node(&"card".into()).unwrap().position,
+            FlowPoint::new(500.0, 300.0)
+        );
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&"card".into()).unwrap().position,
+            FlowPoint::new(120.0, 152.0)
+        );
+        assert_eq!(state.undo_depth(), 1);
+
+        let mut appearance = FlowState::new(
+            vec![
+                FlowNode::new("frame", 100.0, 100.0)
+                    .node_type("Boundary")
+                    .size(600.0, 400.0),
+                FlowNode::new("card", 580.0, 300.0)
+                    .parent("frame")
+                    .size(160.0, 80.0),
+            ],
+            vec![],
+        );
+        let hidden_style = FrameStyle {
+            padding: 30,
+            title: FrameTitleStyle::Hidden,
+            ..FrameStyle::default()
+        };
+        assert!(appearance.set_frame_appearance(
+            &"frame".into(),
+            Some(0x112233),
+            Some(0x445566),
+            hidden_style,
+        ));
+        assert_eq!(appearance.undo_depth(), 1);
+        let node = appearance.get_node(&"frame".into()).unwrap();
+        assert_eq!(node.fill_color, Some(0x112233));
+        assert_eq!(node.stroke_color, Some(0x445566));
+        assert_eq!(node.frame_style, hidden_style);
+        assert_eq!(node.dimensions(), (670.0, 400.0));
+        assert!(!appearance.set_frame_appearance(
+            &"frame".into(),
+            Some(0x112233),
+            Some(0x445566),
+            hidden_style,
+        ));
+        assert_eq!(appearance.undo_depth(), 1);
+        assert!(appearance.undo());
+        let restored = appearance.get_node(&"frame".into()).unwrap();
+        assert_eq!(restored.fill_color, None);
+        assert_eq!(restored.stroke_color, None);
+        assert_eq!(restored.frame_style, FrameStyle::default());
+        assert_eq!(restored.dimensions(), (600.0, 400.0));
+        assert!(appearance.redo());
+        assert_eq!(
+            appearance.get_node(&"frame".into()).unwrap().fill_color,
+            Some(0x112233)
+        );
+    }
+
+    #[test]
+    fn frame_none_enclosure_uses_custom_padding_header_inset_and_min_size() {
+        let style = FrameStyle {
+            padding: 40,
+            title: FrameTitleStyle::Banner,
+            ..FrameStyle::default()
+        };
+        let frame = FlowNode::new("frame", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(500.0, 300.0)
+            .frame_style(style);
+        let child = FlowNode::new("child", 0.0, 0.0)
+            .parent("frame")
+            .size(100.0, 60.0);
+        let mut state = FlowState::new(vec![frame, child], vec![]);
+        assert!(!state.reflow_frame(&"frame".into(), Some(900.0)));
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (500.0, 300.0)
+        );
+        assert!(state.reflow_frame(&"frame".into(), None));
+        let frame_after = state.get_node(&"frame".into()).unwrap();
+        assert_eq!(frame_after.position, FlowPoint::new(-40.0, -78.0));
+        assert_eq!(frame_after.dimensions(), (640.0, 478.0));
+        assert_eq!(
+            state.get_node(&"child".into()).unwrap().position,
+            FlowPoint::new(0.0, 0.0)
+        );
+        assert!(!state.reflow_frame(&"frame".into(), None));
+        assert_eq!(state.undo_depth(), 0);
+
+        let tiny = FlowNode::new("tiny", 0.0, 0.0)
+            .node_type("Boundary")
+            .size(100.0, 50.0);
+        let tiny_child = FlowNode::new("inner", 10.0, 20.0)
+            .parent("tiny")
+            .size(10.0, 10.0);
+        let mut small = FlowState::new(vec![tiny, tiny_child], vec![]);
+        assert!(small.reflow_frame(&"tiny".into(), None));
+        let tiny_after = small.get_node(&"tiny".into()).unwrap();
+        assert_eq!(tiny_after.position, FlowPoint::new(-14.0, -36.0));
+        assert_eq!(tiny_after.dimensions(), (160.0, 96.0));
+    }
+
+    #[test]
+    fn frame_row_reflow_wraps_unwraps_and_resizes_in_one_undo_step() {
+        let mut state = frame_row_state();
+        let frame_id: NodeId = "frame".into();
+        assert!(state.reflow_frame(&frame_id, None));
+        assert_eq!(
+            state.get_node(&"first".into()).unwrap().position,
+            FlowPoint::new(120.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"second".into()).unwrap().position,
+            FlowPoint::new(280.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (510.0, 142.0)
+        );
+        assert!(!state.reflow_frame(&frame_id, None));
+
+        assert!(state.reflow_frame(&frame_id, Some(360.0)));
+        assert_eq!(
+            state.get_node(&"first".into()).unwrap().position,
+            FlowPoint::new(120.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"second".into()).unwrap().position,
+            FlowPoint::new(280.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(120.0, 232.0)
+        );
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (360.0, 222.0)
+        );
+
+        assert!(state.reflow_frame(&frame_id, Some(600.0)));
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (600.0, 142.0)
+        );
+        assert_eq!(state.undo_depth(), 0);
+
+        assert!(state.reflow_frame(&frame_id, Some(510.0)));
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (510.0, 142.0)
+        );
+        state.begin_gesture();
+        state.resize_state = Some(ResizeState {
+            node_id: frame_id.clone(),
+            origin_position: state.get_node(&frame_id).unwrap().position,
+            origin_mouse: (0.0, 0.0),
+            origin_size: (510.0, 142.0),
+            direction: (1, 0),
+        });
+        assert!(state.update_resize((-150.0, 0.0), false, false));
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (360.0, 222.0)
+        );
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(120.0, 232.0)
+        );
+        assert!(state.update_resize((90.0, 0.0), false, false));
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (600.0, 142.0)
+        );
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert!(state.update_resize((-150.0, 0.0), false, false));
+        state.resize_state = None;
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (510.0, 142.0)
+        );
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&frame_id).unwrap().dimensions(),
+            (360.0, 222.0)
+        );
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(120.0, 232.0)
+        );
+        assert_eq!(state.undo_depth(), 1);
+    }
+
+    #[test]
+    fn frame_column_and_grid_reflow_order_and_constrain_columns() {
+        let column_style = FrameStyle {
+            padding: 16,
+            gap: 8,
+            title: FrameTitleStyle::Hidden,
+            reflow: FrameReflow::Column,
+            ..FrameStyle::default()
+        };
+        let frame = FlowNode::new("frame", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(400.0, 300.0);
+        let a = FlowNode::new("a", 400.0, 120.0)
+            .parent("frame")
+            .size(120.0, 60.0);
+        let b = FlowNode::new("b", 100.0, 180.0)
+            .parent("frame")
+            .size(140.0, 70.0);
+        let c = FlowNode::new("c", 500.0, 300.0)
+            .parent("frame")
+            .size(100.0, 50.0);
+        let mut state = FlowState::new(vec![frame, a, b, c], vec![]);
+        assert!(state.set_frame_style(&"frame".into(), column_style));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().position,
+            FlowPoint::new(116.0, 116.0)
+        );
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().position,
+            FlowPoint::new(116.0, 184.0)
+        );
+        assert_eq!(
+            state.get_node(&"c".into()).unwrap().position,
+            FlowPoint::new(116.0, 262.0)
+        );
+        let frame_after = state.get_node(&"frame".into()).unwrap();
+        assert_eq!(frame_after.dimensions(), (172.0, 228.0));
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().position,
+            FlowPoint::new(100.0, 180.0)
+        );
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().frame_style,
+            FrameStyle::default()
+        );
+
+        let grid_style = FrameStyle {
+            padding: 24,
+            gap: 20,
+            reflow: FrameReflow::Grid,
+            ..FrameStyle::default()
+        };
+        let frame = FlowNode::new("grid", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(900.0, 500.0);
+        let nodes = [
+            FlowNode::new("p2", 500.0, 120.0)
+                .parent("grid")
+                .size(180.0, 80.0),
+            FlowNode::new("p1", 300.0, 110.0)
+                .parent("grid")
+                .size(180.0, 80.0),
+            FlowNode::new("p4", 400.0, 200.0)
+                .parent("grid")
+                .size(180.0, 80.0),
+            FlowNode::new("p3", 200.0, 190.0)
+                .parent("grid")
+                .size(180.0, 80.0),
+        ];
+        let mut state = FlowState::new(std::iter::once(frame).chain(nodes).collect(), vec![]);
+        assert!(state.set_frame_style(&"grid".into(), grid_style));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state.get_node(&"p1".into()).unwrap().position,
+            FlowPoint::new(124.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"p2".into()).unwrap().position,
+            FlowPoint::new(324.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"p3".into()).unwrap().position,
+            FlowPoint::new(124.0, 256.0)
+        );
+        assert_eq!(
+            state.get_node(&"p4".into()).unwrap().position,
+            FlowPoint::new(324.0, 256.0)
+        );
+        assert_eq!(
+            state.get_node(&"grid".into()).unwrap().dimensions(),
+            (428.0, 260.0)
+        );
+
+        assert!(state.reflow_frame(&"grid".into(), Some(800.0)));
+        assert_eq!(
+            state.get_node(&"p3".into()).unwrap().position,
+            FlowPoint::new(524.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"p4".into()).unwrap().position,
+            FlowPoint::new(124.0, 256.0)
+        );
+        assert_eq!(
+            state.get_node(&"grid".into()).unwrap().dimensions(),
+            (800.0, 260.0)
+        );
+        assert!(state.reflow_frame(&"grid".into(), Some(320.0)));
+        assert_eq!(
+            state.get_node(&"p4".into()).unwrap().position,
+            FlowPoint::new(124.0, 456.0)
+        );
+        assert_eq!(
+            state.get_node(&"grid".into()).unwrap().dimensions(),
+            (320.0, 460.0)
+        );
+    }
+
+    #[test]
+    fn frame_reflow_keeps_pinned_and_locked_cards_fixed_and_clears_overlaps() {
+        let style = FrameStyle {
+            padding: 24,
+            gap: 20,
+            reflow: FrameReflow::Row,
+            ..FrameStyle::default()
+        };
+        let frame = FlowNode::new("frame", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(700.0, 400.0)
+            .frame_style(style);
+        let pinned = FlowNode::new("pinned", 124.0, 156.0)
+            .parent("frame")
+            .size(100.0, 200.0)
+            .pinned(true);
+        let locked = FlowNode::new("locked", 500.0, 156.0)
+            .parent("frame")
+            .size(150.0, 70.0)
+            .locked(true);
+        let m2 = FlowNode::new("m2", 330.0, 110.0)
+            .parent("frame")
+            .size(150.0, 70.0);
+        let m1 = FlowNode::new("m1", 350.0, 100.0)
+            .parent("frame")
+            .size(150.0, 70.0);
+        let mut state = FlowState::new(vec![frame, pinned, locked, m2, m1], vec![]);
+        assert!(state.reflow_frame(&"frame".into(), None));
+        assert_eq!(
+            state.get_node(&"pinned".into()).unwrap().position,
+            FlowPoint::new(124.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"locked".into()).unwrap().position,
+            FlowPoint::new(500.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"m2".into()).unwrap().position,
+            FlowPoint::new(234.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"m1".into()).unwrap().position,
+            FlowPoint::new(294.0, 236.0)
+        );
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (574.0, 280.0)
+        );
+        let rects: Vec<(FlowNode, (f32, f32))> = ["pinned", "locked", "m1", "m2"]
+            .into_iter()
+            .map(|id| {
+                let node = state.get_node(&id.into()).unwrap().clone();
+                let dims = node.dimensions();
+                (node, dims)
+            })
+            .collect();
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                let (a, (aw, ah)) = &rects[i];
+                let (b, (bw, bh)) = &rects[j];
+                let overlap = a.position.x < b.position.x + bw
+                    && a.position.x + aw > b.position.x
+                    && a.position.y < b.position.y + bh
+                    && a.position.y + ah > b.position.y;
+                assert!(!overlap, "{} overlaps {} after clearance", a.id, b.id);
+            }
+        }
+    }
+
+    #[test]
+    fn frame_reflow_cascades_nested_boundaries_and_translates_descendants() {
+        let outer = FlowNode::new("outer", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(800.0, 400.0);
+        let inner = FlowNode::new("inner", 150.0, 170.0)
+            .node_type("Boundary")
+            .parent("outer")
+            .size(300.0, 200.0);
+        let leaf1 = FlowNode::new("leaf1", 170.0, 230.0)
+            .parent("inner")
+            .size(120.0, 60.0);
+        let leaf2 = FlowNode::new("leaf2", 170.0, 300.0)
+            .parent("inner")
+            .size(120.0, 60.0);
+        let sibling = FlowNode::new("sibling", 650.0, 170.0)
+            .parent("outer")
+            .size(160.0, 80.0);
+        let mut state = FlowState::new(vec![outer, inner, leaf1, leaf2, sibling], vec![]);
+        let outer_style = FrameStyle {
+            padding: 24,
+            gap: 20,
+            reflow: FrameReflow::Row,
+            ..FrameStyle::default()
+        };
+        assert!(state.set_frame_style(&"outer".into(), outer_style));
+        assert_eq!(
+            state.get_node(&"inner".into()).unwrap().position,
+            FlowPoint::new(124.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"leaf1".into()).unwrap().position,
+            FlowPoint::new(144.0, 216.0)
+        );
+        assert_eq!(
+            state.get_node(&"leaf2".into()).unwrap().position,
+            FlowPoint::new(144.0, 286.0)
+        );
+        assert_eq!(
+            state.get_node(&"sibling".into()).unwrap().position,
+            FlowPoint::new(444.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"outer".into()).unwrap().dimensions(),
+            (528.0, 280.0)
+        );
+
+        let inner_style = FrameStyle {
+            padding: 16,
+            gap: 8,
+            title: FrameTitleStyle::Hidden,
+            reflow: FrameReflow::Column,
+            ..FrameStyle::default()
+        };
+        assert!(state.set_frame_style(&"inner".into(), inner_style));
+        assert_eq!(state.undo_depth(), 2);
+        assert_eq!(
+            state.get_node(&"inner".into()).unwrap().dimensions(),
+            (160.0, 160.0)
+        );
+        assert_eq!(
+            state.get_node(&"leaf1".into()).unwrap().position,
+            FlowPoint::new(140.0, 172.0)
+        );
+        assert_eq!(
+            state.get_node(&"leaf2".into()).unwrap().position,
+            FlowPoint::new(140.0, 240.0)
+        );
+        assert_eq!(
+            state.get_node(&"sibling".into()).unwrap().position,
+            FlowPoint::new(304.0, 156.0)
+        );
+        let outer_after = state.get_node(&"outer".into()).unwrap();
+        assert_eq!(outer_after.dimensions(), (388.0, 240.0));
+
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"inner".into()).unwrap().frame_style,
+            FrameStyle::default()
+        );
+        assert_eq!(
+            state.get_node(&"inner".into()).unwrap().dimensions(),
+            (300.0, 200.0)
+        );
+        assert_eq!(
+            state.get_node(&"leaf1".into()).unwrap().position,
+            FlowPoint::new(144.0, 216.0)
+        );
+        assert_eq!(
+            state.get_node(&"sibling".into()).unwrap().position,
+            FlowPoint::new(444.0, 156.0)
+        );
+        assert_eq!(
+            state.get_node(&"outer".into()).unwrap().dimensions(),
+            (528.0, 280.0)
+        );
+    }
+
+    #[test]
+    fn frame_reflow_translates_hidden_descendants_of_collapsed_boundaries() {
+        let style = FrameStyle {
+            padding: 20,
+            gap: 10,
+            reflow: FrameReflow::Row,
+            ..FrameStyle::default()
+        };
+        let frame = FlowNode::new("frame", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(800.0, 400.0)
+            .frame_style(style);
+        let card = FlowNode::new("card", 600.0, 100.0)
+            .parent("frame")
+            .size(140.0, 70.0);
+        let sub = FlowNode::new("sub", 500.0, 200.0)
+            .node_type("Boundary")
+            .parent("frame")
+            .size(300.0, 200.0);
+        let leaf = FlowNode::new("leaf", 520.0, 210.0)
+            .parent("sub")
+            .size(100.0, 50.0);
+        let mut state = FlowState::new(vec![frame, card, sub, leaf], vec![]);
+        assert!(state.set_boundary_collapsed("sub", true));
+        let old_sub = state.get_node(&"sub".into()).unwrap().position;
+        let old_leaf = state.get_node(&"leaf".into()).unwrap().position;
+        assert!(state.get_node(&"leaf".into()).unwrap().hidden);
+        assert!(state.reflow_frame(&"frame".into(), None));
+        let new_sub = state.get_node(&"sub".into()).unwrap().position;
+        let new_leaf = state.get_node(&"leaf".into()).unwrap().position;
+        let delta = FlowPoint::new(new_sub.x - old_sub.x, new_sub.y - old_sub.y);
+        assert!(delta.x != 0.0 || delta.y != 0.0);
+        assert_eq!(
+            new_leaf,
+            FlowPoint::new(old_leaf.x + delta.x, old_leaf.y + delta.y)
+        );
+        assert!(state.get_node(&"leaf".into()).unwrap().hidden);
+        assert_eq!(
+            state.get_node(&"sub".into()).unwrap().position,
+            FlowPoint::new(270.0, 152.0)
+        );
+    }
+
+    #[test]
+    fn dragging_a_card_inside_a_reflow_frame_reorders_on_release_in_one_undo() {
+        let mut state = frame_row_state();
+        assert!(state.reflow_frame(&"frame".into(), None));
+        state.snap_helper_lines = false;
+        state.snap_to_grid = false;
+        let mouse = {
+            let pos = state.get_node(&"third".into()).unwrap().position;
+            state.viewport.flow_to_screen(pos)
+        };
+        state.start_node_drag(&"third".into(), false, mouse);
+        assert!(state.update_node_drag((mouse.0 - 380.0, mouse.1), false));
+        assert_eq!(state.get_node(&"third".into()).unwrap().position.x, 60.0);
+        state.end_gesture();
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(120.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"first".into()).unwrap().position,
+            FlowPoint::new(280.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"second".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (510.0, 142.0)
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"first".into()).unwrap().position,
+            FlowPoint::new(120.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"second".into()).unwrap().position,
+            FlowPoint::new(280.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&"third".into()).unwrap().position,
+            FlowPoint::new(120.0, 152.0)
+        );
+    }
+
+    #[test]
+    fn reparenting_and_deleting_inside_a_reflow_frame_reflows_in_one_undo() {
+        let style = FrameStyle {
+            padding: 20,
+            gap: 10,
+            reflow: FrameReflow::Row,
+            ..FrameStyle::default()
+        };
+        let frame = FlowNode::new("frame", 100.0, 100.0)
+            .node_type("Boundary")
+            .size(600.0, 400.0)
+            .frame_style(style);
+        let a = FlowNode::new("a", 300.0, 100.0)
+            .parent("frame")
+            .size(150.0, 70.0);
+        let b = FlowNode::new("b", 400.0, 100.0)
+            .parent("frame")
+            .size(150.0, 70.0);
+        let d = FlowNode::new("d", 700.0, 300.0).size(150.0, 70.0);
+        let mut state = FlowState::new(vec![frame, a, b, d], vec![]);
+        assert!(state.reflow_frame(&"frame".into(), None));
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (350.0, 142.0)
+        );
+        assert_eq!(
+            state.get_node(&"a".into()).unwrap().position,
+            FlowPoint::new(120.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().position,
+            FlowPoint::new(280.0, 152.0)
+        );
+
+        assert!(state.reparent_node("d", Some("frame")));
+        assert_eq!(state.undo_depth(), 1);
+        assert_eq!(
+            state.get_node(&"d".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (510.0, 142.0)
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"d".into()).unwrap().position,
+            FlowPoint::new(700.0, 300.0)
+        );
+        assert_eq!(state.get_node(&"d".into()).unwrap().parent_id, None);
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (350.0, 142.0)
+        );
+        assert!(state.redo());
+        assert_eq!(
+            state.get_node(&"d".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+
+        assert!(state.delete_node(&"b".into()));
+        assert_eq!(state.undo_depth(), 2);
+        assert_eq!(
+            state.get_node(&"d".into()).unwrap().position,
+            FlowPoint::new(280.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (350.0, 142.0)
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"b".into()).unwrap().position,
+            FlowPoint::new(280.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"d".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (510.0, 142.0)
+        );
+
+        assert!(!state.delete_selected());
+        state.get_node_mut(&"d".into()).unwrap().selected = true;
+        assert!(state.delete_selected());
+        assert_eq!(state.undo_depth(), 2);
+        assert_eq!(
+            state.get_node(&"frame".into()).unwrap().dimensions(),
+            (350.0, 142.0)
+        );
+        assert!(state.undo());
+        assert_eq!(
+            state.get_node(&"d".into()).unwrap().position,
+            FlowPoint::new(440.0, 152.0)
+        );
+        assert_eq!(
+            state.get_node(&"d".into()).unwrap().parent_id,
+            Some("frame".into())
+        );
+    }
+
+    #[test]
+    fn reflow_frame_rejects_ineligible_targets_without_history() {
+        let mut state = FlowState::new(
+            vec![
+                FlowNode::new("plain", 0.0, 0.0).size(100.0, 50.0),
+                FlowNode::new("frame", 0.0, 0.0)
+                    .node_type("Boundary")
+                    .size(300.0, 200.0),
+            ],
+            vec![],
+        );
+        assert!(!state.reflow_frame(&"missing".into(), None));
+        assert!(!state.reflow_frame(&"plain".into(), None));
+        assert!(!state.reflow_frame(&"frame".into(), Some(400.0)));
+        state.get_node_mut(&"frame".into()).unwrap().locked = true;
+        assert!(!state.reflow_frame(&"frame".into(), None));
+        state.get_node_mut(&"frame".into()).unwrap().locked = false;
+        state.get_node_mut(&"frame".into()).unwrap().hidden = true;
+        assert!(!state.reflow_frame(&"frame".into(), None));
+        state.get_node_mut(&"frame".into()).unwrap().hidden = false;
+        state.get_node_mut(&"frame".into()).unwrap().user_hidden = true;
+        assert!(!state.reflow_frame(&"frame".into(), None));
+        state.get_node_mut(&"frame".into()).unwrap().user_hidden = false;
+        assert!(state.set_boundary_collapsed("frame", true));
+        assert!(!state.reflow_frame(&"frame".into(), None));
+        assert_eq!(state.undo_depth(), 0);
+    }
 }
 
 /// Resolved handle position in screen coordinates, stored after layout.
@@ -2604,6 +3412,18 @@ pub struct ResolvedHandle {
 
 /// Key for looking up a handle: (node_id, handle_id).
 pub type HandleKey = (NodeId, Option<SharedString>);
+
+/// Snapshot of a direct child used while computing a frame reflow.
+struct FrameReflowChild {
+    id: NodeId,
+    orig_x: f32,
+    orig_y: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    fixed: bool,
+}
 
 /// A snapshot of the graph state for undo/redo.
 #[derive(Clone)]
@@ -3012,6 +3832,12 @@ impl FlowState {
         {
             return false;
         }
+        let mut affected_parents: Vec<NodeId> = removed
+            .iter()
+            .filter_map(|id| self.get_node(id).and_then(|node| node.parent_id.clone()))
+            .collect();
+        let mut seen_parents: HashSet<NodeId> = HashSet::new();
+        affected_parents.retain(|parent_id| seen_parents.insert(parent_id.clone()));
         self.push_undo();
         self.edges.retain(|edge| {
             !removed.contains(&edge.source)
@@ -3021,6 +3847,7 @@ impl FlowState {
         for id in &removed {
             self.remove_node_topology(id);
         }
+        self.reflow_affected_parents(&affected_parents);
         self.clear_interactions();
         self.rebuild_lookup();
         true
@@ -3035,8 +3862,12 @@ impl FlowState {
         {
             return false;
         }
+        let parent_id = self.get_node(id).and_then(|node| node.parent_id.clone());
         self.push_undo();
         self.remove_node_topology(id);
+        if let Some(parent_id) = parent_id {
+            self.reflow_affected_parents(std::slice::from_ref(&parent_id));
+        }
         self.clear_interactions();
         true
     }
@@ -3172,7 +4003,58 @@ impl FlowState {
         }
     }
 
+    pub(crate) fn reflow_dragged_parents(&mut self, origins: &[(NodeId, FlowPoint)]) -> bool {
+        if origins.is_empty() {
+            return false;
+        }
+        let moved = origins.iter().any(|(id, origin)| {
+            self.get_node(id).is_some_and(|node| {
+                (node.position.x - origin.x).abs() > 0.01
+                    || (node.position.y - origin.y).abs() > 0.01
+            })
+        });
+        if !moved {
+            return false;
+        }
+        let dragged: HashSet<NodeId> = origins.iter().map(|(id, _)| id.clone()).collect();
+        let mut parents: Vec<NodeId> = Vec::new();
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        for (id, _) in origins {
+            let Some(parent_id) = self.get_node(id).and_then(|node| node.parent_id.clone()) else {
+                continue;
+            };
+            if dragged.contains(&parent_id) || !seen.insert(parent_id.clone()) {
+                continue;
+            }
+            let Some(parent) = self.get_node(&parent_id) else {
+                continue;
+            };
+            if parent.node_type.as_deref() != Some("Boundary")
+                || parent.collapsed
+                || parent.hidden
+                || parent.user_hidden
+                || parent.locked
+                || parent.frame_style.reflow == FrameReflow::None
+            {
+                continue;
+            }
+            parents.push(parent_id);
+        }
+        let mut changed = false;
+        for parent_id in parents {
+            changed |= self.reflow_frame(&parent_id, None);
+        }
+        changed
+    }
+
     pub(crate) fn end_gesture(&mut self) {
+        if let Some(origins) = self
+            .drag_state
+            .as_ref()
+            .map(|drag| drag.node_origins.clone())
+        {
+            self.reflow_dragged_parents(&origins);
+        }
         if let Some(snapshot) = self.gesture_snapshot.take() {
             let changed = snapshot.nodes.len() != self.nodes.len()
                 || snapshot.edges.len() != self.edges.len()
@@ -3244,6 +4126,8 @@ impl FlowState {
         if node.collapsed || node.locked {
             return false;
         }
+        let reflow_frame = node.node_type.as_deref() == Some("Boundary")
+            && node.frame_style.reflow != FrameReflow::None;
         let (sx, sy) = drag.direction;
         let (w, h) = drag.origin_size;
         let p = drag.origin_position;
@@ -3329,12 +4213,22 @@ impl FlowState {
         self.helper_lines = guides;
         if changed {
             self.record_gesture_change();
-            let node = self.get_node_mut(&id).unwrap();
-            node.position = pos;
-            node.width = Some(width);
-            node.height = Some(height);
-            node.measured_width = Some(gpui::px(width));
-            node.measured_height = Some(gpui::px(height));
+            {
+                let node = self.get_node_mut(&id).unwrap();
+                node.position = pos;
+                node.width = Some(width);
+                node.height = Some(height);
+                node.measured_width = Some(gpui::px(width));
+                node.measured_height = Some(gpui::px(height));
+            }
+            if reflow_frame {
+                let min_height = if sx == 0 && sy != 0 {
+                    Some(height)
+                } else {
+                    None
+                };
+                self.reflow_frame_sized(&id, Some(width), min_height);
+            }
         }
         true
     }
@@ -4514,9 +5408,11 @@ impl FlowState {
             return false;
         }
         self.push_undo();
-        frame.position = FlowPoint::new(x - 24., y - 44.);
-        frame.width = Some(right - x + 48.);
-        frame.height = Some(bottom - y + 68.);
+        let pad = f32::from(frame.frame_style.padding);
+        let top = frame.frame_style.top_inset();
+        frame.position = FlowPoint::new(x - pad, y - top);
+        frame.width = Some(right - x + 2.0 * pad);
+        frame.height = Some(bottom - y + top + pad);
         frame.parent_id = parent;
         frame.z_index = z.saturating_sub(1);
         frame.selected = true;
@@ -5567,6 +6463,443 @@ impl FlowState {
         depth
     }
 
+    /// Deterministically lay out direct children inside a boundary frame and
+    /// resize the frame to enclose them, without recording undo history.
+    /// Returns true when any node moved or resized.
+    pub fn reflow_frame(&mut self, frame_id: &NodeId, constrain_width: Option<f32>) -> bool {
+        self.reflow_frame_inner(frame_id, constrain_width, None, 0)
+    }
+
+    /// Like [`Self::reflow_frame`], optionally preserving an explicit minimum height
+    /// (used while vertically resizing a reflowing frame).
+    pub fn reflow_frame_sized(
+        &mut self,
+        frame_id: &NodeId,
+        constrain_width: Option<f32>,
+        min_height: Option<f32>,
+    ) -> bool {
+        self.reflow_frame_inner(frame_id, constrain_width, min_height, 0)
+    }
+
+    fn collect_frame_descendants(&self, root_id: &NodeId) -> Vec<NodeId> {
+        let mut descendants = Vec::new();
+        let mut frontier = vec![root_id.clone()];
+        let mut seen: HashSet<NodeId> = HashSet::new();
+        seen.insert(root_id.clone());
+        while let Some(parent_id) = frontier.pop() {
+            for node in &self.nodes {
+                if node.parent_id.as_ref() == Some(&parent_id) && seen.insert(node.id.clone()) {
+                    descendants.push(node.id.clone());
+                    frontier.push(node.id.clone());
+                }
+            }
+        }
+        descendants
+    }
+
+    fn reflow_affected_parents(&mut self, parents: &[NodeId]) {
+        for parent_id in parents {
+            let eligible = self.get_node(parent_id).is_some_and(|node| {
+                node.node_type.as_deref() == Some("Boundary")
+                    && !node.collapsed
+                    && !node.hidden
+                    && !node.user_hidden
+                    && !node.locked
+                    && node.frame_style.reflow != FrameReflow::None
+            });
+            if eligible {
+                self.reflow_frame(parent_id, None);
+            }
+        }
+    }
+
+    fn reflow_frame_inner(
+        &mut self,
+        frame_id: &NodeId,
+        constrain_width: Option<f32>,
+        min_height: Option<f32>,
+        depth: usize,
+    ) -> bool {
+        if depth >= 32 {
+            return false;
+        }
+        let Some(frame) = self.get_node(frame_id).cloned() else {
+            return false;
+        };
+        if frame.node_type.as_deref() != Some("Boundary")
+            || frame.collapsed
+            || frame.hidden
+            || frame.user_hidden
+            || frame.locked
+        {
+            return false;
+        }
+        let style = frame.frame_style;
+        let pad = f32::from(style.padding);
+        let top = style.top_inset();
+        let mut children: Vec<FrameReflowChild> = Vec::new();
+        for node in &self.nodes {
+            if node.parent_id.as_ref() != Some(frame_id) {
+                continue;
+            }
+            if node.hidden || node.user_hidden || !node.stroke_points.is_empty() {
+                continue;
+            }
+            let (w, h) = if node.collapsed && node.node_type.as_deref() == Some("Boundary") {
+                (COLLAPSED_BOUNDARY_WIDTH, COLLAPSED_BOUNDARY_HEIGHT)
+            } else {
+                node.dimensions_or(180.0, 80.0)
+            };
+            children.push(FrameReflowChild {
+                id: node.id.clone(),
+                orig_x: node.position.x,
+                orig_y: node.position.y,
+                x: node.position.x,
+                y: node.position.y,
+                w,
+                h,
+                fixed: node.pinned || node.locked || !node.draggable,
+            });
+        }
+        let (fx, fy) = (frame.position.x, frame.position.y);
+        let (fw, fh) = frame.dimensions_or(320.0, 220.0);
+
+        if style.reflow == FrameReflow::None {
+            if constrain_width.is_some() || children.is_empty() {
+                return false;
+            }
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for child in &children {
+                min_x = min_x.min(child.x);
+                min_y = min_y.min(child.y);
+                max_x = max_x.max(child.x + child.w);
+                max_y = max_y.max(child.y + child.h);
+            }
+            let req_left = min_x - pad;
+            let req_top = min_y - top;
+            let req_right = max_x + pad;
+            let req_bottom = max_y + pad;
+            let new_left = fx.min(req_left);
+            let new_top = fy.min(req_top);
+            let new_right = (fx + fw).max(req_right);
+            let new_bottom = (fy + fh).max(req_bottom);
+            let new_w = (new_right - new_left).max(MIN_FRAME_WIDTH);
+            let new_h = (new_bottom - new_top).max(MIN_FRAME_HEIGHT);
+            let moved = (new_left - fx).abs() > 0.5 || (new_top - fy).abs() > 0.5;
+            let resized = (new_w - fw).abs() > 0.5 || (new_h - fh).abs() > 0.5;
+            if !moved && !resized {
+                return false;
+            }
+            let parent_id = frame.parent_id.clone();
+            if let Some(node) = self.get_node_mut(frame_id) {
+                node.position = FlowPoint::new(new_left, new_top);
+                node.width = Some(new_w);
+                node.height = Some(new_h);
+                node.measured_width = None;
+                node.measured_height = None;
+            }
+            if let Some(parent_id) = parent_id {
+                let _ = self.reflow_frame_inner(&parent_id, None, None, depth + 1);
+            }
+            return true;
+        }
+
+        let mut fixed: Vec<FrameReflowChild> = Vec::new();
+        let mut movable: Vec<FrameReflowChild> = Vec::new();
+        for child in children {
+            if child.fixed {
+                fixed.push(child);
+            } else {
+                movable.push(child);
+            }
+        }
+        match style.reflow {
+            FrameReflow::Row => movable.sort_by(|a, b| {
+                ((a.y / 28.0).round() as i32)
+                    .cmp(&((b.y / 28.0).round() as i32))
+                    .then_with(|| a.x.total_cmp(&b.x))
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+            }),
+            FrameReflow::Column => movable.sort_by(|a, b| {
+                a.y.total_cmp(&b.y)
+                    .then_with(|| a.x.total_cmp(&b.x))
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+            }),
+            FrameReflow::Grid => movable.sort_by(|a, b| {
+                ((a.y / 40.0).round() as i32)
+                    .cmp(&((b.y / 40.0).round() as i32))
+                    .then_with(|| a.x.total_cmp(&b.x))
+                    .then_with(|| a.id.as_str().cmp(b.id.as_str()))
+            }),
+            FrameReflow::None => {}
+        }
+        let gap = f32::from(style.gap);
+        if !movable.is_empty() {
+            let mut targets: Vec<(f32, f32)> = Vec::with_capacity(movable.len());
+            match style.reflow {
+                FrameReflow::Row => {
+                    let avail_w = match constrain_width {
+                        Some(w) => (w - 2.0 * pad).max(120.0),
+                        None => (fw - 2.0 * pad).max(960.0),
+                    };
+                    let mut cx = fx + pad;
+                    let mut cy = fy + top;
+                    let mut row_h = 0.0_f32;
+                    let mut row_has_items = false;
+                    for item in &movable {
+                        if row_has_items && cx + item.w > fx + pad + avail_w + 0.5 {
+                            cx = fx + pad;
+                            cy += row_h + gap;
+                            row_h = 0.0;
+                        }
+                        targets.push((cx, cy));
+                        cx += item.w + gap;
+                        row_h = row_h.max(item.h);
+                        row_has_items = true;
+                    }
+                }
+                FrameReflow::Column => {
+                    let mut y = fy + top;
+                    for item in &movable {
+                        targets.push((fx + pad, y));
+                        y += item.h + gap;
+                    }
+                }
+                FrameReflow::Grid => {
+                    let max_w = movable.iter().map(|c| c.w).fold(120.0_f32, f32::max);
+                    let cols = match constrain_width {
+                        Some(w) => (((w - 2.0 * pad).max(120.0) + gap) / (max_w + gap))
+                            .floor()
+                            .max(1.0) as usize,
+                        None => (movable.len() as f32).sqrt().ceil() as usize,
+                    }
+                    .clamp(1, movable.len().max(1));
+                    let mut col_w = vec![0.0_f32; cols];
+                    for (index, item) in movable.iter().enumerate() {
+                        let col = index % cols;
+                        col_w[col] = col_w[col].max(item.w);
+                    }
+                    let rows = movable.len().div_ceil(cols);
+                    let mut row_h = vec![0.0_f32; rows];
+                    for (index, item) in movable.iter().enumerate() {
+                        let row = index / cols;
+                        row_h[row] = row_h[row].max(item.h);
+                    }
+                    for index in 0..movable.len() {
+                        let col = index % cols;
+                        let row = index / cols;
+                        let x = fx + pad + col_w[..col].iter().sum::<f32>() + col as f32 * gap;
+                        let y = fy + top + row_h[..row].iter().sum::<f32>() + row as f32 * gap;
+                        targets.push((x, y));
+                    }
+                }
+                FrameReflow::None => {}
+            }
+            for (item, (x, y)) in movable.iter_mut().zip(targets) {
+                item.x = x;
+                item.y = y;
+            }
+        }
+        if !fixed.is_empty() && !movable.is_empty() {
+            let inflate = gap * 0.5;
+            for _ in 0..16 {
+                let mut nudged = false;
+                for item in &mut movable {
+                    for anchor in &fixed {
+                        let left = anchor.x - inflate;
+                        let top_y = anchor.y - inflate;
+                        let right = anchor.x + anchor.w + inflate;
+                        let bottom = anchor.y + anchor.h + inflate;
+                        if item.x < right
+                            && item.x + item.w > left
+                            && item.y < bottom
+                            && item.y + item.h > top_y
+                        {
+                            let shift_x = right - item.x;
+                            let shift_y = bottom - item.y;
+                            if shift_x <= shift_y {
+                                item.x = right.max(fx + pad);
+                            } else {
+                                item.y = bottom.max(fy + top);
+                            }
+                            nudged = true;
+                        }
+                    }
+                }
+                for i in 0..movable.len() {
+                    for j in 0..i {
+                        let (left, top_y, right, bottom) = {
+                            let other = &movable[j];
+                            (
+                                other.x - inflate,
+                                other.y - inflate,
+                                other.x + other.w + inflate,
+                                other.y + other.h + inflate,
+                            )
+                        };
+                        let item = &mut movable[i];
+                        if item.x < right
+                            && item.x + item.w > left
+                            && item.y < bottom
+                            && item.y + item.h > top_y
+                        {
+                            let shift_x = right - item.x;
+                            let shift_y = bottom - item.y;
+                            if shift_x <= shift_y {
+                                item.x = right.max(fx + pad);
+                            } else {
+                                item.y = bottom.max(fy + top);
+                            }
+                            nudged = true;
+                        }
+                    }
+                }
+                if !nudged {
+                    break;
+                }
+            }
+        }
+        let mut changed = false;
+        for item in &movable {
+            let dx = item.x - item.orig_x;
+            let dy = item.y - item.orig_y;
+            if dx == 0.0 && dy == 0.0 {
+                continue;
+            }
+            let Some(node) = self.get_node_mut(&item.id) else {
+                continue;
+            };
+            node.position = FlowPoint::new(item.x, item.y);
+            changed = true;
+            let descendants = self.collect_frame_descendants(&item.id);
+            for descendant_id in descendants {
+                if let Some(descendant) = self.get_node_mut(&descendant_id) {
+                    descendant.position.x += dx;
+                    descendant.position.y += dy;
+                }
+            }
+        }
+        let has_children = !fixed.is_empty() || !movable.is_empty();
+        let (new_fx, new_fy, final_w, final_h) = if has_children {
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for item in fixed.iter().chain(movable.iter()) {
+                max_x = max_x.max(item.x + item.w);
+                max_y = max_y.max(item.y + item.h);
+            }
+            let mut new_fx = fx;
+            let mut new_fy = fy;
+            for item in &fixed {
+                new_fx = new_fx.min(item.x - pad);
+                new_fy = new_fy.min(item.y - top);
+            }
+            let req_w = ((max_x - new_fx) + pad).max(MIN_FRAME_WIDTH);
+            let req_h = ((max_y - new_fy) + pad).max(MIN_FRAME_HEIGHT);
+            let final_w = constrain_width.map_or(req_w, |target_w| target_w.max(req_w));
+            let final_h = match min_height {
+                Some(min_h) => req_h.max(min_h).max(MIN_FRAME_HEIGHT),
+                None => req_h,
+            };
+            (new_fx, new_fy, final_w, final_h)
+        } else {
+            let final_w = match constrain_width {
+                Some(target_w) => target_w.max(MIN_FRAME_WIDTH),
+                None => fw.max(MIN_FRAME_WIDTH),
+            };
+            let final_h = match min_height {
+                Some(min_h) => fh.max(min_h).max(MIN_FRAME_HEIGHT),
+                None => fh.max(MIN_FRAME_HEIGHT),
+            };
+            (fx, fy, final_w, final_h)
+        };
+        let frame_pos_changed = (new_fx - fx).abs() > 0.01 || (new_fy - fy).abs() > 0.01;
+        let frame_size_changed = (final_w - fw).abs() > 0.01 || (final_h - fh).abs() > 0.01;
+        let frame_changed = frame_pos_changed || frame_size_changed;
+        if let Some(node) = self.get_node_mut(frame_id) {
+            node.position = FlowPoint::new(new_fx, new_fy);
+            node.width = Some(final_w);
+            node.height = Some(final_h);
+            node.measured_width = None;
+            node.measured_height = None;
+        }
+        if frame_changed {
+            changed = true;
+        }
+        if frame_changed && let Some(parent_id) = frame.parent_id.clone() {
+            let _ = self.reflow_frame_inner(&parent_id, None, None, depth + 1);
+        }
+        changed
+    }
+
+    /// Update a boundary frame's style as one undoable edit and reflow its children.
+    pub fn set_frame_style(&mut self, id: &NodeId, style: FrameStyle) -> bool {
+        if !self.interactive || !style.is_valid() {
+            return false;
+        }
+        let Some(node) = self.get_node(id) else {
+            return false;
+        };
+        if node.node_type.as_deref() != Some("Boundary")
+            || node.locked
+            || node.hidden
+            || node.user_hidden
+        {
+            return false;
+        }
+        if node.frame_style == style && style.reflow == FrameReflow::None {
+            return false;
+        }
+        self.push_undo();
+        if let Some(node) = self.get_node_mut(id) {
+            node.frame_style = style;
+        }
+        self.reflow_frame(id, None);
+        self.sync_boundary_collapse();
+        true
+    }
+
+    /// Update a boundary frame's colors and style as one undoable edit.
+    pub fn set_frame_appearance(
+        &mut self,
+        id: &NodeId,
+        fill_color: Option<u32>,
+        stroke_color: Option<u32>,
+        style: FrameStyle,
+    ) -> bool {
+        if !self.interactive || !style.is_valid() {
+            return false;
+        }
+        let Some(node) = self.get_node(id) else {
+            return false;
+        };
+        if node.node_type.as_deref() != Some("Boundary")
+            || node.locked
+            || node.hidden
+            || node.user_hidden
+        {
+            return false;
+        }
+        if node.frame_style == style
+            && node.fill_color == fill_color
+            && node.stroke_color == stroke_color
+            && style.reflow == FrameReflow::None
+        {
+            return false;
+        }
+        self.push_undo();
+        if let Some(node) = self.get_node_mut(id) {
+            node.fill_color = fill_color;
+            node.stroke_color = stroke_color;
+            node.frame_style = style;
+        }
+        self.reflow_frame(id, None);
+        self.sync_boundary_collapse();
+        true
+    }
+
     /// Move a node into or out of a Boundary container. Returns true on change.
     pub fn reparent_node(&mut self, node_id: &str, new_parent: Option<&str>) -> bool {
         if !self.interactive {
@@ -5596,8 +6929,10 @@ impl FlowState {
                 return false;
             }
         }
+        let old_parent = self.nodes[index].parent_id.clone();
+        let new_parent_id: Option<NodeId> = new_parent.map(Into::into);
         self.push_undo();
-        self.nodes[index].parent_id = new_parent.map(Into::into);
+        self.nodes[index].parent_id = new_parent_id.clone();
         if let Some(parent_id) = new_parent {
             let parent_index = self
                 .node_index(&parent_id.into())
@@ -5629,29 +6964,18 @@ impl FlowState {
                     cursor = self.nodes[ancestor_index].parent_id.clone();
                 }
             }
-            let parent = &self.nodes[parent_index];
-            if !parent.collapsed {
-                let (px, py) = (parent.position.x, parent.position.y);
-                let (pw, ph) = parent.dimensions();
-                let child = &self.nodes[index];
-                let (cw, ch) = child.dimensions();
-                let desired_left = px.min(child.position.x - 24.0);
-                let desired_top = py.min(child.position.y - 48.0);
-                let desired_right = (px + pw).max(child.position.x + cw + 24.0);
-                let desired_bottom = (py + ph).max(child.position.y + ch + 24.0);
-                if desired_left != px
-                    || desired_top != py
-                    || desired_right != px + pw
-                    || desired_bottom != py + ph
-                {
-                    let parent = &mut self.nodes[parent_index];
-                    parent.position = FlowPoint::new(desired_left, desired_top);
-                    parent.width = Some((desired_right - desired_left).max(0.0));
-                    parent.height = Some((desired_bottom - desired_top).max(0.0));
-                    parent.measured_width = None;
-                    parent.measured_height = None;
-                }
-            }
+        }
+        if let Some(parent_id) = &new_parent_id {
+            self.reflow_frame(parent_id, None);
+        }
+        if let Some(old_parent) = old_parent
+            && new_parent_id.as_ref() != Some(&old_parent)
+            && self.get_node(&old_parent).is_some_and(|node| {
+                node.node_type.as_deref() == Some("Boundary")
+                    && node.frame_style.reflow != FrameReflow::None
+            })
+        {
+            self.reflow_frame(&old_parent, None);
         }
         self.sync_boundary_collapse();
         true
@@ -6086,6 +7410,7 @@ impl FlowState {
         if !self.interactive || !node.deletable {
             return false;
         }
+        let parent_id = node.parent_id.clone();
 
         self.push_undo();
 
@@ -6103,6 +7428,9 @@ impl FlowState {
             .collect();
 
         self.remove_node_topology(node_id);
+        if let Some(parent_id) = parent_id {
+            self.reflow_affected_parents(std::slice::from_ref(&parent_id));
+        }
         self.clear_interactions();
 
         for (src, src_h, color) in &incoming_sources {

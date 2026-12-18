@@ -12,6 +12,23 @@ pub const COLLAPSED_BOUNDARY_WIDTH: f32 = 224.0;
 /// Compact height of a collapsed boundary container in flow pixels.
 pub const COLLAPSED_BOUNDARY_HEIGHT: f32 = 84.0;
 
+/// Default inner padding of a boundary frame in flow pixels.
+pub const DEFAULT_FRAME_PADDING: u16 = 24;
+/// Maximum accepted inner padding of a boundary frame in flow pixels.
+pub const MAX_FRAME_PADDING: u16 = 96;
+/// Default gap between reflowed items inside a boundary frame in flow pixels.
+pub const DEFAULT_FRAME_GAP: u16 = 40;
+/// Minimum accepted gap between reflowed items inside a boundary frame.
+pub const MIN_FRAME_GAP: u16 = 4;
+/// Maximum accepted gap between reflowed items inside a boundary frame.
+pub const MAX_FRAME_GAP: u16 = 96;
+/// Height of a boundary frame title header in flow pixels.
+pub const FRAME_HEADER_HEIGHT: f32 = 36.0;
+/// Minimum width of a boundary frame in flow pixels.
+pub const MIN_FRAME_WIDTH: f32 = 160.0;
+/// Minimum height of a boundary frame in flow pixels.
+pub const MIN_FRAME_HEIGHT: f32 = 96.0;
+
 /// Unique identifier for a node.
 pub type NodeId = SharedString;
 
@@ -327,6 +344,83 @@ impl ShapeStyle {
     }
 }
 
+/// Presentation style for a boundary frame's title.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameTitleStyle {
+    #[default]
+    Inline,
+    Banner,
+    Pill,
+    Hidden,
+}
+
+/// Background treatment for a boundary frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameBackground {
+    #[default]
+    Tinted,
+    Solid,
+    None,
+}
+
+/// Automatic arrangement of direct children inside a boundary frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameReflow {
+    #[default]
+    None,
+    Row,
+    Column,
+    Grid,
+}
+
+/// Persistent layout and appearance options for a boundary frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FrameStyle {
+    pub padding: u16,
+    pub gap: u16,
+    pub title: FrameTitleStyle,
+    pub background: FrameBackground,
+    pub reflow: FrameReflow,
+}
+
+impl Default for FrameStyle {
+    fn default() -> Self {
+        Self {
+            padding: DEFAULT_FRAME_PADDING,
+            gap: DEFAULT_FRAME_GAP,
+            title: FrameTitleStyle::Inline,
+            background: FrameBackground::Tinted,
+            reflow: FrameReflow::None,
+        }
+    }
+}
+
+impl FrameStyle {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.padding <= MAX_FRAME_PADDING && (MIN_FRAME_GAP..=MAX_FRAME_GAP).contains(&self.gap)
+    }
+
+    pub fn header_clearance(&self) -> f32 {
+        match self.title {
+            FrameTitleStyle::Hidden => 0.0,
+            FrameTitleStyle::Banner => 38.0,
+            FrameTitleStyle::Inline | FrameTitleStyle::Pill => 32.0,
+        }
+    }
+
+    pub fn top_inset(&self) -> f32 {
+        self.header_clearance() + f32::from(self.padding)
+    }
+}
+
 /// Relative placement relationship enforced between two nodes during layout runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -482,6 +576,9 @@ pub struct FlowNode {
     /// Appearance used by accent card renderers, in logical screen pixels.
     #[serde(default, skip_serializing_if = "crate::CardStyle::is_default")]
     pub card_style: crate::CardStyle,
+    /// Padding, title, background, and optional reflow behavior for a boundary frame.
+    #[serde(default, skip_serializing_if = "FrameStyle::is_default")]
+    pub frame_style: FrameStyle,
     /// Whether this boundary container is collapsed to a compact proxy card.
     #[serde(default, skip_serializing_if = "is_false")]
     pub collapsed: bool,
@@ -618,6 +715,7 @@ impl FlowNode {
             shape_style: ShapeStyle::default(),
             sketch: false,
             card_style: Default::default(),
+            frame_style: FrameStyle::default(),
             collapsed: false,
             user_hidden: false,
             locked: false,
@@ -643,6 +741,11 @@ impl FlowNode {
 
     pub fn card_style(mut self, style: crate::CardStyle) -> Self {
         self.card_style = style;
+        self
+    }
+
+    pub fn frame_style(mut self, style: FrameStyle) -> Self {
+        self.frame_style = style;
         self
     }
 
@@ -2335,5 +2438,138 @@ mod layout_constraint_tests {
         )
         .unwrap();
         assert!(!missing_offset.is_valid());
+    }
+
+    #[test]
+    fn frame_style_defaults_validate_bounds_and_measure_title_clearance() {
+        let default = FrameStyle::default();
+        assert_eq!(default.padding, DEFAULT_FRAME_PADDING);
+        assert_eq!(default.gap, DEFAULT_FRAME_GAP);
+        assert_eq!(default.title, FrameTitleStyle::Inline);
+        assert_eq!(default.background, FrameBackground::Tinted);
+        assert_eq!(default.reflow, FrameReflow::None);
+        assert!(default.is_default());
+        assert!(default.is_valid());
+        assert_eq!(FRAME_HEADER_HEIGHT, 36.0);
+        assert_eq!(MIN_FRAME_WIDTH, 160.0);
+        assert_eq!(MIN_FRAME_HEIGHT, 96.0);
+
+        let titles = [
+            (FrameTitleStyle::Inline, 32.0),
+            (FrameTitleStyle::Banner, 38.0),
+            (FrameTitleStyle::Pill, 32.0),
+            (FrameTitleStyle::Hidden, 0.0),
+        ];
+        for (title, clearance) in titles {
+            let style = FrameStyle {
+                padding: 16,
+                title,
+                ..default
+            };
+            assert_eq!(style.header_clearance(), clearance);
+            assert_eq!(style.top_inset(), clearance + 16.0);
+        }
+
+        assert!(
+            FrameStyle {
+                padding: MAX_FRAME_PADDING,
+                ..default
+            }
+            .is_valid()
+        );
+        assert!(
+            !FrameStyle {
+                padding: MAX_FRAME_PADDING + 1,
+                ..default
+            }
+            .is_valid()
+        );
+        assert!(
+            FrameStyle {
+                gap: MIN_FRAME_GAP,
+                ..default
+            }
+            .is_valid()
+        );
+        assert!(
+            FrameStyle {
+                gap: MAX_FRAME_GAP,
+                ..default
+            }
+            .is_valid()
+        );
+        assert!(
+            !FrameStyle {
+                gap: MIN_FRAME_GAP - 1,
+                ..default
+            }
+            .is_valid()
+        );
+        assert!(
+            !FrameStyle {
+                gap: MAX_FRAME_GAP + 1,
+                ..default
+            }
+            .is_valid()
+        );
+    }
+
+    #[test]
+    fn frame_style_serde_round_trips_omits_defaults_and_rejects_unknown_fields() {
+        let default_style = FrameStyle::default();
+        let style = FrameStyle {
+            padding: 32,
+            gap: 12,
+            title: FrameTitleStyle::Banner,
+            background: FrameBackground::Solid,
+            reflow: FrameReflow::Grid,
+        };
+        let json = serde_json::to_string(&style).unwrap();
+        assert_eq!(
+            json,
+            r#"{"padding":32,"gap":12,"title":"banner","background":"solid","reflow":"grid"}"#
+        );
+        assert_eq!(serde_json::from_str::<FrameStyle>(&json).unwrap(), style);
+
+        let partial: FrameStyle =
+            serde_json::from_str(r#"{"title":"pill","reflow":"column"}"#).unwrap();
+        assert_eq!(partial.padding, DEFAULT_FRAME_PADDING);
+        assert_eq!(partial.gap, DEFAULT_FRAME_GAP);
+        assert_eq!(partial.title, FrameTitleStyle::Pill);
+        assert_eq!(partial.background, FrameBackground::Tinted);
+        assert_eq!(partial.reflow, FrameReflow::Column);
+
+        assert!(serde_json::from_str::<FrameStyle>(r#"{"padding":24,"extra":1}"#).is_err());
+        assert_eq!(
+            serde_json::from_str::<FrameTitleStyle>(r#""hidden""#).unwrap(),
+            FrameTitleStyle::Hidden
+        );
+        assert_eq!(
+            serde_json::from_str::<FrameBackground>(r#""none""#).unwrap(),
+            FrameBackground::None
+        );
+        assert_eq!(
+            serde_json::from_str::<FrameReflow>(r#""row""#).unwrap(),
+            FrameReflow::Row
+        );
+
+        let default_node = FlowNode::new("n", 0.0, 0.0);
+        let node_json = serde_json::to_string(&default_node).unwrap();
+        assert!(!node_json.contains("frame_style"));
+        let decoded: FlowNode = serde_json::from_str(&node_json).unwrap();
+        assert_eq!(decoded.frame_style, default_style);
+
+        let styled = FlowNode::new("f", 10.0, 20.0)
+            .node_type("Boundary")
+            .frame_style(style);
+        let styled_json = serde_json::to_string(&styled).unwrap();
+        assert!(styled_json.contains("\"frame_style\""));
+        let decoded_styled: FlowNode = serde_json::from_str(&styled_json).unwrap();
+        assert_eq!(decoded_styled.frame_style, style);
+
+        let mut value: serde_json::Value = serde_json::from_str(&styled_json).unwrap();
+        value.as_object_mut().unwrap().remove("frame_style");
+        let without_frame: FlowNode = serde_json::from_value(value).unwrap();
+        assert_eq!(without_frame.frame_style, default_style);
     }
 }
