@@ -3464,6 +3464,7 @@ struct HistoryEntry {
     layout_constraints: Vec<LayoutConstraint>,
     presentation_frames: Vec<PresentationFrame>,
     components: Vec<ComponentDef>,
+    tool_defaults: ToolDefaults,
 }
 
 /// Opaque undo/redo stacks for a single page, used to preserve per-page
@@ -3496,6 +3497,8 @@ pub struct FlowState {
     pub presentation_frames: Vec<PresentationFrame>,
     /// Reusable component masters defined in this document.
     pub components: Vec<ComponentDef>,
+    /// Persistent document-scoped tool defaults.
+    pub tool_defaults: ToolDefaults,
     /// Saved version snapshots belonging to this document (not part of undo history).
     pub version_snapshots: Vec<VersionSnapshot>,
     /// Ephemeral snapshot-diff highlight overlay (not part of document history).
@@ -3681,6 +3684,7 @@ impl FlowState {
             layout_constraints: Vec::new(),
             presentation_frames: Vec::new(),
             components: Vec::new(),
+            tool_defaults: ToolDefaults::default(),
             version_snapshots: Vec::new(),
             version_diff: VersionDiffOverlay::default(),
             presentation: PresentationPlayback::default(),
@@ -3782,6 +3786,7 @@ impl FlowState {
         self.layout_constraints.clear();
         self.presentation_frames.clear();
         self.components.clear();
+        self.tool_defaults = ToolDefaults::default();
         self.version_snapshots.clear();
         self.version_diff.clear();
         self.presentation.clear();
@@ -3860,6 +3865,30 @@ impl FlowState {
         self.set_design_system(next)
     }
 
+    /// Replace the document-scoped tool defaults as one undoable edit.
+    pub fn set_tool_defaults(&mut self, defaults: ToolDefaults) -> bool {
+        if !self.interactive || !defaults.is_valid() || self.tool_defaults == defaults {
+            return false;
+        }
+        self.push_undo();
+        self.tool_defaults = defaults;
+        true
+    }
+
+    /// Clear one tool's document-scoped defaults as one undoable edit.
+    pub fn clear_tool_defaults_for(&mut self, tool: &str) -> bool {
+        if !self.interactive {
+            return false;
+        }
+        let mut next = self.tool_defaults.clone();
+        if !next.clear_tool(tool) {
+            return false;
+        }
+        self.push_undo();
+        self.tool_defaults = next;
+        true
+    }
+
     /// Detach this page's undo/redo stacks, resetting any active gesture.
     pub fn take_page_history(&mut self) -> PageHistory {
         self.gesture_active = false;
@@ -3915,6 +3944,7 @@ impl FlowState {
             layout_constraints: self.layout_constraints.clone(),
             presentation_frames: self.presentation_frames.clone(),
             components: self.components.clone(),
+            tool_defaults: self.tool_defaults.clone(),
         }
     }
 
@@ -3932,6 +3962,7 @@ impl FlowState {
         self.layout_constraints = entry.layout_constraints;
         self.presentation_frames = entry.presentation_frames;
         self.components = entry.components;
+        self.tool_defaults = entry.tool_defaults;
         if let Some(viewport) = entry.viewport {
             self.viewport = viewport;
         }
@@ -10321,6 +10352,7 @@ impl FlowState {
             layout_constraints: self.layout_constraints.clone(),
             presentation_frames: self.presentation_frames.clone(),
             components: self.components.clone(),
+            tool_defaults: self.tool_defaults.clone(),
         }
     }
 
@@ -10643,6 +10675,7 @@ impl FlowState {
         self.layout_constraints = snapshot.layout_constraints.clone();
         self.presentation_frames = snapshot.presentation_frames.clone();
         self.components = snapshot.components.clone();
+        self.tool_defaults = snapshot.tool_defaults.clone();
         self.version_diff.clear();
         self.clear_interactions();
         self.rebuild_lookup();
@@ -15869,5 +15902,220 @@ mod alignment_engine_tests {
 
         assert!(!state.set_edge_markers(&"missing".into(), MarkerType::None, MarkerType::None));
         assert_eq!(state.undo_depth(), 1);
+    }
+}
+#[cfg(test)]
+mod tool_defaults_state_tests {
+    use super::*;
+
+    fn rect_defaults(fill: u32) -> ToolDefaults {
+        ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(fill),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn set_tool_defaults_is_guarded_and_single_step_undoable() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let first = rect_defaults(0x112233);
+        let second = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0x445566),
+                stroke_width: Some(3),
+                ..Default::default()
+            },
+            arrow: ConnectorToolDefaults {
+                route: Some(ConnectorRoute::Curve),
+                dashed: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(state.tool_defaults, ToolDefaults::default());
+        assert!(state.set_tool_defaults(first.clone()));
+        assert_eq!(state.tool_defaults, first);
+        assert_eq!(state.undo_depth(), 1);
+
+        // No-op guard does not add history.
+        assert!(!state.set_tool_defaults(first.clone()));
+        assert_eq!(state.undo_depth(), 1);
+
+        // Invalid defaults are rejected without history.
+        let invalid = ToolDefaults {
+            pencil: PencilToolDefaults {
+                width: Some(MAX_TOOL_STROKE_WIDTH + 1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!invalid.is_valid());
+        assert!(!state.set_tool_defaults(invalid));
+        assert_eq!(state.tool_defaults, first);
+        assert_eq!(state.undo_depth(), 1);
+
+        // Non-interactive state rejects changes.
+        state.interactive = false;
+        assert!(!state.set_tool_defaults(second.clone()));
+        assert_eq!(state.tool_defaults, first);
+        assert_eq!(state.undo_depth(), 1);
+        state.interactive = true;
+
+        assert!(state.set_tool_defaults(second.clone()));
+        assert_eq!(state.tool_defaults, second);
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(state.undo());
+        assert_eq!(state.tool_defaults, first);
+        assert_eq!(state.undo_depth(), 1);
+        assert!(state.redo());
+        assert_eq!(state.tool_defaults, second);
+    }
+
+    #[test]
+    fn clear_tool_defaults_for_is_guarded_and_single_step_undoable() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let defaults = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0x112233),
+                stroke_width: Some(2),
+                ..Default::default()
+            },
+            diamond: ShapeToolDefaults {
+                stroke: Some(0x445566),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(state.set_tool_defaults(defaults.clone()));
+        assert_eq!(state.undo_depth(), 1);
+
+        // Unknown or absent tools are no-ops.
+        assert!(!state.clear_tool_defaults_for("bogus"));
+        assert!(!state.clear_tool_defaults_for("ellipse"));
+        assert_eq!(state.undo_depth(), 1);
+
+        // Non-interactive state rejects clearing.
+        state.interactive = false;
+        assert!(!state.clear_tool_defaults_for("rectangle"));
+        assert_eq!(state.undo_depth(), 1);
+        state.interactive = true;
+
+        assert!(state.clear_tool_defaults_for("rectangle"));
+        assert!(!state.tool_defaults.has_tool("rectangle"));
+        assert!(state.tool_defaults.has_tool("diamond"));
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(!state.clear_tool_defaults_for("rectangle"));
+        assert_eq!(state.undo_depth(), 2);
+
+        assert!(state.undo());
+        assert_eq!(state.tool_defaults, defaults);
+        assert!(state.redo());
+        assert!(!state.tool_defaults.has_tool("rectangle"));
+        assert!(state.tool_defaults.has_tool("diamond"));
+    }
+
+    #[test]
+    fn open_document_resets_tool_defaults() {
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        assert!(state.set_tool_defaults(rect_defaults(0x112233)));
+        assert!(!state.tool_defaults.is_empty());
+
+        state.open_document(
+            vec![FlowNode::new("b", 40.0, 40.0)],
+            vec![],
+            Viewport::default(),
+        );
+        assert_eq!(state.tool_defaults, ToolDefaults::default());
+        assert_eq!(state.undo_depth(), 0);
+    }
+
+    #[test]
+    fn version_snapshot_round_trips_and_dedups_tool_defaults() {
+        let defaults_a = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0x112233),
+                ..Default::default()
+            },
+            arrow: ConnectorToolDefaults {
+                route: Some(ConnectorRoute::Curve),
+                dashed: Some(true),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let defaults_b = ToolDefaults {
+            pencil: PencilToolDefaults {
+                color: Some(0x445566),
+                width: Some(3),
+                recognize: Some(false),
+            },
+            ..Default::default()
+        };
+        let mut state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        assert!(state.set_tool_defaults(defaults_a.clone()));
+        let captured =
+            state.capture_version_snapshot("Checkpoint 1", SnapshotTrigger::Checkpoint, 10);
+        assert_eq!(captured.id, "snap-1");
+        assert_eq!(captured.tool_defaults, defaults_a);
+        assert!(captured.is_valid());
+
+        let encoded = serde_json::to_string(&captured).unwrap();
+        let decoded: VersionSnapshot = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, captured);
+        assert!(decoded.content_matches(&captured));
+
+        // Identical content including tool defaults dedups.
+        assert!(state.record_save_snapshot("Saved", 11).is_none());
+
+        // Changing only tool defaults makes the document content differ.
+        assert!(state.set_tool_defaults(defaults_b.clone()));
+        let saved = state
+            .record_save_snapshot("Saved", 12)
+            .expect("changed tool defaults should record a new snapshot");
+        assert_eq!(saved.id, "snap-2");
+        assert_eq!(saved.tool_defaults, defaults_b);
+
+        let mut mismatched = captured.clone();
+        mismatched.tool_defaults = ToolDefaults::default();
+        assert!(!mismatched.content_matches(&captured));
+
+        // Restoring a snapshot restores document tool defaults in one undo step.
+        assert!(state.apply_raw_snapshot(&captured));
+        assert_eq!(state.tool_defaults, defaults_a);
+        assert!(state.undo());
+        assert_eq!(state.tool_defaults, defaults_b);
+
+        // Invalid tool defaults invalidate the snapshot and are rejected.
+        let mut invalid = captured.clone();
+        invalid.tool_defaults = ToolDefaults {
+            rectangle: ShapeToolDefaults {
+                fill: Some(0x0100_0000),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(!invalid.is_valid());
+        assert!(!state.apply_raw_snapshot(&invalid));
+
+        // Empty defaults are omitted from serialized snapshots.
+        let plain_state = FlowState::new(vec![FlowNode::new("a", 0.0, 0.0)], vec![]);
+        let plain = plain_state.build_version_snapshot(
+            "snap-plain",
+            "Plain",
+            SnapshotTrigger::Checkpoint,
+            1,
+        );
+        assert_eq!(plain.tool_defaults, ToolDefaults::default());
+        assert!(plain.is_valid());
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("tool_defaults"));
+        let plain_decoded: VersionSnapshot = serde_json::from_str(&plain_json).unwrap();
+        assert_eq!(plain_decoded, plain);
     }
 }
