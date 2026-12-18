@@ -144,10 +144,14 @@ impl Default for ForceLayoutConfig {
 
 const DEFAULT_ITEM_WIDTH: f32 = 180.0;
 const DEFAULT_ITEM_HEIGHT: f32 = 80.0;
-const BOUNDARY_PAD_LEFT: f32 = 28.0;
-const BOUNDARY_PAD_RIGHT: f32 = 28.0;
-const BOUNDARY_PAD_TOP: f32 = 54.0;
-const BOUNDARY_PAD_BOTTOM: f32 = 28.0;
+#[cfg(test)]
+const BOUNDARY_PAD_LEFT: f32 = crate::types::DEFAULT_FRAME_PADDING as f32;
+#[cfg(test)]
+const BOUNDARY_PAD_RIGHT: f32 = crate::types::DEFAULT_FRAME_PADDING as f32;
+#[cfg(test)]
+const BOUNDARY_PAD_TOP: f32 = crate::types::DEFAULT_FRAME_PADDING as f32 + 32.0;
+#[cfg(test)]
+const BOUNDARY_PAD_BOTTOM: f32 = crate::types::DEFAULT_FRAME_PADDING as f32;
 const MIN_BOUNDARY_WIDTH: f32 = 260.0;
 const MIN_BOUNDARY_HEIGHT: f32 = 140.0;
 const RANK_GAP: f32 = 84.0;
@@ -522,6 +526,11 @@ impl FlowState {
         for &boundary_part in &boundary_parts {
             let boundary_node_index = visible_indices[boundary_part];
             let boundary_node = &self.nodes[boundary_node_index];
+            let frame_style = boundary_node.frame_style;
+            let pad_left = f32::from(frame_style.padding);
+            let pad_right = pad_left;
+            let pad_top = frame_style.top_inset();
+            let pad_bottom = pad_left;
             let children_parts: Vec<usize> = (0..part_count)
                 .filter(|&part| parent_part[part] == Some(boundary_part))
                 .collect();
@@ -583,8 +592,8 @@ impl FlowState {
                 if boundary_pinned {
                     let (frame_w, frame_h) =
                         boundary_node.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
-                    let available_w = (frame_w - BOUNDARY_PAD_LEFT - BOUNDARY_PAD_RIGHT).max(0.0);
-                    let available_h = (frame_h - BOUNDARY_PAD_TOP - BOUNDARY_PAD_BOTTOM).max(0.0);
+                    let available_w = (frame_w - pad_left - pad_right).max(0.0);
+                    let available_h = (frame_h - pad_top - pad_bottom).max(0.0);
                     let m_layout_w = positions
                         .iter()
                         .zip(items.iter())
@@ -614,10 +623,8 @@ impl FlowState {
                         let max_y = (available_h - item.size.1).max(0.0);
                         let x = (pos.x * scale_x).clamp(0.0, max_x);
                         let y = (pos.y * scale_y).clamp(0.0, max_y);
-                        unlocked_positions.insert(
-                            child_part,
-                            FlowPoint::new(BOUNDARY_PAD_LEFT + x, BOUNDARY_PAD_TOP + y),
-                        );
+                        unlocked_positions
+                            .insert(child_part, FlowPoint::new(pad_left + x, pad_top + y));
                     }
                 } else {
                     for ((pos, _item), &child_part) in positions
@@ -627,7 +634,7 @@ impl FlowState {
                     {
                         unlocked_positions.insert(
                             child_part,
-                            FlowPoint::new(pos.x + BOUNDARY_PAD_LEFT, pos.y + BOUNDARY_PAD_TOP),
+                            FlowPoint::new(pos.x + pad_left, pos.y + pad_top),
                         );
                     }
                 }
@@ -699,8 +706,8 @@ impl FlowState {
             if boundary_pinned {
                 let (frame_w, frame_h) =
                     boundary_node.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
-                let available_w = (frame_w - BOUNDARY_PAD_LEFT - BOUNDARY_PAD_RIGHT).max(0.0);
-                let available_h = (frame_h - BOUNDARY_PAD_TOP - BOUNDARY_PAD_BOTTOM).max(0.0);
+                let available_w = (frame_w - pad_left - pad_right).max(0.0);
+                let available_h = (frame_h - pad_top - pad_bottom).max(0.0);
                 for ((offset, item), &child_part) in offsets
                     .iter_mut()
                     .zip(resolved_items.iter())
@@ -711,10 +718,8 @@ impl FlowState {
                     }
                     let max_x = (available_w - item.size.0).max(0.0);
                     let max_y = (available_h - item.size.1).max(0.0);
-                    offset.x = (offset.x.clamp(BOUNDARY_PAD_LEFT, BOUNDARY_PAD_LEFT + max_x))
-                        .max(BOUNDARY_PAD_LEFT);
-                    offset.y = (offset.y.clamp(BOUNDARY_PAD_TOP, BOUNDARY_PAD_TOP + max_y))
-                        .max(BOUNDARY_PAD_TOP);
+                    offset.x = (offset.x.clamp(pad_left, pad_left + max_x)).max(pad_left);
+                    offset.y = (offset.y.clamp(pad_top, pad_top + max_y)).max(pad_top);
                 }
                 let stored: Vec<(usize, FlowPoint)> =
                     children_parts.iter().copied().zip(offsets).collect();
@@ -735,16 +740,14 @@ impl FlowState {
                 max_x = max_x.max(offset.x + item.size.0);
                 max_y = max_y.max(offset.y + item.size.1);
             }
-            let shift_x = BOUNDARY_PAD_LEFT - min_x;
-            let shift_y = BOUNDARY_PAD_TOP - min_y;
+            let shift_x = pad_left - min_x;
+            let shift_y = pad_top - min_y;
             for offset in &mut offsets {
                 offset.x += shift_x;
                 offset.y += shift_y;
             }
-            let width =
-                (max_x - min_x + BOUNDARY_PAD_LEFT + BOUNDARY_PAD_RIGHT).max(MIN_BOUNDARY_WIDTH);
-            let height =
-                (max_y - min_y + BOUNDARY_PAD_TOP + BOUNDARY_PAD_BOTTOM).max(MIN_BOUNDARY_HEIGHT);
+            let width = (max_x - min_x + pad_left + pad_right).max(MIN_BOUNDARY_WIDTH);
+            let height = (max_y - min_y + pad_top + pad_bottom).max(MIN_BOUNDARY_HEIGHT);
             let current = boundary_node.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
             if (width - current.0).abs() > 0.5 || (height - current.1).abs() > 0.5 {
                 plan.sizes.insert(boundary_node.id.clone(), (width, height));
@@ -2335,7 +2338,7 @@ fn layout_organic(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FlowEdge, FlowNode, LayoutConstraint};
+    use crate::types::{FlowEdge, FlowNode, FrameStyle, FrameTitleStyle, LayoutConstraint};
 
     #[test]
     fn force_step_separates_nodes_and_respects_pinned_dragging_nodes() {
@@ -3228,6 +3231,107 @@ mod tests {
                         child_positions[j].2
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn compute_layout_honors_frame_style_padding_and_title_insets() {
+        let configs = [
+            (
+                FrameStyle {
+                    padding: 12,
+                    title: FrameTitleStyle::Hidden,
+                    ..FrameStyle::default()
+                },
+                12.0,
+                12.0,
+            ),
+            (
+                FrameStyle {
+                    padding: 12,
+                    title: FrameTitleStyle::Banner,
+                    ..FrameStyle::default()
+                },
+                12.0,
+                50.0,
+            ),
+            (
+                FrameStyle {
+                    padding: 12,
+                    title: FrameTitleStyle::Inline,
+                    ..FrameStyle::default()
+                },
+                12.0,
+                44.0,
+            ),
+            (
+                FrameStyle {
+                    padding: 12,
+                    title: FrameTitleStyle::Pill,
+                    ..FrameStyle::default()
+                },
+                12.0,
+                44.0,
+            ),
+        ];
+        for (style, pad, top) in configs {
+            for preset in [
+                LayoutPreset::Hierarchical,
+                LayoutPreset::Horizontal,
+                LayoutPreset::Grid,
+            ] {
+                let mut state = boundary_state(false);
+                let box_id: NodeId = "box".into();
+                let box_index = state.node_index(&box_id).expect("box");
+                state.nodes[box_index].frame_style = style;
+                let plan = state.compute_layout(preset);
+                assert!(state.apply_layout_plan(&plan));
+                let box_pos = state.nodes[box_index].position;
+                let box_size = (
+                    state.nodes[box_index].width.expect("width"),
+                    state.nodes[box_index].height.expect("height"),
+                );
+                let mut min_dx = f32::INFINITY;
+                let mut min_dy = f32::INFINITY;
+                for id in ["c1", "c2", "c3", "c4"] {
+                    let child = state.get_node(&id.into()).expect("child");
+                    let (cw, ch) = child.dimensions_or(DEFAULT_ITEM_WIDTH, DEFAULT_ITEM_HEIGHT);
+                    let offset_x = child.position.x - box_pos.x;
+                    let offset_y = child.position.y - box_pos.y;
+                    assert!(
+                        offset_x >= pad - 0.05,
+                        "preset {preset:?} title {:?} left padding",
+                        style.title
+                    );
+                    assert!(
+                        offset_y >= top - 0.05,
+                        "preset {preset:?} title {:?} top inset",
+                        style.title
+                    );
+                    assert!(
+                        offset_x + cw <= box_size.0 - pad + 0.05,
+                        "preset {preset:?} title {:?} right padding",
+                        style.title
+                    );
+                    assert!(
+                        offset_y + ch <= box_size.1 - pad + 0.05,
+                        "preset {preset:?} title {:?} bottom padding",
+                        style.title
+                    );
+                    min_dx = min_dx.min(offset_x);
+                    min_dy = min_dy.min(offset_y);
+                }
+                assert!(
+                    (min_dx - pad).abs() < 0.6,
+                    "preset {preset:?} title {:?} min dx {min_dx}",
+                    style.title
+                );
+                assert!(
+                    (min_dy - top).abs() < 0.6,
+                    "preset {preset:?} title {:?} min dy {min_dy}",
+                    style.title
+                );
             }
         }
     }

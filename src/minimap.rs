@@ -4,7 +4,7 @@ use std::rc::Rc;
 use gpui::*;
 
 use crate::store::FlowState;
-use crate::types::{CAMERA_TRANSITION_MS, FlowNode, Viewport};
+use crate::types::{CAMERA_TRANSITION_MS, FlowNode, FrameBackground, Viewport};
 
 const MINIMAP_WIDTH: f32 = 224.0;
 const MINIMAP_HEIGHT: f32 = 154.0;
@@ -666,6 +666,55 @@ fn minimap_transform(graph_bounds: (f32, f32, f32, f32)) -> (f32, f32, f32) {
     (scale, offset_x, offset_y)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegionPaintState {
+    Normal,
+    SearchUnmatched,
+    SearchMatched,
+    SearchActive,
+    IsolatedDim,
+}
+
+fn region_colors(
+    node: &FlowNode,
+    ink: u32,
+    state: RegionPaintState,
+    active_ring: u32,
+) -> (u32, u32, f32) {
+    let background = node.frame_style.background;
+    let tint = node.fill_color.or(node.stroke_color).unwrap_or(ink) & 0x00ff_ffff;
+    let fill_alpha: u32 = match background {
+        FrameBackground::Tinted => 0x1c,
+        FrameBackground::Solid => 0x2e,
+        FrameBackground::None if node.selected => 0x1c,
+        FrameBackground::None => 0x00,
+    };
+    let muted_alpha: u32 = match background {
+        FrameBackground::Tinted => 0x28,
+        FrameBackground::Solid => 0x2e,
+        FrameBackground::None => 0x00,
+    };
+    let fill_rgba = |alpha: u32| {
+        if alpha == 0 { 0 } else { (tint << 8) | alpha }
+    };
+    match state {
+        RegionPaintState::SearchActive => (0x2563ebff, active_ring, 1.5),
+        RegionPaintState::SearchMatched => (0xf59e0bdd, 0xd97706ff, 1.0),
+        RegionPaintState::SearchUnmatched => (fill_rgba(muted_alpha), (ink << 8) | 0x36, 1.0),
+        RegionPaintState::IsolatedDim => (fill_rgba(muted_alpha), (ink << 8) | 0x24, 1.0),
+        RegionPaintState::Normal => {
+            let border_rgba = if node.selected {
+                0x3b82f6dd
+            } else if let Some(stroke) = node.stroke_color {
+                ((stroke & 0x00ff_ffff) << 8) | 0x99
+            } else {
+                (ink << 8) | 0x66
+            };
+            (fill_rgba(fill_alpha), border_rgba, 1.0)
+        }
+    }
+}
+
 fn visible_region_nodes(state: &FlowState) -> Vec<&FlowNode> {
     let mut nodes: Vec<&FlowNode> = state
         .nodes
@@ -1001,31 +1050,25 @@ fn paint_minimap(
     for node in visible_region_nodes(state) {
         let (w, h) = node.dimensions();
         let rect = projection.rect(node.position.x, node.position.y, w, h);
-        let tint = node.stroke_color.or(node.fill_color).unwrap_or(ink) & 0x00ff_ffff;
-        let (background_rgba, border_rgba, border_width) = if search_active {
+        let paint_state = if search_active {
             let (matched, active) = node_search_state(node);
             if active {
-                (0x2563ebff, active_ring, 1.5)
+                RegionPaintState::SearchActive
             } else if matched {
-                (0xf59e0bdd, 0xd97706ff, 1.0)
+                RegionPaintState::SearchMatched
             } else {
-                ((tint << 8) | 0x28, (ink << 8) | 0x36, 1.0)
+                RegionPaintState::SearchUnmatched
             }
         } else if isolated
             .as_ref()
             .is_some_and(|isolated| !isolated.contains(&node.id))
         {
-            ((tint << 8) | 0x28, (ink << 8) | 0x24, 1.0)
+            RegionPaintState::IsolatedDim
         } else {
-            let border_rgba = if node.selected {
-                0x3b82f6dd
-            } else if let Some(stroke) = node.stroke_color {
-                ((stroke & 0x00ff_ffff) << 8) | 0x99
-            } else {
-                (ink << 8) | 0x66
-            };
-            ((tint << 8) | 0x1c, border_rgba, 1.0)
+            RegionPaintState::Normal
         };
+        let (background_rgba, border_rgba, border_width) =
+            region_colors(node, ink, paint_state, active_ring);
         window.paint_quad(PaintQuad {
             bounds: rect,
             corner_radii: Corners::default(),
@@ -1214,12 +1257,14 @@ fn paint_minimap(
 #[cfg(test)]
 mod tests {
     use super::{
-        MINIMAP_HEIGHT, MINIMAP_WIDTH, bookmark_world_center, compute_minimap_bounds,
-        graph_fits_view, is_region_node, minimap_edge_nodes, minimap_ink, project_bookmarks,
-        project_collaborators, project_regions, region_label, viewport_matches_bookmark,
+        MINIMAP_HEIGHT, MINIMAP_WIDTH, RegionPaintState, bookmark_world_center,
+        compute_minimap_bounds, graph_fits_view, is_region_node, minimap_edge_nodes, minimap_ink,
+        project_bookmarks, project_collaborators, project_regions, region_colors, region_label,
+        viewport_matches_bookmark,
     };
     use crate::{
-        CollaboratorPresence, FlowEdge, FlowNode, FlowPoint, FlowState, Viewport, ViewportBookmark,
+        CollaboratorPresence, FlowEdge, FlowNode, FlowPoint, FlowState, FrameBackground, Viewport,
+        ViewportBookmark,
     };
 
     #[test]
@@ -1598,6 +1643,81 @@ mod tests {
         assert!(
             (nudged[0].mx - occupied[0].0).hypot(nudged[0].my - occupied[0].1)
                 >= super::PIN_COLLISION_DISTANCE
+        );
+    }
+
+    #[test]
+    fn region_paint_honors_frame_background_and_fill_preference() {
+        let ink = 0xabcdefu32;
+        let active_ring = 0x1d4ed8ffu32;
+        let mut node = FlowNode::new("region", 0.0, 0.0)
+            .fill_color(0x112233)
+            .stroke_color(0x445566);
+        let fill_tint = 0x112233u32 << 8;
+        let fallback_tint = ink << 8;
+        let stroke_border = (0x445566u32 << 8) | 0x99;
+
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::Normal, active_ring),
+            (fill_tint | 0x1c, stroke_border, 1.0)
+        );
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::IsolatedDim, active_ring),
+            (fill_tint | 0x28, (ink << 8) | 0x24, 1.0)
+        );
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::SearchUnmatched, active_ring),
+            (fill_tint | 0x28, (ink << 8) | 0x36, 1.0)
+        );
+
+        node.frame_style.background = FrameBackground::Solid;
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::Normal, active_ring),
+            (fill_tint | 0x2e, stroke_border, 1.0)
+        );
+
+        node.frame_style.background = FrameBackground::None;
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::Normal, active_ring),
+            (0, stroke_border, 1.0)
+        );
+        node.selected = true;
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::Normal, active_ring),
+            (fill_tint | 0x1c, 0x3b82f6dd, 1.0)
+        );
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::SearchMatched, active_ring),
+            (0xf59e0bdd, 0xd97706ff, 1.0)
+        );
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::SearchActive, active_ring),
+            (0x2563ebff, active_ring, 1.5)
+        );
+        node.selected = false;
+        assert_eq!(
+            region_colors(&node, ink, RegionPaintState::IsolatedDim, active_ring),
+            (0, (ink << 8) | 0x24, 1.0)
+        );
+
+        let stroke_only = FlowNode::new("stroke", 0.0, 0.0).stroke_color(0x445566);
+        let mut stroke_only = stroke_only;
+        stroke_only.frame_style.background = FrameBackground::Solid;
+        assert_eq!(
+            region_colors(&stroke_only, ink, RegionPaintState::Normal, active_ring),
+            ((0x445566u32 << 8) | 0x2e, stroke_border, 1.0)
+        );
+
+        let plain = FlowNode::new("plain", 0.0, 0.0);
+        assert_eq!(
+            region_colors(&plain, ink, RegionPaintState::Normal, active_ring),
+            (fallback_tint | 0x1c, (ink << 8) | 0x66, 1.0)
+        );
+        let mut plain_none = plain;
+        plain_none.frame_style.background = FrameBackground::None;
+        assert_eq!(
+            region_colors(&plain_none, ink, RegionPaintState::Normal, active_ring),
+            (0, (ink << 8) | 0x66, 1.0)
         );
     }
 }

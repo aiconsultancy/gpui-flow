@@ -2701,7 +2701,7 @@ impl Render for FlowGraph {
                             state_cx.notify();
                             changed = true;
                         }
-                        if state.drag_state.take().is_some() {
+                        if let Some(drag) = state.drag_state.take() {
                             state_cx.notify();
                             state.helper_lines = HelperLines::default();
                             if let Some((src, dst)) = state.proximity_preview.take()
@@ -2714,6 +2714,7 @@ impl Render for FlowGraph {
                                     Some(&|c, id, s| callbacks.notify(c, id, s, true)),
                                 );
                             }
+                            state.reflow_dragged_parents(&drag.node_origins);
                             for n in &mut state.nodes {
                                 n.dragging = false;
                             }
